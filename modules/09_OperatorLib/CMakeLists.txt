@@ -1,7 +1,7 @@
-# OperatorLib：全部算子（core/calibration/scanning/global_optim/PostProcessing）一个库
+# OperatorLib：全部算子（core/calibration/scanning/global_optim/PostProcessing/Photogrammetry）一个库
 #
-# 来源：3DSCANNER 工程机械迁移（命名空间保留 calib::）＋ PCMP 沙盒网格四族移植（261121 M0）
-# 范围：core/{common,vision,laser,marker} + calibration/算子 + scanning/{preprocess,laser,fusion,global_optim} + PostProcessing/（后处理网格四族）
+# 来源：3DSCANNER 工程机械迁移（命名空间保留 calib::）＋ PCMP 沙盒网格四族移植（261121 M0）＋ 摄影测量算子族（261122 骨架）
+# 范围：core/{common,vision,laser,marker} + calibration/算子 + scanning/{preprocess,laser,fusion,global_optim} + PostProcessing/（后处理网格四族）+ Photogrammetry/（摄影测量三算子）
 # 不含：pipeline/（workflow 编排）、scheduler/（infra）、bench/benchmark
 
 # === 收集所有源（glob + 分类：库源 / 测试 / 排除）===
@@ -9,12 +9,14 @@ file(GLOB_RECURSE OP_ALL_CPP
     "${CMAKE_CURRENT_SOURCE_DIR}/core/*.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/calibration/*.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/scanning/*.cpp"
-    "${CMAKE_CURRENT_SOURCE_DIR}/PostProcessing/*.cpp")
+    "${CMAKE_CURRENT_SOURCE_DIR}/PostProcessing/*.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/Photogrammetry/*.cpp")
 file(GLOB_RECURSE OP_ALL_CU
     "${CMAKE_CURRENT_SOURCE_DIR}/core/*.cu"
     "${CMAKE_CURRENT_SOURCE_DIR}/calibration/*.cu"
     "${CMAKE_CURRENT_SOURCE_DIR}/scanning/*.cu"
-    "${CMAKE_CURRENT_SOURCE_DIR}/PostProcessing/*.cu")
+    "${CMAKE_CURRENT_SOURCE_DIR}/PostProcessing/*.cu"
+    "${CMAKE_CURRENT_SOURCE_DIR}/Photogrammetry/*.cu")
 
 set(OP_SOURCES "")
 set(OP_TESTS "")
@@ -38,7 +40,8 @@ file(GLOB_RECURSE OP_HEADERS
     "${CMAKE_CURRENT_SOURCE_DIR}/core/*.h"
     "${CMAKE_CURRENT_SOURCE_DIR}/calibration/*.h"
     "${CMAKE_CURRENT_SOURCE_DIR}/scanning/*.h"
-    "${CMAKE_CURRENT_SOURCE_DIR}/PostProcessing/*.h")
+    "${CMAKE_CURRENT_SOURCE_DIR}/PostProcessing/*.h"
+    "${CMAKE_CURRENT_SOURCE_DIR}/Photogrammetry/*.h")
 set(OP_INC_DIRS "")
 foreach(h ${OP_HEADERS})
     get_filename_component(d ${h} DIRECTORY)
