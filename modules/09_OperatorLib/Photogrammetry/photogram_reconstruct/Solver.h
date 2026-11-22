@@ -23,7 +23,7 @@ namespace pg {
 constexpr double NO_ENTRY = 1.7976931348623157e+308;
 constexpr const char* EMPTY_COLUMN_MSG =
     "Sorry! Your equation-system is wrong! There is at least one column filled with "
-    "ADJ::NO_ENTRY!";
+    "NO_ENTRY!";
 constexpr const char* NOT_SOLVED_MSG = "Equation is not solved!";
 constexpr int SOLV_ASSEMBLING = 0, SOLV_SOLVED = 1, SOLV_ERRORS_DONE = 2;
 

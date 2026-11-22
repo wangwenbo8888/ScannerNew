@@ -1852,7 +1852,7 @@ bool checkPointGeometry(const Eigen::Vector3d& P, const std::vector<Line3d>& lin
 // 六步状态机
 // ===========================================================================
 
-TritopComputation::TritopComputation(std::vector<std::shared_ptr<OriImage>> images_,
+ChainComputation::ChainComputation(std::vector<std::shared_ptr<OriImage>> images_,
                                      std::shared_ptr<Calibration> calibration_,
                                      int mode_robogrammetry_, Hooks overrides)
     : images(std::move(images_)), calibration(std::move(calibration_)),
@@ -1860,7 +1860,7 @@ TritopComputation::TritopComputation(std::vector<std::shared_ptr<OriImage>> imag
     hooks = std::move(overrides);  // 覆盖件整体接管（默认件与 Python 桩一致）
 }
 
-void TritopComputation::increaseStep() {
+void ChainComputation::increaseStep() {
     if (step == 0) {
         step = 1;
     } else if (step == 1) {
@@ -1878,11 +1878,11 @@ void TritopComputation::increaseStep() {
     } else if (step == 4) {
         step = 5;
     } else {
-        throw ProgError("Es gibt keinen Schritt nach last BBA");
+        throw ProgError("BBA 后无下一步");
     }
 }
 
-void TritopComputation::initActualStep(int state) {
+void ChainComputation::initActualStep(int state) {
     if (state == 0) {
         step = 0;
     } else if (state == 1) {
@@ -1895,18 +1895,18 @@ void TritopComputation::initActualStep(int state) {
     } else if (state == 4) {
         step = 5;
     } else {
-        throw ProgError("Es soll nichts berechnet werden? (initActualStep: state " +
+        throw ProgError("无待计算内容? (initActualStep: state " +
                         std::to_string(state) + ")");
     }
 }
 
-double TritopComputation::getProgressForActualStep() const {
+double ChainComputation::getProgressForActualStep() const {
     int w = PROGRESS_STEPS[step];
     if ((step == 2 || step == 3) && executed_once_.count(step)) return 0;
     return (double)w;
 }
 
-int TritopComputation::computeAll() {
+int ChainComputation::computeAll() {
     if (images.size() < 2)
         throw ComputationException(
             "There are not enough measurements available for computation.", 0);
@@ -1923,7 +1923,7 @@ int TritopComputation::computeAll() {
     return err;
 }
 
-int TritopComputation::computeActualStep(double w) {
+int ChainComputation::computeActualStep(double w) {
     progress_acc += w;
     executed_steps.push_back(step);
     executed_once_.insert(step);
@@ -1938,12 +1938,12 @@ int TritopComputation::computeActualStep(double w) {
     }
 }
 
-double TritopComputation::bbaStep(int s) {
+double ChainComputation::bbaStep(int s) {
     call_trace.emplace_back("bba", s);
     return hooks.bba(*this, s);
 }
 
-int TritopComputation::step0() {
+int ChainComputation::step0() {
     call_trace.emplace_back("step0", 0);
     hooks.prepare_pre_orientation(*this);
     hooks.block_duplicate_coded_points_from_vmr(*this);
@@ -1955,7 +1955,7 @@ int TritopComputation::step0() {
     return 0;
 }
 
-bool TritopComputation::preOrientation(bool two_tier) {
+bool ChainComputation::preOrientation(bool two_tier) {
     double gate = 0.5;
     std::vector<double> attempts{gate};
     if (two_tier) attempts.push_back(gate * 2.0);
@@ -1975,7 +1975,7 @@ bool TritopComputation::preOrientation(bool two_tier) {
     return false;
 }
 
-int TritopComputation::step1() {
+int ChainComputation::step1() {
     call_trace.emplace_back("step1", 0);
     if (hooks.post_orientation(*this)) hooks.compute_normals(*this);
     hooks.join_points(*this);
@@ -1985,7 +1985,7 @@ int TritopComputation::step1() {
     return 0;
 }
 
-int TritopComputation::step2() {
+int ChainComputation::step2() {
     call_trace.emplace_back("step2", 0);
     n_object_ref = hooks.get_number_of_object_points(*this);
     int n_new = hooks.point_identification(*this);
@@ -2003,7 +2003,7 @@ int TritopComputation::step2() {
     return 0;
 }
 
-int TritopComputation::step3() {
+int ChainComputation::step3() {
     call_trace.emplace_back("step3", 0);
     if (aborted) return 1;
     hooks.resect_points(*this);
@@ -2015,7 +2015,7 @@ int TritopComputation::step3() {
     return 0;
 }
 
-int TritopComputation::step4() {
+int ChainComputation::step4() {
     call_trace.emplace_back("step4", 0);
     hooks.scale_bar_identification(*this);
     unblocked_scalebars = hooks.count_unblocked_scalebars(*this);
@@ -2030,7 +2030,7 @@ int TritopComputation::step4() {
     return 0;
 }
 
-int TritopComputation::step5() {
+int ChainComputation::step5() {
     call_trace.emplace_back("step5", 0);
     hooks.remove_image_observations(*this);
     hooks.join_points(*this);

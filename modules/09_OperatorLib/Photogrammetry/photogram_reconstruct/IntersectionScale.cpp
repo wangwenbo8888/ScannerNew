@@ -16,7 +16,7 @@ bool freeContains(const std::vector<int>& v, int x) {
 std::pair<double, double> weightOf(const IsCamera& cam, const IntersectionObservation& obs) {
     auto [sx, sy] = cam.getStdAccuracy();
     if (!(obs.sigma_obs_x > 0.0) || !(obs.sigma_obs_y > 0.0))
-        throw ProgErrorIS("sigma_obs 必须为正(§1.7 定权分母)");
+        throw ProgErrorIS("sigma_obs 必须为正(定权分母)");
     return {sx / obs.sigma_obs_x, sy / obs.sigma_obs_y};
 }
 
@@ -846,7 +846,7 @@ std::pair<double, std::optional<Mat4>> computeTransformationNoId(
     const std::vector<double>* ws, bool rigid) {
     int n = (int)xs.size();
     if (n < 3) return {-1.0, std::nullopt};
-    if ((int)ys.size() != n) throw ProgErrorIS("Ungleiche Punktemengen(math_trans_points.cpp:0x91)");
+    if ((int)ys.size() != n) throw ProgErrorIS("Ungleiche Punktemengen");
     Eigen::VectorXd w = Eigen::VectorXd::Ones(n);
     if (ws) {
         w = Eigen::Map<const Eigen::VectorXd>(ws->data(), ws->size());

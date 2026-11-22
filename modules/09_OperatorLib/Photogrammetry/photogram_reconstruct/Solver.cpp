@@ -133,7 +133,7 @@ void PhotogramSolver::computeNAndC() {
     if (!structure_ready_) {
         symbolicFactor();
     } else if (fingerprint_ != std::make_pair(m_, (int)obs_.size())) {
-        throw std::runtime_error("NO_ENTRY falsch?");
+        throw std::runtime_error("NO_ENTRY 状态异常?");
     }
     int n = n_;
     N_.assign(n, {});
@@ -169,10 +169,10 @@ void PhotogramSolver::computeNAndC() {
         for (const auto& [i, v] : colj) {
             (void)v;
             if (idx >= ncol_pat_[j].size() || i != ncol_pat_[j][idx])
-                throw std::runtime_error("NO_ENTRY falsch?");
+                throw std::runtime_error("NO_ENTRY 状态异常?");
             ++idx;
         }
-        if (idx != ncol_pat_[j].size()) throw std::runtime_error("NO_ENTRY falsch?");
+        if (idx != ncol_pat_[j].size()) throw std::runtime_error("NO_ENTRY 状态异常?");
         nvals_[j].reserve(colj.size());
         for (const auto& [i, v] : colj) nvals_[j].push_back(v);
     }

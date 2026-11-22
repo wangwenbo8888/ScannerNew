@@ -6,6 +6,9 @@
 // 统计性质等价）；数学路径与沙盒逐位一致（Orientation 定向 RANSAC 子集抽样
 // 消费），头文件内实现，无独立编译单元。注释按 C1 清洗，数值不动。
 #pragma once
+#if defined(_MSC_VER)
+#include <intrin.h>  // _umul128（64×64→128 位乘，MSVC 专用）
+#endif
 #include <algorithm>
 #include <cmath>
 #include <cstdint>

@@ -418,70 +418,70 @@ bool checkPointGeometry(const Eigen::Vector3d& P, const std::vector<Line3d>& lin
 // 六步状态机（未实现步 = 可注入桩）
 // ===========================================================================
 
-class TritopComputation {
+class ChainComputation {
 public:
     static constexpr int PROGRESS_STEPS[6] = {40, 3, 15, 15, 15, 15};
 
     struct Hooks {
-        std::function<double(TritopComputation&, int)> bba = [](TritopComputation&, int) {
+        std::function<double(ChainComputation&, int)> bba = [](ChainComputation&, int) {
             return 0.0;
         };
-        std::function<bool(TritopComputation&, double)> pre_orientation;  // 空 = 走 calibration
-        std::function<bool(TritopComputation&)> post_orientation = [](TritopComputation&) {
+        std::function<bool(ChainComputation&, double)> pre_orientation;  // 空 = 走 calibration
+        std::function<bool(ChainComputation&)> post_orientation = [](ChainComputation&) {
             return true;
         };
-        std::function<bool(TritopComputation&)> join_points = [](TritopComputation&) {
+        std::function<bool(ChainComputation&)> join_points = [](ChainComputation&) {
             return false;
         };
-        std::function<int(TritopComputation&)> point_identification = [](TritopComputation&) {
+        std::function<int(ChainComputation&)> point_identification = [](ChainComputation&) {
             return 0;
         };
-        std::function<int(TritopComputation&)> feature_point_identification = [](TritopComputation&) {
+        std::function<int(ChainComputation&)> feature_point_identification = [](ChainComputation&) {
             return 0;
         };
-        std::function<bool(TritopComputation&, bool)> remove_points_on_barcode =
-            [](TritopComputation&, bool) { return false; };
-        std::function<int(TritopComputation&)> resect_points = [](TritopComputation&) {
+        std::function<bool(ChainComputation&, bool)> remove_points_on_barcode =
+            [](ChainComputation&, bool) { return false; };
+        std::function<int(ChainComputation&)> resect_points = [](ChainComputation&) {
             return 0;
         };
-        std::function<void(TritopComputation&)> scale_bar_identification = [](TritopComputation&) {};
-        std::function<int(TritopComputation&)> count_unblocked_scalebars =
-            [](TritopComputation& c) { return c.unblocked_scalebars; };
-        std::function<std::vector<int>(TritopComputation&)> identify_adapter_points =
-            [](TritopComputation&) { return std::vector<int>{}; };
-        std::function<bool(TritopComputation&, const std::vector<int>&)> remove_points_by_size =
-            [](TritopComputation&, const std::vector<int>&) { return false; };
-        std::function<bool(TritopComputation&)> remove_image_observations =
-            [](TritopComputation&) { return false; };
-        std::function<bool(TritopComputation&)> remove_points_by_distance =
-            [](TritopComputation&) { return false; };
-        std::function<bool(TritopComputation&)> remove_by_observation_angle =
-            [](TritopComputation&) { return false; };
-        std::function<void(TritopComputation&)> mark_outlier = [](TritopComputation&) {};
-        std::function<void(TritopComputation&)> calc_scale_bar_discrepancies =
-            [](TritopComputation&) {};
-        std::function<bool(TritopComputation&, bool)> transform_by_points =
-            [](TritopComputation&, bool) { return true; };
-        std::function<bool(TritopComputation&)> transform_by_cross = [](TritopComputation&) {
+        std::function<void(ChainComputation&)> scale_bar_identification = [](ChainComputation&) {};
+        std::function<int(ChainComputation&)> count_unblocked_scalebars =
+            [](ChainComputation& c) { return c.unblocked_scalebars; };
+        std::function<std::vector<int>(ChainComputation&)> identify_adapter_points =
+            [](ChainComputation&) { return std::vector<int>{}; };
+        std::function<bool(ChainComputation&, const std::vector<int>&)> remove_points_by_size =
+            [](ChainComputation&, const std::vector<int>&) { return false; };
+        std::function<bool(ChainComputation&)> remove_image_observations =
+            [](ChainComputation&) { return false; };
+        std::function<bool(ChainComputation&)> remove_points_by_distance =
+            [](ChainComputation&) { return false; };
+        std::function<bool(ChainComputation&)> remove_by_observation_angle =
+            [](ChainComputation&) { return false; };
+        std::function<void(ChainComputation&)> mark_outlier = [](ChainComputation&) {};
+        std::function<void(ChainComputation&)> calc_scale_bar_discrepancies =
+            [](ChainComputation&) {};
+        std::function<bool(ChainComputation&, bool)> transform_by_points =
+            [](ChainComputation&, bool) { return true; };
+        std::function<bool(ChainComputation&)> transform_by_cross = [](ChainComputation&) {
             return true;
         };
-        std::function<bool(TritopComputation&)> transform_next_to_cad = [](TritopComputation&) {
+        std::function<bool(ChainComputation&)> transform_next_to_cad = [](ChainComputation&) {
             return true;
         };
-        std::function<void(TritopComputation&)> compute_normals = [](TritopComputation&) {};
-        std::function<int(TritopComputation&)> get_number_of_coded_points = [](TritopComputation&) {
+        std::function<void(ChainComputation&)> compute_normals = [](ChainComputation&) {};
+        std::function<int(ChainComputation&)> get_number_of_coded_points = [](ChainComputation&) {
             return 0;
         };
-        std::function<int(TritopComputation&)> get_number_of_object_points =
-            [](TritopComputation&) { return 0;
+        std::function<int(ChainComputation&)> get_number_of_object_points =
+            [](ChainComputation&) { return 0;
         };
-        std::function<void(TritopComputation&)> reset_spline_orientations = [](TritopComputation&) {
+        std::function<void(ChainComputation&)> reset_spline_orientations = [](ChainComputation&) {
         };
-        std::function<bool(TritopComputation&)> prepare_pre_orientation = [](TritopComputation&) {
+        std::function<bool(ChainComputation&)> prepare_pre_orientation = [](ChainComputation&) {
             return true;
         };
-        std::function<void(TritopComputation&)> block_duplicate_coded_points_from_vmr =
-            [](TritopComputation&) {};
+        std::function<void(ChainComputation&)> block_duplicate_coded_points_from_vmr =
+            [](ChainComputation&) {};
     };
 
     std::vector<std::shared_ptr<OriImage>> images;
@@ -501,7 +501,7 @@ public:
     std::vector<double> max_rel_rms_gate_seen;
     Hooks hooks;
 
-    TritopComputation(std::vector<std::shared_ptr<OriImage>> images_,
+    ChainComputation(std::vector<std::shared_ptr<OriImage>> images_,
                       std::shared_ptr<Calibration> calibration_ = nullptr,
                       int mode_robogrammetry_ = 0, Hooks overrides = {});
 
