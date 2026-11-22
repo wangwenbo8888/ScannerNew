@@ -17,5 +17,5 @@
 
 ```powershell
 cmake --build build --config Release
-ctest --test-dir build -C Release -R PhotogramGolden --output-on-failure
+ctest --test-dir build -C Release -R test_photogram_golden --output-on-failure
 ```

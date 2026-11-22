@@ -47,13 +47,20 @@ std::string slurp(const std::string& path) {
     return std::string((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
 }
 
-size_t countRegularByExt(const std::string& dir, const std::string& ext) {
+// 目录计数三态（I-1 修复：列举失败不得吞成 0 静默跳绿）：
+//   -1＝目录存在但列举失败（权限/占用等，ec 非零）——调用方必须响亮 FAIL
+//    0＝目录不存在或空（该侧数据未部署）
+//   >0＝该侧实际文件数
+int countRegularByExt(const std::string& dir, const std::string& ext) {
     std::error_code ec;
     if (!fs::is_directory(fs::path(dir), ec)) return 0;
     size_t n = 0;
-    for (auto& e : fs::directory_iterator(fs::path(dir), ec))
-        if (e.is_regular_file() && e.path().extension().string() == ext) ++n;
-    return n;
+    for (fs::directory_iterator it(fs::path(dir), ec), end; !ec && it != end;
+         it.increment(ec)) {
+        std::error_code fec;   // 单条目状态失败按非普通文件跳过（不抛不中断计数）
+        if (it->is_regular_file(fec) && it->path().extension().string() == ext) ++n;
+    }
+    return ec ? -1 : (int)n;
 }
 
 // 首差异定位：图名＋行号（1 基，含表头）＋两侧该行内容（去 CR）
@@ -79,14 +86,27 @@ std::string describeDiff(const std::string& img, const std::string& mine, const 
 }  // namespace
 
 TEST(DetectionGolden, Full190ByteIdentical) {
-    // 1) 数据就位检查：photos/*.png 与 golden/*.points.csv 各 >= 190
-    size_t nPng = countRegularByExt(kPhotosDir, ".png");
-    size_t nCsv = countRegularByExt(kGoldenDir, ".csv");
-    if (nPng < 190 || nCsv < 190)
-        GTEST_SKIP() << "golden 数据未就位 (photos " << nPng << "/190, golden " << nCsv
-                     << "/190), 见 test_data/photogrammetry/README.md";
-    ASSERT_EQ(nPng, size_t{190}) << "photos 应恰为认证 190 张";
-    ASSERT_EQ(nCsv, size_t{190}) << "golden 应恰为认证 190 份";
+    // 1) 数据就位三态门（I-1 修复：部分在场禁 SKIP 静默跳绿）：
+    //    -1＝目录在场但列举失败→响亮 FAIL；0＝该侧整体缺席；0<n<190＝部分在场
+    //    （拷贝中断/损坏）→响亮 FAIL；只有整体缺席才 SKIP（全新检出未部署）。
+    int nPng = countRegularByExt(kPhotosDir, ".png");
+    int nCsv = countRegularByExt(kGoldenDir, ".csv");
+    ASSERT_GE(nPng, 0) << "photos 目录存在但列举失败（权限/占用），不得静默跳: " << kPhotosDir;
+    ASSERT_GE(nCsv, 0) << "golden 目录存在但列举失败（权限/占用），不得静默跳: " << kGoldenDir;
+    auto partialMsg = [nPng, nCsv] {
+        return "数据部分在场: photos=" + std::to_string(nPng) + "/190, golden=" +
+               std::to_string(nCsv) +
+               "/190——数据损坏，查 test_data/photogrammetry/README.md 再生成";
+    };
+    if (nPng > 0 && nPng < 190) FAIL() << partialMsg();
+    if (nCsv > 0 && nCsv < 190) FAIL() << partialMsg();
+    if (nPng == 0 && nCsv == 0)
+        GTEST_SKIP() << "数据未部署 (photos 0/190, golden 0/190), 见 test_data/photogrammetry/README.md";
+    if (nPng == 0 || nCsv == 0)
+        GTEST_SKIP() << "数据未整备: photos=" << nPng << "/190, golden=" << nCsv
+                     << "/190（一侧整体缺席，无对账基准）, 见 test_data/photogrammetry/README.md";
+    ASSERT_EQ(nPng, 190) << partialMsg();   // 覆盖 n>190（数据集被改动）：数量与认证不符
+    ASSERT_EQ(nCsv, 190) << partialMsg();
 
     // 1b) 参数锚：认证参数文件与 DetectParams 默认值一致（默认值漂移会让
     //     「默认参数跑认证数据」的 G1 语义静默失效，故数据在位时强制对账）
