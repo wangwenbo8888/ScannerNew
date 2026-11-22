@@ -16,8 +16,9 @@
 //   - 主工程 OperatorLib 已链 OpenCV（imgcodecs 在 find_package 组件表内），且
 //     本仓既有工具（TEST/speed_optimize frame_source 等）对同类工厂 PNG 一律
 //     cv::imread 解码——采用同款依赖，不引入 Qt；
-//   - 一致性：数据集为 8bit 灰度 PNG（直通，两路径逐字节相同）；16bit 灰度按
-//     沙盒同款公式 v*255/65535 四舍五入复现；其他位深直接报错（数据集不存在）。
+//   - 一致性：仅支持 8/16bit 灰度输入（本数据集为 8bit 灰度 PNG，两路径逐字节
+//     相同；16bit 灰度按沙盒同款公式 v*255/65535 四舍五入复现）；彩色输入经
+//     OpenCV BT.601 转灰度，与沙盒 Qt 转换不同——逐字节等效仅对灰度数据成立。
 #include "photogram_detect.h"
 
 #include "ellipse_detector.h"
@@ -71,8 +72,12 @@ DetectSummary photogramDetectDirectory(const std::string& dir,
     namespace fs = std::filesystem;
     fs::path d = fs::absolute(fs::path(dir));
     if (!fs::is_directory(d)) throw std::runtime_error("照片目录不存在: " + d.string());
+    codedOut.clear();          // 复用安全：入口清空，杜绝「追加语义」隐患
+    uncodedOut.clear();
+    if (rowsOut) rowsOut->clear();
     std::vector<std::string> files;
     for (auto& e : fs::directory_iterator(d)) {
+        if (!e.is_regular_file()) continue;   // 只收普通文件（防 *.png 同名子目录）
         std::string ext = e.path().extension().string();
         for (auto& c : ext) c = (char)std::tolower((unsigned char)c);
         if (ext == ".png" || ext == ".jpg" || ext == ".jpeg")

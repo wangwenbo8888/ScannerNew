@@ -2,3 +2,7 @@
 *
 !README.md
 !.gitignore
+# 261122 摄影测量：主题 README 随库（数据/参数文件仍不入库）
+!photogrammetry/
+photogrammetry/*
+!photogrammetry/README.md

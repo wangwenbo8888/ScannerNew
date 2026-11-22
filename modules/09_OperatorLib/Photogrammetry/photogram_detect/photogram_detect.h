@@ -45,7 +45,7 @@ struct DetectRow {
 
 /// 照片目录 → 标志点像点（编码 pointId>=0 按认证 ID 空间（msb，见文件头）；
 /// 未编码 pointId=-1）
-/// 图像格式：png/jpg（大小写不敏感），按文件名排序处理。
+/// 图像格式：png/jpg/jpeg（大小写不敏感），按文件名排序处理。
 /// 解码与沙盒路径逐字节一致：8bit 灰度直通；16bit 灰度 v*255/65535 四舍五入（同款公式）。
 /// 目录不存在/无图像/解码失败 → 抛 std::runtime_error（快失败，由调用方处置）。
 /// rowsOut（可选）＝逐行全字段（含 rawCode/overexposed），供 G1 门复算 CSV。
