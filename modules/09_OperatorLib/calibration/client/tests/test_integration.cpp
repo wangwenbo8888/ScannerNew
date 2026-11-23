@@ -4,6 +4,7 @@
 #include <calibration/client/board_numbering.h>
 #include <calibration/client/station_gate.h>
 #include <opencv2/imgcodecs.hpp>
+#include <opencv2/imgproc.hpp>   // cv::circle
 #include <cstdio>
 #include <filesystem>
 

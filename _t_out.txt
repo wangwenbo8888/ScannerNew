@@ -1,0 +1,6 @@
+Running main() from D:\workfold0822\JEAMMWARE261116\build\_deps\googletest-src\googletest\src\gtest_main.cc
+Note: Google Test filter = *G3G4*
+[==========] Running 1 test from 1 test suite.
+[----------] Global test environment set-up.
+[----------] 1 test from ReconstructGolden
+[ RUN      ] ReconstructGolden.G3G4_CodedPipeline
