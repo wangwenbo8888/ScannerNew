@@ -1,0 +1,1188 @@
+// photogram_reconstruct.cpp —— 编码点重建驱动（v3 认证管线移植的装配层）
+//
+// 逐阶段对位沙盒认证源（数值路径逐句对齐，中间量可逐一对拍）：
+//   步骤1/3   recon_v2.py  undistort_uv / incremental_orient / mini_bba
+//   步骤2     recon_main.py load_obs（连续窗口观测数最大；N=190 时全选）
+//   步骤4     recon_main.py final_bba（LM 50 轮 + 3 轮粗差降权 thr=max(3×med,2.0)）
+//   步骤5/6   optimize_v3.py run_network 定尺（s=Σ(t·d)/Σ(d²)）与 constrained_bba
+//             （sigma 阶梯收紧至约束距离残差 ≤0.02mm 即停）
+// 数学内核＝本目录五件套：relativeOrientationRobust/resectionRobust（Orientation）、
+// PhotogramSolver（Solver）、computeLinear（IntersectionScale）。
+//
+// 关键约定（与认证运行一致的口径，勿改）：
+//   - 投影 u = W2 − F·q0/q2，v = H2 + F·q1/q2，相机沿 −Z 看（前方点 q2<0）；
+//   - 去畸变后观测中心在 (W/2,H/2)＝(844,700)，不是 (CX,CY)；
+//   - PhotogramSolver 的 setRow 列必须严格升序（约束行 ja>jb 时整行换序）；
+//   - LM 接受准则新旧 Phi 同权重口径（加权 Phi 对加权 Phi）；
+//   - dxn/dyn/NS/duP/dvP 与认证源逐字对应：
+//       dxn=[−F/q2, 0, F·q0/q2²]、dyn=[0, −F/q2, F·q1/q2²]，
+//       duP=dxn·R、dvP=−(dyn·R)、NS=skew(q 形)·J_left(w)，
+//       duW=dxn·NS、dvW=−(dyn·NS)；cam0 固定（无位姿列），cam_i 列=b0..b0+5
+//     （b0=(i−1)·6，δw 三个＋δXc 三个），点列=BASE_PT+3j 起。
+#include "photogram_reconstruct.h"
+
+#include <Eigen/Dense>
+
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <fstream>
+#include <functional>
+#include <iomanip>
+#include <limits>
+#include <map>
+#include <memory>
+#include <numeric>
+#include <set>
+#include <stdexcept>
+#include <string>
+#include <tuple>
+#include <utility>
+#include <vector>
+
+#include "IntersectionScale.h"
+#include "Num.h"
+#include "Orientation.h"
+#include "Solver.h"
+
+namespace calib {
+namespace {
+
+// ===========================================================================
+// 认证内参（v3 认证运行实际取值＝recon_v2.py 模块常量；完整精度参考值来自
+// config/camera_calib_1688.json intrinsic.left，22.5°C——两者差 ~1e-5 相对量级，
+// 但本管线初始对/逐片加入阶段对数值轨迹敏感（镜像后方交会解），以认证运行值为准）
+// ===========================================================================
+constexpr int kCamW = 1688, kCamH = 1400;
+constexpr double kFx = 1835.98;
+constexpr double kFy = 1836.19;
+constexpr double kCx = 844.004;
+constexpr double kCy = 722.696;
+constexpr double kK1 = -0.07323;
+constexpr double kK2 = 0.09669;
+constexpr double kP1 = -0.000892;
+constexpr double kP2 = -0.000994;
+constexpr double kK3 = 0.27300;
+constexpr double kF0 = (kFx + kFy) / 2.0;               // 去畸变帧主距
+constexpr double kW2 = kCamW / 2.0, kH2 = kCamH / 2.0;  // 去畸变帧中心
+
+// ===========================================================================
+// 管线常量（沙盒认证值）
+// ===========================================================================
+constexpr int kImgMinObs = 3;             // 每张照片最少编码观测数
+constexpr int kPairCandidates = 10;       // 初始对候选数（按公共编码数排序取前 10）
+constexpr int kPairMinCommon = 5;
+constexpr double kRelOriMaxRms = 10.0;    // 初始对相对定向门
+constexpr double kResectionMaxRms = 20.0; // 逐片后方交会门
+constexpr int kResectionMinCommon = 3;    // 加入网络所需最少公共已定点
+constexpr int kIntersectMaxViewers = 3;      // 交会新点最多使用的已定向片数
+constexpr double kSeedRejectPx = 30.0;       // 种子粗差拒收门（回投自身观测最差残差 px）
+constexpr double kPruneGrossPx = 100.0;      // mini-BBA 前粗差点剪除门（仅真粗差；
+                                             // 早期网正常点最差重投影可达 30~60px）
+constexpr int kMiniBbaMinCams = 5;           // mini-BBA 起步片数（认证节奏每 5 片）
+constexpr int kMiniBbaEvery = 5;             // 每定向 5 片做一次 mini-BBA
+constexpr int kBreakFirstJoins = 3;          // 首批加入数（多样性优先破除畸变族）
+constexpr int kMiniBbaMaxIter = 20;
+constexpr int kBbaMaxIter = 50;
+constexpr int kBbaRejectIter = 30;        // 降权轮内 LM 轮数
+constexpr double kRejectWeight = 1e-10;
+constexpr double kRejectFactor = 3.0;
+constexpr double kRejectFloor = 2.0;      // 降权阈下限（px）
+constexpr double kEffWeightGate = 0.5;    // 有效观测权重门
+constexpr double kTargetMm = 0.02;        // 约束阶梯 PASS 门（mm）
+constexpr int kConstrainedMaxIter = 40;
+constexpr double kLamConstrained0 = 1e-6; // 约束平差 λ 初值（scipy 路径同值）
+constexpr double kLamConstrainedDown = 0.3;
+constexpr double kLamConstrainedMin = 1e-12;
+constexpr double kLamConstrainedMax = 1e12;
+constexpr double kSolverWFloor = 1e-8;    // 无约束 BBA 行权下限（认证同值）
+
+// 分级门（设计文档 §二分级口径）
+constexpr int kGradeAViews = 10;
+constexpr double kGradeARmsPx = 0.5;
+constexpr int kGradeBViews = 6;
+constexpr double kGradeBRmsPx = 0.8;
+
+// 调试日志（JMW_PHOTOGRAM_DEBUG=1 时 stderr 输出各阶段中间量，格式对齐沙盒认证日志
+// 便于逐行对拍；发布路径零开销）
+bool debugLog() {
+    static const bool on = std::getenv("JMW_PHOTOGRAM_DEBUG") != nullptr;
+    return on;
+}
+void dlog(const std::string& msg) {
+    if (debugLog()) std::fprintf(stderr, "%s\n", msg.c_str());
+}
+std::string fmt(double v, int prec) {
+    char buf[64];
+    std::snprintf(buf, sizeof(buf), "%.*f", prec, v);
+    return buf;
+}
+
+// ===========================================================================
+// 步骤 1：去畸变（recon_v2.undistort_uv 逐字对齐）
+// ===========================================================================
+std::pair<double, double> undistortUv(double u, double v) {
+    double x0 = (u - kCx) / kFx;
+    double y0 = (v - kCy) / kFy;
+    double x = x0, y = y0;
+    for (int i = 0; i < 30; ++i) {
+        double r2 = x * x + y * y;
+        double icd = 1.0 / (1.0 + kK1 * r2 + kK2 * r2 * r2 + kK3 * r2 * r2 * r2);
+        double dx = 2.0 * kP1 * x * y + kP2 * (r2 + 2.0 * x * x);
+        double dy = kP1 * (r2 + 2.0 * y * y) + 2.0 * kP2 * x * y;
+        x = (x0 - dx) * icd;
+        y = (y0 - dy) * icd;
+    }
+    return {x * kF0 + kCamW / 2.0, y * kF0 + kCamH / 2.0};  // 主点平移到 W/2,H/2
+}
+
+// ===========================================================================
+// 数据形态
+// ===========================================================================
+struct UObs {
+    int pid = -1;
+    double u = 0.0, v = 0.0;   // 去畸变像素
+};
+struct ObsImage {
+    std::string name;
+    std::vector<UObs> obs;     // 保持检测行序
+};
+
+// 认证数据路径量化：沙盘认证管线消费检测 CSV（%.3f 文本）回读的观测，本驱动
+// 的入口是内存像点（全精度）——相对定向稳健路径在近退化对上（如 000102+000114
+// 认证 ret=-3.01）对 1e-4px 级输入差也会翻转分支，必须在去畸变前按 %.3f 量化
+// 对齐认证数据面（printf 十进制舍入语义，snprintf→atof 往返逐位复刻）
+double quantizePx3(double v) {
+    char buf[32];
+    std::snprintf(buf, sizeof(buf), "%.3f", v);
+    return std::atof(buf);
+}
+
+// 步骤 2：去畸变 + 连续窗口选片（recon_main.load_obs 对齐）
+std::vector<ObsImage> buildObsImages(const std::vector<ImageObservation>& coded, int windowN) {
+    std::map<std::string, std::vector<UObs>> byName;   // 名字有序＝照片排序
+    for (const auto& o : coded) {
+        if (o.pointId < 0) continue;
+        auto [u2, v2] = undistortUv(quantizePx3(o.u), quantizePx3(o.v));
+        byName[o.imageName].push_back(UObs{o.pointId, u2, v2});
+    }
+    std::vector<ObsImage> imgs;
+    for (auto& [name, obs] : byName)
+        if ((int)obs.size() >= kImgMinObs) imgs.push_back(ObsImage{name, std::move(obs)});
+    if (windowN <= 0 || (int)imgs.size() <= windowN) {
+        if (debugLog()) {
+            long long tot = 0;
+            for (auto& im : imgs) tot += (long long)im.obs.size();
+            dlog("照片 " + std::to_string(imgs.size()) + " 张 (编码观测 " +
+                 std::to_string(tot) + ", 全选)");
+        }
+        return imgs;
+    }
+    // 连续窗口：窗口内观测总数最大（并列取先，认证同款单遍扫描）
+    std::vector<long long> counts(imgs.size());
+    for (size_t i = 0; i < imgs.size(); ++i) counts[i] = (long long)imgs[i].obs.size();
+    long long bestSum = 0;
+    size_t bestStart = 0;
+    long long run = 0;
+    for (size_t i = 0; i < imgs.size(); ++i) {
+        run += counts[i];
+        if (i >= (size_t)windowN) run -= counts[i - windowN];
+        if (i >= (size_t)windowN - 1 && run > bestSum) {
+            bestSum = run;
+            bestStart = i + 1 - windowN;
+        }
+    }
+    dlog("连续窗口: " + imgs[bestStart].name + "~" + imgs[bestStart + windowN - 1].name + " (" +
+         std::to_string(bestSum) + " 编码观测)");
+    return std::vector<ObsImage>(imgs.begin() + bestStart, imgs.begin() + bestStart + windowN);
+}
+
+// 零畸变 io（观测已去畸变；定向内核走恒等 corrected_pixel）
+struct IdentityIO : pg::DistortionIO {
+    std::pair<double, double> corrected_pixel(double x, double y, double) const override {
+        return {x, y};
+    }
+};
+
+// SO(3) 左雅可比（photogrammetry_pipeline.J_left 对齐）
+Eigen::Matrix3d jLeft(const Eigen::Vector3d& w) {
+    Eigen::Matrix3d K;
+    K << 0.0, -w[2], w[1], w[2], 0.0, -w[0], -w[1], w[0], 0.0;
+    double th = w.norm();
+    if (th < 1e-5) {
+        Eigen::Matrix3d KK = K * K;
+        return Eigen::Matrix3d::Identity() + 0.5 * K + KK / 6.0;
+    }
+    Eigen::Matrix3d KK = K * K;
+    return Eigen::Matrix3d::Identity() + (1.0 - std::cos(th)) / (th * th) * K +
+           (th - std::sin(th)) / (th * th * th) * KK;
+}
+
+// ===========================================================================
+// BBA 共用：行构建（recon_v2.mini_bba / recon_main.final_bba / optimize_v3
+// constrained_bba 的 build_rows 同一数学体）
+// ===========================================================================
+struct BbaRow {
+    std::vector<int> cols;        // 严格升序
+    std::vector<double> vu, vv;   // u/v 行系数（与 cols 对齐）
+    double ru = 0.0, rv = 0.0;    // 残差（观测 − 投影）
+    double w = 1.0;
+};
+
+// 单观测行：ci=相机序（0 固定），j=点列，basePt=点列起点
+BbaRow buildImgRow(int ci, int j, double u, double v, const std::vector<Eigen::Vector3d>& wc,
+                   const std::vector<Eigen::Vector3d>& Xc, const Eigen::MatrixXd& Pt,
+                   int basePt) {
+    BbaRow row;
+    row.w = 1.0;
+    Eigen::Matrix3d R = pg::rodrigues(wc[ci]);
+    Eigen::Matrix3d Jl = jLeft(wc[ci]);
+    Eigen::Vector3d q = R * (Pt.row(j).transpose() - Xc[ci]);
+    double xn = -kF0 * q[0] / q[2];
+    double yn = -kF0 * q[1] / q[2];
+    row.ru = u - (kW2 + xn);
+    row.rv = v - (kH2 - yn);
+    double invz = 1.0 / q[2];
+    Eigen::Vector3d dxn(-kF0 * invz, 0.0, kF0 * q[0] * invz * invz);
+    Eigen::Vector3d dyn(0.0, -kF0 * invz, kF0 * q[1] * invz * invz);
+    // 认证源 duP = dxn @ R（numpy 一维＝行向量）→ 本处 Rᵀ·dxn（列向量同值）
+    Eigen::Vector3d duP = R.transpose() * dxn;
+    Eigen::Vector3d dvP = -(R.transpose() * dyn);
+    int c0 = basePt + 3 * j;
+    if (ci == 0) {
+        row.cols = {c0, c0 + 1, c0 + 2};
+        row.vu = {duP[0], duP[1], duP[2]};
+        row.vv = {dvP[0], dvP[1], dvP[2]};
+    } else {
+        Eigen::Matrix3d NS = Eigen::Matrix3d::Zero();
+        NS(0, 1) = q[2]; NS(0, 2) = -q[1];
+        NS(1, 0) = -q[2]; NS(1, 2) = q[0];
+        NS(2, 0) = q[1]; NS(2, 1) = -q[0];
+        NS = NS * Jl;
+        Eigen::Vector3d duW = NS.transpose() * dxn;
+        Eigen::Vector3d dvW = -(NS.transpose() * dyn);
+        int b0 = (ci - 1) * 6;
+        row.cols = {b0, b0 + 1, b0 + 2, b0 + 3, b0 + 4, b0 + 5, c0, c0 + 1, c0 + 2};
+        row.vu = {duW[0], duW[1], duW[2], -duP[0], -duP[1], -duP[2], duP[0], duP[1], duP[2]};
+        row.vv = {dvW[0], dvW[1], dvW[2], -dvP[0], -dvP[1], -dvP[2], dvP[0], dvP[1], dvP[2]};
+    }
+    return row;
+}
+
+// 增量 u/v（位姿更新后直接投影，Phi2/残差共用）
+std::pair<double, double> projectObs(int ci, int j, const std::vector<Eigen::Vector3d>& wc,
+                                     const std::vector<Eigen::Vector3d>& Xc,
+                                     const Eigen::MatrixXd& Pt) {
+    Eigen::Matrix3d R = pg::rodrigues(wc[ci]);
+    Eigen::Vector3d q = R * (Pt.row(j).transpose() - Xc[ci]);
+    return {kW2 - kF0 * q[0] / q[2], kH2 + kF0 * q[1] / q[2]};
+}
+
+// ===========================================================================
+// 步骤 3：定向（内核链 Calibration 多片建网 + 认证逐片加入扩展）
+// ===========================================================================
+struct NetPose {
+    Eigen::Vector3d X0 = Eigen::Vector3d::Zero();
+    Eigen::Matrix3d R = Eigen::Matrix3d::Identity();
+};
+struct IncrementalNet {
+    std::vector<std::string> order;              // 定向次序（插入序）
+    std::map<std::string, NetPose> oriented;
+    std::vector<int> pointOrder;                 // 物点插入序（后方交会 pts3D 顺序对拍用）
+    std::map<int, Eigen::Vector3d> objectPoints;
+};
+
+// mini-BBA 求解核（recon_v2.mini_bba 的 LM 环节对齐；λ 越顶静默放弃）
+// obsList=(cam_idx, pid_col, u, v)；wc/Xc/Pt 就地更新；返回是否至少接受一步
+bool miniBbaCore(const std::vector<std::tuple<int, int, double, double>>& obsList,
+                 std::vector<Eigen::Vector3d>& wc, std::vector<Eigen::Vector3d>& Xc,
+                 Eigen::MatrixXd& Pt, int maxIter) {
+    int nCams = (int)wc.size();
+    int npid = (int)Pt.rows();
+    int basePt = 6 * (nCams - 1);
+    int nunk = basePt + 3 * npid;
+    bool anyAccepted = false;
+    double lam = pg::LAM0;
+    for (int iter = 0; iter < maxIter; ++iter) {
+        std::vector<BbaRow> rows;
+        rows.reserve(obsList.size());
+        for (auto& [ci, j, u, v] : obsList)
+            rows.push_back(buildImgRow(ci, j, u, v, wc, Xc, Pt, basePt));
+        double phi = 0.0;
+        for (auto& r : rows) phi += r.ru * r.ru + r.rv * r.rv;
+
+        std::vector<double> delta;
+        while (true) {
+            pg::PhotogramSolver s(nunk);
+            for (auto& r : rows) {
+                s.setRow(r.cols, r.vu, r.ru, 1.0);
+                s.setRow(r.cols, r.vv, r.rv, 1.0);
+            }
+            if (s.solveLevenbergMarquardt(lam)) {
+                delta = s.getX();
+                break;
+            }
+            lam *= pg::LAM_UP;
+            if (lam > pg::LAM_MAX) return anyAccepted;   // 数值停滞：本轮放弃（认证同款）
+        }
+        std::vector<Eigen::Vector3d> wc2 = wc, Xc2 = Xc;
+        Eigen::MatrixXd Pt2 = Pt;
+        for (int ci = 1; ci < nCams; ++ci) {
+            int b = (ci - 1) * 6;
+            for (int k = 0; k < 3; ++k) {
+                wc2[ci][k] = wc[ci][k] + delta[b + k];
+                Xc2[ci][k] = Xc[ci][k] + delta[b + 3 + k];
+            }
+        }
+        for (int i = 0; i < npid; ++i)
+            for (int k = 0; k < 3; ++k) Pt2(i, k) = Pt(i, k) + delta[basePt + 3 * i + k];
+        double phi2 = 0.0;
+        for (auto& [ci, j, u, v] : obsList) {
+            auto [pu, pv] = projectObs(ci, j, wc2, Xc2, Pt2);
+            phi2 += (u - pu) * (u - pu) + (v - pv) * (v - pv);
+        }
+        if (debugLog())
+            dlog("      miniBba cams=" + std::to_string(nCams) + " pts=" + std::to_string(npid) +
+                 " it" + std::to_string(iter) + " phi=" + fmt(phi, 4) + " phi2=" + fmt(phi2, 4) +
+                 " lam=" + fmt(lam, 9) + (phi2 <= phi ? " 接受" : " 拒绝"));
+        if (phi2 <= phi) {
+            wc = wc2;
+            Xc = Xc2;
+            Pt = Pt2;
+            anyAccepted = true;
+            lam = std::max(lam * pg::LAM_DOWN, pg::LAM_MIN);
+        } else {
+            lam = std::min(lam * pg::LAM_UP, pg::LAM_MAX);
+        }
+    }
+    return anyAccepted;
+}
+
+// mini-BBA（IncrementalNet 包装：观测装配＋写回）
+void miniBba(const std::vector<ObsImage>& imgs, IncrementalNet& net, int maxIter) {
+    std::vector<std::tuple<int, int, double, double>> obsList;  // (cam_idx, pid_col, u, v)
+    std::vector<std::string> names = net.order;
+    std::sort(names.begin(), names.end());                      // 认证 sorted(oriented.keys())
+    std::map<std::string, int> camIdx;
+    for (size_t i = 0; i < names.size(); ++i) camIdx[names[i]] = (int)i;
+    std::map<int, int> pidCol;
+    std::vector<int> pids;
+    std::map<std::string, const std::vector<UObs>*> obsByName;
+    for (auto& im : imgs) obsByName[im.name] = &im.obs;
+    for (auto& n : net.order) {
+        auto* obs = obsByName[n];
+        if (!obs) continue;
+        for (auto& o : *obs) {
+            if (!net.objectPoints.count(o.pid)) continue;
+            if (!pidCol.count(o.pid)) {
+                pidCol[o.pid] = (int)pids.size();
+                pids.push_back(o.pid);
+            }
+            obsList.emplace_back(camIdx[n], pidCol[o.pid], o.u, o.v);
+        }
+    }
+    if ((int)obsList.size() < 10) return;
+    // pids 升序（认证 sorted(set(...))）
+    std::sort(pids.begin(), pids.end());
+    pidCol.clear();
+    for (size_t i = 0; i < pids.size(); ++i) pidCol[pids[i]] = (int)i;
+    for (auto& t : obsList) std::get<1>(t) = pidCol[pids[std::get<1>(t)]];
+
+    std::vector<Eigen::Vector3d> wc(names.size()), Xc(names.size());
+    for (size_t i = 0; i < names.size(); ++i) {
+        wc[i] = pg::rotvecFromMatrix(net.oriented[names[i]].R);
+        Xc[i] = net.oriented[names[i]].X0;
+    }
+    Eigen::MatrixXd Pt = Eigen::MatrixXd::Zero(pids.size(), 3);
+    for (size_t i = 0; i < pids.size(); ++i) Pt.row(i) = net.objectPoints[pids[i]].transpose();
+
+    if (!miniBbaCore(obsList, wc, Xc, Pt, maxIter)) return;
+
+    for (size_t i = 0; i < names.size(); ++i)
+        net.oriented[names[i]] = NetPose{Xc[i], pg::rodrigues(wc[i])};
+    for (size_t i = 0; i < pids.size(); ++i) net.objectPoints[pids[i]] = Pt.row(i).transpose();
+}
+
+bool incrementalOrient(const std::vector<ObsImage>& imgs, IncrementalNet& net) {
+    auto io = std::make_shared<IdentityIO>();
+    pg::CoordinateTransformation ct(kCamW, kCamH);
+    auto cam = std::make_shared<pg::OriCamera>(kCamW, kCamH, io, kF0, ct);
+    auto baseCam = std::make_shared<pg::IsCamera>(kCamW, kCamH, kF0);
+
+    int n = (int)imgs.size();
+    std::vector<std::set<int>> pidSets(n);
+    std::map<std::string, const std::vector<UObs>*> obsByName;
+    for (int i = 0; i < n; ++i) {
+        obsByName[imgs[i].name] = &imgs[i].obs;
+        for (auto& o : imgs[i].obs) pidSets[i].insert(o.pid);
+    }
+
+    // 单点交会核（≥2 视片，最多 kIntersectMaxViewers 张）＋各视片回投最差残差
+    // （px）。viewers＝(片名, 位姿) 且各片已含该点观测。返回 {P, worst}；P 为空
+    // 表示无冗余解。数学＝认证 computeLinear 路径。
+    auto intersectFromViewers =
+        [&](int pid,
+            const std::vector<std::tuple<std::string, const NetPose*, const UObs*>>& viewers)
+        -> std::pair<std::optional<Eigen::Vector3d>, double> {
+        if (viewers.size() < 2) return {{}, 0.0};
+        std::vector<pg::IntersectionObservation> inter;
+        inter.reserve(viewers.size());
+        for (auto& [vname, vpose, vobs] : viewers) {
+            (void)vname;
+            pg::IntersectionObservation io_;
+            io_.u = vobs->u;
+            io_.v = vobs->v;
+            io_.O = vpose->X0;
+            io_.rot3 = vpose->R;
+            io_.camera = baseCam->bind(io_.O, io_.rot3);
+            inter.push_back(io_);
+        }
+        auto P = pg::computeLinear(inter);
+        if (!P) return {{}, std::numeric_limits<double>::infinity()};
+        double worst = 0.0;
+        for (size_t k = 0; k < inter.size(); ++k) {
+            auto pr = inter[k].camera->computeImagePoint(*P);
+            if (!pr) return {{}, std::numeric_limits<double>::infinity()};
+            worst = std::max(worst, std::hypot(inter[k].u - pr->first, inter[k].v - pr->second));
+        }
+        return {P, worst};
+    };
+
+    // 收集某点在某网已定向片中的视片（m.order 序，截断至 kIntersectMaxViewers）
+    auto collectViewers = [&](IncrementalNet& m, int pid) {
+        std::vector<std::tuple<std::string, const NetPose*, const UObs*>> viewers;
+        for (auto& oname : m.order) {
+            for (auto& o2 : *obsByName[oname]) {
+                if (o2.pid == pid) {
+                    viewers.emplace_back(oname, &m.oriented[oname], &o2);
+                    break;
+                }
+            }
+            if ((int)viewers.size() >= kIntersectMaxViewers) break;
+        }
+        return viewers;
+    };
+
+    auto intersectOne = [&](IncrementalNet& m, int pid, std::vector<std::string>& viewersOut)
+        -> std::pair<std::optional<Eigen::Vector3d>, double> {
+        auto viewers = collectViewers(m, pid);
+        for (auto& v : viewers) viewersOut.push_back(std::get<0>(v));
+        return intersectFromViewers(pid, viewers);
+    };
+
+    // 交会定种（认证逐片加入路径同款：新点需 ≥2 张已定向片可见，最多取 3 张）。
+    // 仅拒粗差级种子（回投自身观测最差残差 >30px）：认证语义里此类种子会被
+    // mini-BBA 炸到无穷远成为惰性粗差（其 LM 步长被大残差锁死、位姿受保护），
+    // 本驱动 mini-BBA 会把它们拟合进位姿（实测扭曲网络）；中等残差（~11px，
+    // 6 点近共面网的固有水平）照收，由全局 BBA 降权消化。
+    auto intersectNewPoints = [&](IncrementalNet& m, const std::vector<UObs>& triggerObs) {
+        for (auto& o : triggerObs) {
+            if (m.objectPoints.count(o.pid)) continue;
+            std::vector<std::string> viewers;
+            auto [P, worst] = intersectOne(m, o.pid, viewers);
+            if (!P) continue;
+            if (debugLog())
+                dlog("      交会 pid=" + std::to_string(o.pid) + " viewers=" +
+                     std::to_string(viewers.size()) + " |P|=" + fmt(P->norm(), 4) +
+                     " 最差重投影=" + fmt(worst, 3) + "px" +
+                     (worst <= kSeedRejectPx ? "" : " → 拒收"));
+            if (worst > kSeedRejectPx) continue;   // 粗差级种子拒收
+            if (!m.objectPoints.count(o.pid)) m.pointOrder.push_back(o.pid);
+            m.objectPoints[o.pid] = *P;
+        }
+    };
+
+    // 1) 初始对：按公共编码数降序（并列按 i、j 降序＝认证 tuple 逆序）取前 10 试对
+    std::vector<std::tuple<int, int, int>> pairScores;  // (cnt, i, j)
+    for (int i = 0; i < n; ++i)
+        for (int j = i + 1; j < n; ++j) {
+            int cnt = 0;
+            for (int pid : pidSets[i])
+                if (pidSets[j].count(pid)) ++cnt;
+            if (cnt >= kPairMinCommon) pairScores.emplace_back(cnt, i, j);
+        }
+    std::sort(pairScores.begin(), pairScores.end(), std::greater<>());
+
+    int i0 = -1, i1 = -1;
+    pg::RelOriRobustResult rr;
+    bool havePair = false;
+    for (size_t k = 0; k < pairScores.size() && k < (size_t)kPairCandidates; ++k) {
+        auto [cnt, i, j] = pairScores[k];
+        std::vector<std::tuple<int, double, double>> L1, L2;
+        for (auto& o : *obsByName[imgs[i].name])
+            if (pidSets[j].count(o.pid)) L1.emplace_back(o.pid, o.u, o.v);
+        for (auto& o : *obsByName[imgs[j].name])
+            if (pidSets[i].count(o.pid)) L2.emplace_back(o.pid, o.u, o.v);
+        rr = pg::relativeOrientationRobust(*cam, *cam, L1, L2, kRelOriMaxRms);
+        if (0.0 <= rr.ret && rr.ret < kRelOriMaxRms) {
+            dlog("  试对 " + imgs[i].name + "+" + imgs[j].name + " (公共" + std::to_string(cnt) +
+                 ")... OK rms=" + fmt(rr.ret, 3));
+            i0 = i;
+            i1 = j;
+            havePair = true;
+            break;
+        }
+        dlog("  试对 " + imgs[i].name + "+" + imgs[j].name + " (公共" + std::to_string(cnt) +
+             ")... 失败 ret=" + fmt(rr.ret, 2));
+    }
+    if (!havePair) {
+        dlog("所有候选对都失败");
+        return false;
+    }
+    dlog("起始对: " + imgs[i0].name + "+" + imgs[i1].name);
+
+    net.order = {imgs[i0].name, imgs[i1].name};
+    net.oriented[imgs[i0].name] = NetPose{rr.pose1.X0, rr.pose1.R};
+    net.oriented[imgs[i1].name] = NetPose{rr.pose2.X0, rr.pose2.R};
+    for (auto& [pid, P] : rr.model_points) {
+        if (!net.objectPoints.count(pid)) net.pointOrder.push_back(pid);
+        net.objectPoints[pid] = P;
+    }
+
+    // 初始模型加密：起始对公共点全集交会（认证 computeLinear 路径）。相对定向
+    // RANSAC 的 6 点子集模型覆盖太窄——远片与其公共常仅 4~5 点，连重交会最小
+    // 点数（RESECTION_MIN_POINTS=5）都不够，多样性站位根本无从尝试入网；以起
+    // 始对位姿交会补全公共点全集后全网站位重交会适定。回投影门 kSeedRejectPx
+    // 拒粗差种子（与认证交会定种同门）。
+    {
+        int densified = 0;
+        for (auto& o : imgs[i0].obs) {
+            if (net.objectPoints.count(o.pid) || !pidSets[i1].count(o.pid)) continue;
+            std::vector<std::string> viewers;
+            auto [P, worst] = intersectOne(net, o.pid, viewers);
+            if (!P || worst > kSeedRejectPx) continue;
+            net.pointOrder.push_back(o.pid);
+            net.objectPoints[o.pid] = *P;
+            ++densified;
+        }
+        dlog("  初始模型加密: +" + std::to_string(densified) + " 点 → " +
+             std::to_string(net.objectPoints.size()));
+    }
+
+    // 单片重交会（含两段式净点重解守护）：obs2D 只含 field 内已定点；
+    // 返回 {可入网, 结果}。两段式说明：认证重交会的幸存者重定向支在本内核
+    // 采样序下常落到病态盆（对拍实测 000020 对认证 5 片态：认证 rms 8.2 /
+    // 本实现 206.8，门 20px 拒收→网络停摆），以第一段的粗差分区做净点重解
+    // （外层 RANSAC 语义，认证词汇内），第二段全点解即恢复认证水平。
+    auto resectImage = [&](int imgIdx, const std::vector<std::pair<int, Eigen::Vector3d>>& field3D,
+                           int* commonOut = nullptr)
+        -> std::pair<bool, pg::ResectionRobustResult> {
+        std::map<int, Eigen::Vector3d> fieldMap;
+        for (auto& [pid, P] : field3D) fieldMap[pid] = P;
+        std::vector<std::tuple<int, double, double>> obs2D;
+        for (auto& o : imgs[imgIdx].obs)
+            if (fieldMap.count(o.pid)) obs2D.emplace_back(o.pid, o.u, o.v);
+        if (commonOut) *commonOut = (int)obs2D.size();
+        if ((int)obs2D.size() < kResectionMinCommon) return {false, {}};
+        auto rr2 = pg::resectionRobust(*cam, obs2D, field3D, kResectionMaxRms);
+        if (!(rr2.ok && rr2.erroneous_ids.empty() && rr2.rms < kResectionMaxRms) &&
+            (rr2.ok || !rr2.erroneous_ids.empty())) {
+            std::set<int> errSet(rr2.erroneous_ids.begin(), rr2.erroneous_ids.end());
+            std::vector<std::tuple<int, double, double>> obsClean;
+            for (auto& [pid, u, v] : obs2D)
+                if (!errSet.count(pid)) obsClean.emplace_back(pid, u, v);
+            std::vector<std::pair<int, Eigen::Vector3d>> ptsClean;
+            for (auto& [pid, P] : field3D)
+                if (!errSet.count(pid)) ptsClean.emplace_back(pid, P);
+            if ((int)obsClean.size() >= pg::RESECTION_MIN_POINTS) {
+                auto rr2b = pg::resectionRobust(*cam, obsClean, ptsClean, kResectionMaxRms);
+                if (rr2b.ok && rr2b.rms < kResectionMaxRms) rr2 = rr2b;
+            }
+        }
+        return {rr2.ok && rr2.rms < kResectionMaxRms, rr2};
+    };
+
+    auto netField = [&]() {
+        std::vector<std::pair<int, Eigen::Vector3d>> v;
+        for (int pid : net.pointOrder) v.emplace_back(pid, net.objectPoints[pid]);
+        return v;
+    };
+
+    // 2a)＋2b) 认证逐片加入环（recon_v2.incremental_orient 同款）：max-common 优先 +
+    //     resectionRobust(rms<20) + 交会定种 + 每 5 片 mini-BBA。
+    // 轨迹口径说明：内核 RANSAC 采样序（Rng.h，固定种子 PCG64）与认证 numpy 流
+    // 不同源（对拍实测同输入重交会解可差出量级），逐片轨迹与认证不可复现也不必
+    // 复现；端点精度由 G3/G4'/G5' 数字门直接证明。
+    // 唯一改动＝首批加入的多样性优先：初始对模型＝相对定向 RANSAC 的 6 点子集
+    // 解＋起始对交会加密，近共面场两视解带 bas-relief 深度畸变连续族，近邻站位
+    // 可在畸变族上以低 rms 入网把网络锁进病态（本内核采样序实测 000002/000004/
+    // 000005 以 5~6px 入网→全网停摆；认证的 6 点子集恰好使近邻站位重交会全败
+    // ——RANSAC 流运气，不可复现）；认证 numpy 流靠 000099 远片以 19.08px 入网
+    // 后经宽基线交会定深自愈。采样序不可复现，改显式几何裁定：前
+    // kBreakFirstJoins 次加入取「视线方向与各已定向片最小夹角」最大的通过者，
+    // 远片位姿近似真值、其宽基线交会新点即锚定真实深度，之后认证 max-common
+    // 环自愈至全网。
+    // 认证语义守护：粗差级交会种子拒收（>30px）＋重交会两段式净点重解
+    // （resectImage 内）。
+    std::set<std::string> inNet(net.order.begin(), net.order.end());
+    std::vector<int> remaining;
+    for (int i = 0; i < n; ++i)
+        if (!inNet.count(imgs[i].name)) remaining.push_back(i);
+    bool diversityForceOff = false;   // 多样性相候选耗尽 → 强制转 max-common
+
+    while (!remaining.empty()) {
+        // 前 kBreakFirstJoins 次加入：多样性优先——通过 robust 门（rms<20）的候
+        // 选中取「视线方向与各已定向片最小夹角」最大者（几何多样性，非片号代
+        // 理：认证幸存者 000099 片号与 000106 仅差 7 但站位迥异）；远片位姿近
+        // 似真值、其宽基线交会新点锚定真实深度。失败/落选者不擦除（此相位
+        // 的网最粗糙，一搏即弃会烧掉整圈站位），max-common 相再试。
+        bool diversityPhase =
+            !diversityForceOff && (int)net.oriented.size() < 2 + kBreakFirstJoins;
+        if (diversityPhase) {
+            Eigen::Vector3d centroid = Eigen::Vector3d::Zero();
+            for (auto& [pid, P] : net.objectPoints) centroid += P;
+            centroid /= (double)std::max<size_t>(net.objectPoints.size(), 1);
+            auto viewDir = [&](const NetPose& p) { return centroid - p.X0; };
+            std::vector<Eigen::Vector3d> netDirs;
+            for (auto& oname : net.order) netDirs.push_back(viewDir(net.oriented[oname]));
+            std::vector<std::pair<int, Eigen::Vector3d>> fieldVec = netField();
+            int pick = -1;
+            double pickAng = -1.0;
+            pg::ResectionRobustResult pickRr;
+            for (int imgIdx : remaining) {
+                int common = 0;
+                for (auto& o : imgs[imgIdx].obs)
+                    if (net.objectPoints.count(o.pid)) ++common;
+                if (common < kResectionMinCommon) continue;
+                auto [ok, rrK] = resectImage(imgIdx, fieldVec, nullptr);
+                if (!ok) continue;   // 留在 remaining，max-common 相再试
+                Eigen::Vector3d dirK = viewDir(NetPose{rrK.pos, rrK.R_c});
+                if (dirK.norm() < 1e-9) continue;
+                double minAng = std::numeric_limits<double>::infinity();
+                for (auto& d : netDirs) {
+                    if (d.norm() < 1e-9) continue;
+                    minAng = std::min(minAng, pg::angleBetween(dirK, d));
+                }
+                if (minAng < std::numeric_limits<double>::infinity() && minAng > pickAng) {
+                    pickAng = minAng;
+                    pick = imgIdx;
+                    pickRr = rrK;
+                }
+            }
+            if (pick < 0) {
+                diversityForceOff = true;
+                continue;
+            }
+            remaining.erase(std::find(remaining.begin(), remaining.end(), pick));
+            net.oriented[imgs[pick].name] = NetPose{pickRr.pos, pickRr.R_c};
+            net.order.push_back(imgs[pick].name);
+            dlog("    resection " + imgs[pick].name +
+                 " (多样性 minAng=" + fmt(pickAng * 57.29577951308232, 1) +
+                 "°, rms=" + fmt(pickRr.rms, 3) + ") 加入");
+            intersectNewPoints(net, imgs[pick].obs);
+        } else {
+            int bestIdx = -1, bestCommon = 0;
+            for (size_t k = 0; k < remaining.size(); ++k) {
+                int common = 0;
+                for (auto& o : imgs[remaining[k]].obs)
+                    if (net.objectPoints.count(o.pid)) ++common;
+                if (common > bestCommon) {
+                    bestCommon = common;
+                    bestIdx = (int)k;
+                }
+            }
+            if (bestIdx < 0 || bestCommon < kResectionMinCommon) break;
+            int next = remaining[bestIdx];
+            remaining.erase(remaining.begin() + bestIdx);
+
+            std::vector<std::pair<int, Eigen::Vector3d>> pts3D = netField();  // 插入序（认证 dict 序）
+            auto [joined, rr2] = resectImage(next, pts3D);
+            if (debugLog())
+                dlog("    resection " + imgs[next].name + " 公共" + std::to_string(bestCommon) +
+                     " → ok=" + std::to_string(rr2.ok ? 1 : 0) + " rms=" + fmt(rr2.rms, 3) +
+                     (joined ? " 加入" : ""));
+            if (joined) {
+                net.oriented[imgs[next].name] = NetPose{rr2.pos, rr2.R_c};
+                net.order.push_back(imgs[next].name);
+
+                // 交会新点：该照片看到、网络还没有（≥2 张已定向片可见，最多取 3 张）
+                intersectNewPoints(net, imgs[next].obs);
+            }
+        }
+
+        if (((int)net.oriented.size() >= kMiniBbaMinCams &&
+             (int)net.oriented.size() % kMiniBbaEvery == 0) ||
+            remaining.empty()) {
+            miniBba(imgs, net, kMiniBbaMaxIter);
+            if ((int)net.oriented.size() % 10 == 0)
+                dlog("  已定向 " + std::to_string(net.oriented.size()) + "/" + std::to_string(n) +
+                     " (点 " + std::to_string(net.objectPoints.size()) + ")");
+        }
+    }
+    dlog("定向完成: " + std::to_string(net.oriented.size()) + "/" + std::to_string(n) +
+         " 影像, " + std::to_string(net.objectPoints.size()) + " 物点");
+    if (debugLog() && std::getenv("JMW_PHOTOGRAM_DUMP") != nullptr) {
+        std::ofstream out(std::getenv("JMW_PHOTOGRAM_DUMP"));
+        out << std::setprecision(17);
+        out << "cams " << net.order.size() << "\n";
+        for (auto& name : net.order) {
+            auto& p = net.oriented[name];
+            out << name << " " << p.X0[0] << " " << p.X0[1] << " " << p.X0[2];
+            for (int r = 0; r < 3; ++r)
+                for (int c = 0; c < 3; ++c) out << " " << p.R(r, c);
+            out << "\n";
+        }
+        out << "pts " << net.pointOrder.size() << "\n";
+        for (int pid : net.pointOrder) {
+            auto& P = net.objectPoints[pid];
+            out << pid << " " << P[0] << " " << P[1] << " " << P[2] << "\n";
+        }
+    }
+    return !net.oriented.empty();
+}
+
+// ===========================================================================
+// 步骤 4：全局 BBA + 粗差降权（recon_main.final_bba / optimize_v3.stage_a 对齐）
+// ===========================================================================
+struct BbaState {
+    std::vector<std::string> names;         // 升序
+    int nCams = 0, npid = 0, basePt = 0, nunk = 0, nobs = 0;
+    std::vector<std::tuple<int, int, double, double>> obsArr;  // (ci, j, u, v)
+    std::vector<int> pids;                  // 升序
+    std::map<int, int> pidCol;
+    std::vector<Eigen::Vector3d> wc, Xc;
+    Eigen::MatrixXd Pt;                     // npid×3
+    std::vector<double> weights, res;
+    double effRms = 0.0;
+};
+
+// 一次 LM 平差（weights 固定）；返回逐观测残差范数
+std::vector<double> runBba(const BbaState& st, std::vector<Eigen::Vector3d>& wc,
+                           std::vector<Eigen::Vector3d>& Xc, Eigen::MatrixXd& Pt,
+                           const std::vector<double>& weights, int maxIter) {
+    std::vector<double> res(st.nobs, 0.0);
+    double lam = pg::LAM0;
+    for (int iter = 0; iter < maxIter; ++iter) {
+        std::vector<BbaRow> rows;
+        rows.reserve(st.obsArr.size());
+        for (size_t oi = 0; oi < st.obsArr.size(); ++oi) {
+            auto& [ci, j, u, v] = st.obsArr[oi];
+            BbaRow r = buildImgRow(ci, j, u, v, wc, Xc, Pt, st.basePt);
+            r.w = weights[oi];
+            rows.push_back(std::move(r));
+        }
+        double phi = 0.0;
+        for (auto& r : rows) phi += r.w * (r.ru * r.ru + r.rv * r.rv);
+
+        std::vector<double> delta;
+        bool lamOver = false;
+        while (true) {
+            pg::PhotogramSolver s(st.nunk);
+            for (auto& r : rows) {
+                double wu = std::max(r.w, kSolverWFloor);
+                s.setRow(r.cols, r.vu, r.ru, wu);
+                s.setRow(r.cols, r.vv, r.rv, wu);
+            }
+            if (s.solveLevenbergMarquardt(lam)) {
+                delta = s.getX();
+                break;
+            }
+            lam *= pg::LAM_UP;
+            if (lam > pg::LAM_MAX) {
+                lamOver = true;
+                break;
+            }
+        }
+        if (lamOver) break;
+
+        std::vector<Eigen::Vector3d> wc2 = wc, Xc2 = Xc;
+        Eigen::MatrixXd Pt2 = Pt;
+        for (int ci = 1; ci < st.nCams; ++ci) {
+            int b = (ci - 1) * 6;
+            for (int k = 0; k < 3; ++k) {
+                wc2[ci][k] = wc[ci][k] + delta[b + k];
+                Xc2[ci][k] = Xc[ci][k] + delta[b + 3 + k];
+            }
+        }
+        for (int i = 0; i < st.npid; ++i)
+            for (int k = 0; k < 3; ++k) Pt2(i, k) = Pt(i, k) + delta[st.basePt + 3 * i + k];
+        double phi2 = 0.0;
+        for (size_t oi = 0; oi < st.obsArr.size(); ++oi) {
+            auto& [ci, j, u, v] = st.obsArr[oi];
+            auto [pu, pv] = projectObs(ci, j, wc2, Xc2, Pt2);
+            phi2 += weights[oi] * ((u - pu) * (u - pu) + (v - pv) * (v - pv));
+        }
+        if (phi2 <= phi) {
+            wc = wc2;
+            Xc = Xc2;
+            Pt = Pt2;
+            lam = std::max(lam * pg::LAM_DOWN, pg::LAM_MIN);
+        } else {
+            lam = std::min(lam * pg::LAM_UP, pg::LAM_MAX);
+        }
+    }
+    for (size_t oi = 0; oi < st.obsArr.size(); ++oi) {
+        auto& [ci, j, u, v] = st.obsArr[oi];
+        auto [pu, pv] = projectObs(ci, j, wc, Xc, Pt);
+        double du = u - pu, dv = v - pv;
+        res[oi] = std::sqrt(du * du + dv * dv);
+    }
+    return res;
+}
+
+double effRmsOf(const std::vector<double>& res, const std::vector<double>& weights) {
+    double s = 0.0;
+    int n = 0;
+    for (size_t i = 0; i < res.size(); ++i) {
+        if (weights[i] > kEffWeightGate) {
+            s += res[i] * res[i];
+            ++n;
+        }
+    }
+    return n > 0 ? std::sqrt(s / n) : std::numeric_limits<double>::infinity();
+}
+
+bool stageA(const std::vector<ObsImage>& imgs, const IncrementalNet& net, int rejectRounds,
+            BbaState& st) {
+    // 观测表（定向次序遍历→按名索引；点集=有观测的已定点）
+    std::map<std::string, const std::vector<UObs>*> obsByName;
+    for (auto& im : imgs) obsByName[im.name] = &im.obs;
+    std::vector<std::tuple<std::string, int, double, double>> obsList;
+    for (auto& n : net.order) {
+        auto* obs = obsByName[n];
+        if (!obs) continue;
+        for (auto& o : *obs)
+            if (net.objectPoints.count(o.pid)) obsList.emplace_back(n, o.pid, o.u, o.v);
+    }
+    if (obsList.empty()) return false;
+
+    st.names.assign(net.order.begin(), net.order.end());
+    std::sort(st.names.begin(), st.names.end());
+    std::map<std::string, int> camIdx;
+    for (size_t i = 0; i < st.names.size(); ++i) camIdx[st.names[i]] = (int)i;
+    std::set<int> pidSet;
+    for (auto& [n, pid, u, v] : obsList) pidSet.insert(pid);
+    st.pids.assign(pidSet.begin(), pidSet.end());
+    for (size_t i = 0; i < st.pids.size(); ++i) st.pidCol[st.pids[i]] = (int)i;
+    st.obsArr.reserve(obsList.size());
+    for (auto& [n, pid, u, v] : obsList)
+        st.obsArr.emplace_back(camIdx[n], st.pidCol[pid], u, v);
+    st.nCams = (int)st.names.size();
+    st.npid = (int)st.pids.size();
+    st.nobs = (int)st.obsArr.size();
+    st.basePt = 6 * (st.nCams - 1);
+    st.nunk = st.basePt + 3 * st.npid;
+
+    st.wc.resize(st.nCams);
+    st.Xc.resize(st.nCams);
+    for (int i = 0; i < st.nCams; ++i) {
+        auto& pose = net.oriented.at(st.names[i]);
+        st.wc[i] = pg::rotvecFromMatrix(pose.R);
+        st.Xc[i] = pose.X0;
+    }
+    st.Pt = Eigen::MatrixXd::Zero(st.npid, 3);
+    for (int i = 0; i < st.npid; ++i) st.Pt.row(i) = net.objectPoints.at(st.pids[i]).transpose();
+    st.weights.assign(st.nobs, 1.0);
+
+    st.res = runBba(st, st.wc, st.Xc, st.Pt, st.weights, kBbaMaxIter);
+    st.effRms = effRmsOf(st.res, st.weights);
+    dlog("  BBA... rms2d = " + fmt(st.effRms, 4) + "px");
+
+    // 粗差降权（thr = max(3×median, 2.0px)，权重 1e-10）
+    for (int rnd = 0; rnd < rejectRounds; ++rnd) {
+        std::vector<double> eff;
+        for (size_t i = 0; i < st.res.size(); ++i)
+            if (st.weights[i] > kEffWeightGate) eff.push_back(st.res[i]);
+        if (eff.empty()) break;
+        double med = pg::median(eff);
+        double thr = std::max(kRejectFactor * med, kRejectFloor);
+        int nOut = 0;
+        for (size_t i = 0; i < st.res.size(); ++i) {
+            if (st.res[i] > thr && st.weights[i] > kEffWeightGate) {
+                st.weights[i] = kRejectWeight;
+                ++nOut;
+            }
+        }
+        if (nOut == 0) break;
+        st.res = runBba(st, st.wc, st.Xc, st.Pt, st.weights, kBbaRejectIter);
+        st.effRms = effRmsOf(st.res, st.weights);
+        dlog("  降权轮" + std::to_string(rnd + 1) + ": " + std::to_string(nOut) +
+             "条, 有效rms=" + fmt(st.effRms, 4) + "px");
+    }
+    return true;
+}
+
+// ===========================================================================
+// 步骤 6：标尺约束 BBA（optimize_v3.constrained_bba 对齐；scipy splu →
+// PhotogramSolver 同式法方程直接解，阻尼同为 (1+λ)·diag(N)）
+// ===========================================================================
+struct ConstrainedResult {
+    std::vector<Eigen::Vector3d> wc, Xc;
+    Eigen::MatrixXd Pt;
+    double effRms = 0.0;
+};
+
+double totalPhi(const BbaState& st, const std::vector<Eigen::Vector3d>& wc,
+                const std::vector<Eigen::Vector3d>& Xc, const Eigen::MatrixXd& Pt,
+                const std::vector<std::tuple<int, int, double>>& constraints, double wD) {
+    double phi = 0.0;
+    for (size_t oi = 0; oi < st.obsArr.size(); ++oi) {
+        auto& [ci, j, u, v] = st.obsArr[oi];
+        auto [pu, pv] = projectObs(ci, j, wc, Xc, Pt);
+        phi += st.weights[oi] * ((u - pu) * (u - pu) + (v - pv) * (v - pv));
+    }
+    for (auto& [a, b, dtrue] : constraints) {
+        int ja = st.pidCol.at(a), jb = st.pidCol.at(b);
+        double d = (Pt.row(ja) - Pt.row(jb)).norm();
+        double r = dtrue - d;
+        phi += wD * r * r;
+    }
+    return phi;
+}
+
+ConstrainedResult constrainedBba(const BbaState& st, const std::vector<Eigen::Vector3d>& wc0,
+                                 const std::vector<Eigen::Vector3d>& Xc0,
+                                 const Eigen::MatrixXd& Pt0,
+                                 const std::vector<std::tuple<int, int, double>>& constraints,
+                                 double sigmaD, int maxIt) {
+    double wD = 1.0 / (sigmaD * sigmaD);
+    auto wc = wc0;
+    auto Xc = Xc0;
+    Eigen::MatrixXd Pt = Pt0;
+    double lam = kLamConstrained0;
+    for (int it = 0; it < maxIt; ++it) {
+        double phi = totalPhi(st, wc, Xc, Pt, constraints, wD);
+        // 行集＝影像行 + 约束行（列严格升序：ja>jb 时整行换序）
+        std::vector<std::vector<int>> rowCols;
+        std::vector<std::vector<double>> rowVals;
+        std::vector<double> rowRhs, rowW;
+        rowCols.reserve(st.obsArr.size() * 2 + constraints.size());
+        rowVals.reserve(st.obsArr.size() * 2 + constraints.size());
+        for (size_t oi = 0; oi < st.obsArr.size(); ++oi) {
+            auto& [ci, j, u, v] = st.obsArr[oi];
+            BbaRow r = buildImgRow(ci, j, u, v, wc, Xc, Pt, st.basePt);
+            r.w = st.weights[oi];
+            rowCols.push_back(r.cols);
+            rowVals.push_back(r.vu);
+            rowRhs.push_back(r.ru);
+            rowW.push_back(r.w);
+            rowCols.push_back(std::move(r.cols));
+            rowVals.push_back(std::move(r.vv));
+            rowRhs.push_back(r.rv);
+            rowW.push_back(r.w);
+        }
+        for (auto& [a, b, dtrue] : constraints) {
+            int ja = st.pidCol.at(a), jb = st.pidCol.at(b);
+            Eigen::Vector3d diff = Pt.row(ja).transpose() - Pt.row(jb).transpose();
+            double dCalc = diff.norm();
+            double resid = dtrue - dCalc;
+            double ds = std::max(dCalc, 1e-12);
+            Eigen::Vector3d jac = diff / ds;
+            int ca = st.basePt + 3 * ja, cb = st.basePt + 3 * jb;
+            if (ja < jb) {
+                rowCols.push_back({ca, ca + 1, ca + 2, cb, cb + 1, cb + 2});
+                rowVals.push_back({jac[0], jac[1], jac[2], -jac[0], -jac[1], -jac[2]});
+            } else {
+                rowCols.push_back({cb, cb + 1, cb + 2, ca, ca + 1, ca + 2});
+                rowVals.push_back({-jac[0], -jac[1], -jac[2], jac[0], jac[1], jac[2]});
+            }
+            rowRhs.push_back(resid);
+            rowW.push_back(wD);
+        }
+
+        std::vector<double> delta;
+        bool solved = true;
+        {
+            pg::PhotogramSolver s(st.nunk);
+            bool fail = false;
+            for (size_t r = 0; r < rowCols.size() && !fail; ++r) {
+                try {
+                    s.setRow(rowCols[r], rowVals[r], rowRhs[r], rowW[r]);
+                } catch (const std::exception&) {
+                    fail = true;   // 防御：非法行（不应出现）按解算失败处理
+                }
+            }
+            if (!fail && s.solveLevenbergMarquardt(lam)) {
+                delta = s.getX();
+            } else {
+                solved = false;
+            }
+        }
+        if (!solved) {
+            lam *= 10.0;
+            if (lam > kLamConstrainedMax) break;
+            continue;
+        }
+
+        auto wc2 = wc;
+        auto Xc2 = Xc;
+        Eigen::MatrixXd Pt2 = Pt;
+        for (int ci = 1; ci < st.nCams; ++ci) {
+            int b = (ci - 1) * 6;
+            for (int k = 0; k < 3; ++k) {
+                wc2[ci][k] = wc[ci][k] + delta[b + k];
+                Xc2[ci][k] = Xc[ci][k] + delta[b + 3 + k];
+            }
+        }
+        for (int i = 0; i < st.npid; ++i)
+            for (int k = 0; k < 3; ++k) Pt2(i, k) = Pt(i, k) + delta[st.basePt + 3 * i + k];
+        double phi2 = totalPhi(st, wc2, Xc2, Pt2, constraints, wD);
+        if (phi2 <= phi) {
+            wc = wc2;
+            Xc = Xc2;
+            Pt = Pt2;
+            lam = std::max(lam * kLamConstrainedDown, kLamConstrainedMin);
+        } else {
+            lam = std::min(lam * 10.0, kLamConstrainedMax);
+            if (lam >= kLamConstrainedMax) break;
+        }
+    }
+    ConstrainedResult out;
+    out.wc = wc;
+    out.Xc = Xc;
+    out.Pt = Pt;
+    std::vector<double> res(st.nobs, 0.0);
+    for (size_t oi = 0; oi < st.obsArr.size(); ++oi) {
+        auto& [ci, j, u, v] = st.obsArr[oi];
+        auto [pu, pv] = projectObs(ci, j, wc, Xc, Pt);
+        double du = u - pu, dv = v - pv;
+        res[oi] = du * du + dv * dv;
+    }
+    out.effRms = effRmsOf(res, st.weights);
+    return out;
+}
+
+double distBetween(const BbaState& st, const Eigen::MatrixXd& Pt, int a, int b) {
+    auto ia = st.pidCol.find(a), ib = st.pidCol.find(b);
+    if (ia == st.pidCol.end() || ib == st.pidCol.end()) return -1.0;
+    return (Pt.row(ia->second) - Pt.row(ib->second)).norm();
+}
+
+}  // namespace
+
+// ===========================================================================
+// 驱动入口
+// ===========================================================================
+PhotogramResult photogramReconstruct(const std::vector<ImageObservation>& coded,
+                                     const std::vector<ScaleBarCfg>& scaleBars,
+                                     const ReconstructParams& p) {
+    PhotogramResult result;
+    try {
+        // 1+2 去畸变 + 窗口选片
+        std::vector<ObsImage> imgs = buildObsImages(coded, p.windowN);
+        if (imgs.size() < 2) return result;
+
+        // 3 增量定向
+        IncrementalNet net;
+        if (!incrementalOrient(imgs, net)) return result;
+
+        // 4 全局 BBA + 粗差降权
+        BbaState st;
+        if (!stageA(imgs, net, p.rejectRounds, st)) return result;
+
+        // 5 定尺（双距离最小二乘 s=Σ(t·d)/Σ(d²)，点/摄站同乘）
+        std::vector<std::tuple<int, int, double>> constraints;  // 端点均在网内的标尺
+        for (auto& bar : scaleBars) {
+            if (st.pidCol.count(bar.idA) && st.pidCol.count(bar.idB))
+                constraints.emplace_back(bar.idA, bar.idB, bar.distMm);
+        }
+        if (!constraints.empty()) {
+            double sNum = 0.0, sDen = 0.0;
+            for (auto& [a, b, dtrue] : constraints) {
+                double d = distBetween(st, st.Pt, a, b);
+                sNum += dtrue * d;
+                sDen += d * d;
+                dlog("  [阶段A(无约束)] 点" + std::to_string(a) + "-点" + std::to_string(b) + ": " +
+                     fmt(d, 6) + "mm (真值" + fmt(dtrue, 1) + ", 误差" + fmt(d - dtrue, 6) + "mm)");
+            }
+            double scale = sDen > 0.0 ? sNum / sDen : 1.0;
+            st.Pt *= scale;
+            for (auto& x : st.Xc) x *= scale;
+            dlog("  定尺因子: " + fmt(scale, 6) + " | 阶段A rms2d=" + fmt(st.effRms, 4) + "px");
+
+            // 6 约束阶梯（sigma 收紧至约束距离残差 ≤0.02mm 即停；全程取最优）
+            std::vector<Eigen::Vector3d> curWc = st.wc, curXc = st.Xc;
+            Eigen::MatrixXd curPt = st.Pt;
+            bool haveBest = false;
+            double bestErr = std::numeric_limits<double>::infinity();
+            std::vector<Eigen::Vector3d> bestWc, bestXc;
+            Eigen::MatrixXd bestPt;
+            double bestRms = 0.0;
+            for (double sd : p.sigmaLadder) {
+                ConstrainedResult cr = constrainedBba(st, curWc, curXc, curPt, constraints, sd,
+                                                       kConstrainedMaxIter);
+                curWc = cr.wc;
+                curXc = cr.Xc;
+                curPt = cr.Pt;
+                double maxErr = 0.0;
+                for (auto& [a, b, dtrue] : constraints)
+                    maxErr = std::max(maxErr, std::abs(distBetween(st, cr.Pt, a, b) - dtrue));
+                dlog("    sigma=" + fmt(sd, 8) + " rms2d=" + fmt(cr.effRms, 4) +
+                     "px max_err=" + fmt(maxErr, 6) + "mm" + (maxErr <= kTargetMm ? " PASS" : ""));
+                if (maxErr < bestErr) {
+                    bestErr = maxErr;
+                    bestWc = cr.wc;
+                    bestXc = cr.Xc;
+                    bestPt = cr.Pt;
+                    bestRms = cr.effRms;
+                    haveBest = true;
+                }
+                if (maxErr <= kTargetMm) break;
+            }
+            if (haveBest) {
+                st.wc = bestWc;
+                st.Xc = bestXc;
+                st.Pt = bestPt;
+                st.effRms = bestRms;
+            }
+        }
+
+        // 7 成果组装 + 分级
+        result.poses.reserve(st.nCams);
+        for (int i = 0; i < st.nCams; ++i) {
+            Eigen::Matrix3d R = pg::rodrigues(st.wc[i]);
+            CameraPose pose;
+            pose.imageName = st.names[i];
+            for (int r = 0; r < 3; ++r)
+                for (int c = 0; c < 3; ++c) pose.R[r * 3 + c] = R(r, c);
+            pose.C[0] = st.Xc[i][0];
+            pose.C[1] = st.Xc[i][1];
+            pose.C[2] = st.Xc[i][2];
+            result.poses.push_back(pose);
+        }
+        // 逐点有效观测数/残差（分级口径）
+        std::vector<int> nViews(st.npid, 0);
+        std::vector<double> sqSum(st.npid, 0.0);
+        for (size_t oi = 0; oi < st.obsArr.size(); ++oi) {
+            if (st.weights[oi] <= kEffWeightGate) continue;
+            auto& [ci, j, u, v] = st.obsArr[oi];
+            auto [pu, pv] = projectObs(ci, j, st.wc, st.Xc, st.Pt);
+            double du = u - pu, dv = v - pv;
+            nViews[j] += 1;
+            sqSum[j] += du * du + dv * dv;
+        }
+        result.points.reserve(st.npid);
+        for (int i = 0; i < st.npid; ++i) {
+            PhotogramPoint pt;
+            pt.pointId = st.pids[i];
+            pt.X = st.Pt(i, 0);
+            pt.Y = st.Pt(i, 1);
+            pt.Z = st.Pt(i, 2);
+            pt.nViews = nViews[i];
+            pt.rmsPx = nViews[i] > 0 ? std::sqrt(sqSum[i] / nViews[i]) : 0.0;
+            if (pt.nViews >= kGradeAViews && pt.rmsPx <= kGradeARmsPx)
+                pt.grade = PointGrade::A;
+            else if (pt.nViews >= kGradeBViews && pt.rmsPx <= kGradeBRmsPx)
+                pt.grade = PointGrade::B;
+            else
+                pt.grade = PointGrade::C;
+            result.points.push_back(pt);
+        }
+        result.rms2dPx = st.effRms;
+        for (size_t i = 0; i < st.obsArr.size(); ++i)
+            if (st.weights[i] <= kEffWeightGate) ++result.nRejected;
+        result.nObservations = st.nobs;
+        for (size_t i = 0; i < scaleBars.size() && i < 2; ++i) {
+            double d = distBetween(st, st.Pt, scaleBars[i].idA, scaleBars[i].idB);
+            result.scaleBarResidual[i] = d > 0.0 ? d - scaleBars[i].distMm : 0.0;
+        }
+        result.converged = true;
+    } catch (const std::exception&) {
+        // 装配层防御：内核异常路径按未收敛返回（认证数据正常路径不触发）
+        result.converged = false;
+    }
+    return result;
+}
+
+}  // namespace calib

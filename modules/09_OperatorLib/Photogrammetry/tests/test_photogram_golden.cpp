@@ -14,14 +14,19 @@
 #include <gtest/gtest.h>
 #include <nlohmann/json.hpp>
 
+#include <Eigen/Dense>
+
 #include <algorithm>
+#include <cmath>
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
+#include <random>
 #include <string>
 #include <vector>
 
 #include "photogram_detect.h"
+#include "photogram_reconstruct.h"
 
 namespace fs = std::filesystem;
 
@@ -181,4 +186,193 @@ TEST(DetectionGolden, Full190ByteIdentical) {
     }
     EXPECT_EQ(cursor, rows.size()) << "检测行未按 golden 图集分组消费完（行/图对位断裂）";
     ASSERT_EQ(nMismatch, 0) << "190 张中 " << nMismatch << " 张与认证 CSV 不一致\n" << firstDetail;
+}
+
+// ===========================================================================
+// 重建门（设计文档 §二；Task 5＝v3 编码点认证管线水平）
+//   G3/G4'：全标尺约束重建——标尺距离 ≤0.02mm、rms2d ≤1.2px（v3 认证 0.0089mm/1.11px）
+//   G5'   ：单标尺 LOO——另一标尺自由距离误差 ≤2.5mm（v3 认证 1.84/2.27mm）
+// （设计文档 G4=0.35px/G5=0.02mm 属 v5b 稠密网水平，Task 5b 升级后启用）
+// ===========================================================================
+
+namespace {
+
+// 重建门数据门：photos 整体缺席 → SKIP（与 G1 同口径；部分在场/数量不符 → FAIL）
+void requirePhotosForReconstruct() {
+    int nPng = countRegularByExt(kPhotosDir, ".png");
+    ASSERT_GE(nPng, 0) << "photos 目录存在但列举失败（权限/占用），不得静默跳: " << kPhotosDir;
+    if (nPng > 0 && nPng < 190)
+        FAIL() << "数据部分在场: photos=" << nPng << "/190——数据损坏，查 test_data/photogrammetry/README.md";
+    if (nPng == 0)
+        GTEST_SKIP() << "数据未部署 (photos 0/190), 见 test_data/photogrammetry/README.md";
+    ASSERT_EQ(nPng, 190) << "数据集被改动：photos=" << nPng << "/190";
+}
+
+// 190 张检测只在首个重建门用例跑一次（约 37s；三用例共用）
+const std::vector<calib::ImageObservation>& detectCodedOnce() {
+    static const std::vector<calib::ImageObservation> coded = [] {
+        calib::DetectParams p;
+        std::vector<calib::ImageObservation> c, u;
+        calib::DetectSummary s = calib::photogramDetectDirectory(kPhotosDir, p, c, u, nullptr);
+        EXPECT_EQ(s.nCoded, kCertCoded) << "检测 totals 与认证不符（数据/参数漂移）";
+        return c;
+    }();
+    return coded;
+}
+
+// 结果点场内按 pointId 取两点欧氏距离（mm）
+double pointDist(const calib::PhotogramResult& r, int a, int b) {
+    const calib::PhotogramPoint* pa = nullptr;
+    const calib::PhotogramPoint* pb = nullptr;
+    for (auto& p : r.points) {
+        if (p.pointId == a) pa = &p;
+        if (p.pointId == b) pb = &p;
+    }
+    EXPECT_NE(pa, nullptr) << "点 " << a << " 不在重建结果中";
+    EXPECT_NE(pb, nullptr) << "点 " << b << " 不在重建结果中";
+    if (!pa || !pb) return 0.0;
+    double dx = pa->X - pb->X, dy = pa->Y - pb->Y, dz = pa->Z - pb->Z;
+    return std::sqrt(dx * dx + dy * dy + dz * dz);
+}
+
+const std::vector<calib::ScaleBarCfg> kCertBars = {{139, 45, 318.0}, {175, 152, 265.0}};
+
+}  // namespace
+
+TEST(ReconstructGolden, G3G4_CodedPipeline) {
+    requirePhotosForReconstruct();
+    const auto& coded = detectCodedOnce();
+    calib::PhotogramResult r = calib::photogramReconstruct(coded, kCertBars);
+    ASSERT_TRUE(r.converged) << "重建未收敛（定向不成网/平差异常）";
+    EXPECT_LE(r.rms2dPx, 1.2) << "G4'(v3 认证 1.11px)";
+    EXPECT_NEAR(pointDist(r, 139, 45), 318.0, 0.02) << "G3(v3 认证 0.0089mm)";
+    EXPECT_NEAR(pointDist(r, 175, 152), 265.0, 0.02) << "G3";
+    EXPECT_LE(std::abs(r.scaleBarResidual[0]), 0.02);
+    EXPECT_LE(std::abs(r.scaleBarResidual[1]), 0.02);
+}
+
+TEST(ReconstructGolden, G5Loo_CodedPipeline) {
+    requirePhotosForReconstruct();
+    const auto& coded = detectCodedOnce();
+    {   // 只给 {139,45,318} → 预测 175-152（v3 认证 1.84mm）
+        calib::PhotogramResult r = calib::photogramReconstruct(coded, {kCertBars[0]});
+        ASSERT_TRUE(r.converged);
+        EXPECT_NEAR(pointDist(r, 175, 152), 265.0, 2.5) << "G5' LOO-1";
+    }
+    {   // 只给 {175,152,265} → 预测 139-45（v3 认证 2.27mm）
+        calib::PhotogramResult r = calib::photogramReconstruct(coded, {kCertBars[1]});
+        ASSERT_TRUE(r.converged);
+        EXPECT_NEAR(pointDist(r, 139, 45), 318.0, 2.5) << "G5' LOO-2";
+    }
+}
+
+// ===========================================================================
+// 合成场景 TDD（无数据依赖）：5 片 8 点合成数据（随机位姿 + 投影 + 0.1px 噪声，
+// 含 Brown 正向畸变）→ 管线应恢复已知解（位姿/点场以距离不变量衡量）
+// ===========================================================================
+
+namespace {
+
+// 合成内参与认证常量同源（去畸变帧 F0/中心 W2,H2；原始帧 FX/FY/CX/CY+Brown）
+struct SynthScene {
+    std::vector<calib::ImageObservation> coded;
+    std::vector<Eigen::Vector3d> pts;   // 真值点场（与 pids 对齐）
+    std::vector<int> pids;
+};
+
+SynthScene makeSynthScene(unsigned seed) {
+    constexpr int W = 1688, H = 1400;
+    constexpr double FX = 1835.9781042852003, FY = 1836.1855091794498;
+    constexpr double CX = 844.0037568300954, CY = 722.6956693953593;
+    constexpr double K1 = -0.07323123491760304, K2 = 0.0966919467050584;
+    constexpr double P1 = -0.000891952625893466, P2 = -0.000994268231657045;
+    constexpr double K3 = 0.27299744545394483;
+    constexpr double F0 = (FX + FY) / 2.0, W2 = W / 2.0, H2 = H / 2.0;
+
+    SynthScene sc;
+    // 8 点：2×2×2 格点（间距 300/300/200mm），中心 (0,0,150)
+    sc.pids = {11, 23, 35, 47, 59, 71, 83, 95};
+    for (int i = 0; i < 2; ++i)
+        for (int j = 0; j < 2; ++j)
+            for (int k = 0; k < 2; ++k)
+                sc.pts.push_back(Eigen::Vector3d((i - 0.5) * 300.0, (j - 0.5) * 300.0,
+                                                 150.0 + (k - 0.5) * 200.0));
+    // 5 相机：环绕半径 850、高 350，看向 (0,0,100)；z_c=目标→相机，x_c=up×z_c，y_c=z_c×x_c
+    // （投影约定 u=W2−F·q0/q2、v=H2+F·q1/q2，相机沿 −Z 看——与认证管线一致）
+    std::mt19937 rng(seed);
+    std::normal_distribution<double> noise(0.0, 0.1);
+    Eigen::Vector3d target(0.0, 0.0, 100.0);
+    Eigen::Vector3d up(0.0, 0.0, 1.0);
+    for (int ci = 0; ci < 5; ++ci) {
+        constexpr double kTau = 6.28318530717958647692;
+        double ang = ci * (kTau / 5.0) + 0.35;
+        Eigen::Vector3d C(850.0 * std::cos(ang), 850.0 * std::sin(ang), 350.0);
+        Eigen::Vector3d zc = (C - target).normalized();
+        Eigen::Vector3d xc = up.cross(zc).normalized();
+        Eigen::Vector3d yc = zc.cross(xc);
+        Eigen::Matrix3d R;
+        R.row(0) = xc.transpose();
+        R.row(1) = yc.transpose();
+        R.row(2) = zc.transpose();
+        for (size_t m = 0; m < sc.pts.size(); ++m) {
+            Eigen::Vector3d q = R * (sc.pts[m] - C);
+            EXPECT_LT(q[2], 0.0) << "合成点在相机后方（约定破坏）";
+            // 无畸变归一化坐标 → Brown 正向畸变 → 原始像素（驱动去畸变的逆路径）
+            double x = -q[0] / q[2], y = q[1] / q[2];
+            double r2 = x * x + y * y;
+            double cd = 1.0 + K1 * r2 + K2 * r2 * r2 + K3 * r2 * r2 * r2;
+            double dx = 2.0 * P1 * x * y + P2 * (r2 + 2.0 * x * x);
+            double dy = P1 * (r2 + 2.0 * y * y) + 2.0 * P2 * x * y;
+            double u = (x * cd + dx) * FX + CX + noise(rng);
+            double v = (y * cd + dy) * FY + CY + noise(rng);
+            EXPECT_GT(u, 100.0);
+            EXPECT_LT(u, W - 100.0);
+            EXPECT_GT(v, 100.0);
+            EXPECT_LT(v, H - 100.0);
+            calib::ImageObservation o;
+            o.imageName = "synth" + std::to_string(ci);
+            o.pointId = sc.pids[m];
+            o.u = u;
+            o.v = v;
+            sc.coded.push_back(o);
+        }
+    }
+    return sc;
+}
+
+}  // namespace
+
+TEST(ReconstructSynthetic, RecoversKnownScene) {
+    SynthScene sc = makeSynthScene(20261122u);
+    // 标尺真值距离（合成场景自带真值）
+    auto truthDist = [&](size_t a, size_t b) {
+        return (sc.pts[a] - sc.pts[b]).norm();
+    };
+    std::vector<calib::ScaleBarCfg> bars = {
+        {sc.pids[0], sc.pids[1], truthDist(0, 1)}, {sc.pids[2], sc.pids[3], truthDist(2, 3)}};
+
+    calib::PhotogramResult r = calib::photogramReconstruct(sc.coded, bars);
+    ASSERT_TRUE(r.converged);
+    ASSERT_EQ(r.points.size(), size_t{8});
+    ASSERT_EQ(r.poses.size(), size_t{5});
+    EXPECT_LE(r.rms2dPx, 0.5) << "0.1px 噪声下有效 rms 应在噪声量级";
+
+    // 距离不变量恢复：全部 28 对点距与真值一致（尺度由标尺定尺，无对齐自由度）
+    double worst = 0.0;
+    for (size_t a = 0; a + 1 < sc.pts.size(); ++a)
+        for (size_t b = a + 1; b < sc.pts.size(); ++b) {
+            double d = pointDist(r, sc.pids[a], sc.pids[b]);
+            double err = std::abs(d - truthDist(a, b));
+            worst = std::max(worst, err);
+        }
+    EXPECT_LE(worst, 0.3) << "逐对距离恢复最差误差（mm）";
+
+    // 分级口径：5 视角 < B 级 6 视角下限 → 全 C（分级阈值语义锚定）
+    for (auto& p : r.points) {
+        EXPECT_EQ(p.nViews, 5);
+        EXPECT_EQ(p.grade, calib::PointGrade::C);
+    }
+    EXPECT_LE(std::abs(r.scaleBarResidual[0]), 0.02);
+    EXPECT_LE(std::abs(r.scaleBarResidual[1]), 0.02);
+    EXPECT_EQ(r.nRejected, 0);   // 0.1px 噪声无粗差
 }
