@@ -9,6 +9,8 @@
 
 #include "base/types.h"
 #include "base/EventBus.h"   // EventBus::SubscriberId（故障桥订阅句柄）
+// 261123 客户端标定（ClientPoseResult 值类型——setClientCalibPoseCallback 签名用）
+#include <calibration/client/client_calib_adapter.h>
 #include <atomic>
 #include <chrono>
 #include <memory>
@@ -115,6 +117,21 @@ public:
     /// onFinished 合账切回 S2。阶段 0 法线真算，网格四族 09 待建→当前出法线化点云。
     Scanner::Result startPostProcessSession(const std::string& outputPath,
                                             uint32_t skipStages = 0);
+
+    // —— 261123 客户端标定会话（09 ClientCalibAdapter 驱动）——
+    /// 启动客户端标定：加载配置 → 启动灯序＋帧流 → 相位 0 标记帧路由到
+    /// CalibrationWorkflow::processClientFrame（3/5 滑窗站确认，集齐自动收口）
+    Scanner::Result startClientCalibration();
+    /// 停止客户端标定（灯灭/停帧流/工作流 stop）
+    Scanner::Result stopClientCalibration();
+    /// 客户端标定是否全部完成
+    bool clientCalibrationDone() const;
+    /// 客户端标定当前站/总站（UI 显示）
+    int clientCalibCurrentStation() const;
+    int clientCalibTotalStations() const;
+    /// 门控读数回调（UI 三表盘显示——相机 SDK 线程，订阅方自行切线程）
+    void setClientCalibPoseCallback(
+        std::function<void(const Scanner::calibration::ClientPoseResult&)> cb);
 
     // —— 就绪态（05 D2/D8，实施计划 P3）——
     /// 停止采集但**保活会话**：设备侧灭灯停采（stopCapture），管线 pause——

@@ -1232,6 +1232,66 @@ void AppContext::shutdown() {
 }
 
 // ============================================================================
+// 261123 客户端标定会话（09 ClientCalibAdapter 驱动）
+// 编排：AppContext 组合根——灯序/帧流从 08，算法从 09，状态管理在 01。
+// 帧路由：StereoFrame.lightPhase==0（补光标记帧）→ processClientFrame
+// ============================================================================
+Scanner::Result AppContext::startClientCalibration() {
+    if (!calibWf_) return Scanner::Result::fail("标定工作流未装配");
+    if (!deviceManager_) return Scanner::Result::fail("设备管理器未装配");
+
+    // 01 客户端模式初始化（加载板/站位/内参配置）
+    auto r = calibWf_->startClientMode(
+        "config/client_board.json",
+        "config/client_stations.json",
+        "config/calibration.json");
+    if (!r.success) return r;
+
+    // 08 灯序启动（六态：补光→T→V→D→C→E 循环）
+    deviceManager_->startCalibLightCycle();
+
+    // 08 帧流启动（相机 SDK 线程回调 → 相位 0 标记帧路由到客户端标定）
+    deviceManager_->startFrameStream([this](const Scanner::hal::StereoFrame& f) {
+        if (f.lightPhase != 0) return;             // 只处理补光标记帧
+        if (!calibWf_ || !calibWf_->clientModeDone()) {
+            calibWf_->processClientFrame(f.leftGray);
+        }
+    });
+
+    JMW_LOG_INFO("app-AppContext",
+        "[ClientCalib] 客户端标定会话启动: {}/{} 站",
+        calibWf_->clientCurrentStation(), calibWf_->clientTotalStations());
+    return Scanner::Result::ok();
+}
+
+Scanner::Result AppContext::stopClientCalibration() {
+    if (deviceManager_) {
+        deviceManager_->lightsAllOff();
+        deviceManager_->stopCapture();
+    }
+    if (calibWf_) calibWf_->stop();
+    JMW_LOG_INFO("app-AppContext", "[ClientCalib] 客户端标定会话停止");
+    return Scanner::Result::ok();
+}
+
+bool AppContext::clientCalibrationDone() const {
+    return calibWf_ && calibWf_->clientModeDone();
+}
+
+int AppContext::clientCalibCurrentStation() const {
+    return calibWf_ ? calibWf_->clientCurrentStation() : -1;
+}
+
+int AppContext::clientCalibTotalStations() const {
+    return calibWf_ ? calibWf_->clientTotalStations() : 0;
+}
+
+void AppContext::setClientCalibPoseCallback(
+    std::function<void(const Scanner::calibration::ClientPoseResult&)> cb) {
+    if (calibWf_) calibWf_->setClientPoseCallback(std::move(cb));
+}
+
+// ============================================================================
 // 授权（过渡：固定验证码顶位 license 自检项——design.md §二；
 // 真狗到货由 DongleGuard 挑战应答接替，守卫两处与上报口径不变）
 // ============================================================================

@@ -83,6 +83,23 @@ public:
 
     CalibrationResult getResult() const { return result_; }
 
+    // —— 261123 客户端标定（编排层：帧驱动由外部推入，本类只做状态管理）——
+    /// 客户端模式初始化（加载配置＋建站位表）
+    Result startClientMode(const std::string& boardJson,
+                           const std::string& stationsJson,
+                           const std::string& intrinsicsJson);
+    /// 逐帧处理（外部每标记帧调用——08 DeviceManager 或测试端）
+    /// 返回 false 表示当前站确认达标（自动推进到下一站）
+    bool processClientFrame(const cv::Mat& markerL);
+    /// 客户端模式是否全部完成
+    bool clientModeDone() const;
+    /// 门控读数回调（UI 显示三表盘/提示行）
+    void setClientPoseCallback(std::function<void(const Scanner::calibration::ClientPoseResult&)> cb) { clientPoseCallback_ = std::move(cb); }
+    /// 获取当前站 ID（UI 显示）
+    int clientCurrentStation() const;
+    /// 获取总站数（UI 显示）
+    int clientTotalStations() const;
+
 private:
     WorkflowContext* ctx_;
     std::atomic<WorkflowState> state_{WorkflowState::Idle};
@@ -115,8 +132,7 @@ private:
     std::unique_ptr<Scanner::calibration::ClientCalibAdapter> clientAdapter_;
 
     // 帧源回调（app 层注入——08 DeviceManager 帧流或测试端直推）
-    // 返回 true 表示该帧触发了站确认（UI 可更新进度）
-    std::function<bool(const cv::Mat&)> clientFrameCallback_;
+    // 已内联在 processClientFrame 调用链中——不需要单独的回调成员
 
     /// 客户端模式门控读数回调（UI 显示用——每帧调用）
     std::function<void(const Scanner::calibration::ClientPoseResult&)> clientPoseCallback_;
@@ -127,27 +143,6 @@ private:
     Result startPosture();
     /// B 批算+记账（completionHook 异步线程内；阻塞 run）
     void runCompute(Scanner::pipeline::PostureSessionData session);
-
-    // —— 客户端标定（编排层：帧驱动由外部推入，本类只做状态管理）——
-    /// 客户端模式初始化（加载配置＋建站位表）
-    Result startClientMode(const std::string& boardJson,
-                           const std::string& stationsJson,
-                           const std::string& intrinsicsJson);
-    /// 逐帧处理（外部每标记帧调用——08 DeviceManager 或测试端）
-    /// 返回 false 表示当前站确认达标（自动推进到下一站）
-    bool processClientFrame(const cv::Mat& markerL);
-    /// 客户端模式是否全部完成
-    bool clientModeDone() const;
-
-    // —— 帧源/回调注入（app 层装配期调用）——
-    /// 帧源回调：每标记帧由此驱动（08 帧流或测试端直推）
-    void setClientFrameSource(std::function<bool(const cv::Mat&)> cb) { clientFrameCallback_ = std::move(cb); }
-    /// 门控读数回调：每帧调用（UI 显示三表盘/提示行）
-    void setClientPoseCallback(std::function<void(const Scanner::calibration::ClientPoseResult&)> cb) { clientPoseCallback_ = std::move(cb); }
-    /// 获取当前站 ID（UI 显示）
-    int clientCurrentStation() const;
-    /// 获取总站数（UI 显示）
-    int clientTotalStations() const;
 
     void notifyProgress(int current, int total, const std::string& stage);
     void notifyError(const std::string& msg);
