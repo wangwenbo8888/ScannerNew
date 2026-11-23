@@ -77,12 +77,10 @@ constexpr double kRelOriMaxRms = 10.0;    // 初始对相对定向门
 constexpr double kResectionMaxRms = 20.0; // 逐片后方交会门
 constexpr int kResectionMinCommon = 3;    // 加入网络所需最少公共已定点
 constexpr int kIntersectMaxViewers = 3;      // 交会新点最多使用的已定向片数
-constexpr double kSeedRejectPx = 30.0;       // 种子粗差拒收门（回投自身观测最差残差 px）
 constexpr double kPruneGrossPx = 100.0;      // mini-BBA 前粗差点剪除门（仅真粗差；
                                              // 早期网正常点最差重投影可达 30~60px）
 constexpr int kMiniBbaMinCams = 5;           // mini-BBA 起步片数（认证节奏每 5 片）
 constexpr int kMiniBbaEvery = 5;             // 每定向 5 片做一次 mini-BBA
-constexpr int kBreakFirstJoins = 3;          // 首批加入数（多样性优先破除畸变族）
 constexpr int kMiniBbaMaxIter = 20;
 constexpr int kBbaMaxIter = 50;
 constexpr int kBbaRejectIter = 30;        // 降权轮内 LM 轮数
@@ -366,28 +364,29 @@ void miniBba(const std::vector<ObsImage>& imgs, IncrementalNet& net, int maxIter
     std::sort(names.begin(), names.end());                      // 认证 sorted(oriented.keys())
     std::map<std::string, int> camIdx;
     for (size_t i = 0; i < names.size(); ++i) camIdx[names[i]] = (int)i;
-    std::map<int, int> pidCol;
-    std::vector<int> pids;
     std::map<std::string, const std::vector<UObs>*> obsByName;
     for (auto& im : imgs) obsByName[im.name] = &im.obs;
+    // 认证语义（recon_v2.mini_bba）: pids=被观测点升序排序定列，obsList 一次性
+    // 用最终列号装配（原实现"先到达序编号→排序→旧索引重映射"=观测接错点，
+    // mini-BBA 从根上损坏网络——已修，对拍实证 phi 同态一致）。
+    std::set<int> seenPids;
     for (auto& n : net.order) {
         auto* obs = obsByName[n];
         if (!obs) continue;
-        for (auto& o : *obs) {
-            if (!net.objectPoints.count(o.pid)) continue;
-            if (!pidCol.count(o.pid)) {
-                pidCol[o.pid] = (int)pids.size();
-                pids.push_back(o.pid);
-            }
-            obsList.emplace_back(camIdx[n], pidCol[o.pid], o.u, o.v);
-        }
+        for (auto& o : *obs)
+            if (net.objectPoints.count(o.pid)) seenPids.insert(o.pid);
+    }
+    std::vector<int> pids(seenPids.begin(), seenPids.end());   // 升序
+    std::map<int, int> pidCol;
+    for (size_t i = 0; i < pids.size(); ++i) pidCol[pids[i]] = (int)i;
+    for (auto& n : net.order) {
+        auto* obs = obsByName[n];
+        if (!obs) continue;
+        for (auto& o : *obs)
+            if (pidCol.count(o.pid))
+                obsList.emplace_back(camIdx[n], pidCol[o.pid], o.u, o.v);
     }
     if ((int)obsList.size() < 10) return;
-    // pids 升序（认证 sorted(set(...))）
-    std::sort(pids.begin(), pids.end());
-    pidCol.clear();
-    for (size_t i = 0; i < pids.size(); ++i) pidCol[pids[i]] = (int)i;
-    for (auto& t : obsList) std::get<1>(t) = pidCol[pids[std::get<1>(t)]];
 
     std::vector<Eigen::Vector3d> wc(names.size()), Xc(names.size());
     for (size_t i = 0; i < names.size(); ++i) {
@@ -485,9 +484,8 @@ bool incrementalOrient(const std::vector<ObsImage>& imgs, IncrementalNet& net) {
             if (debugLog())
                 dlog("      交会 pid=" + std::to_string(o.pid) + " viewers=" +
                      std::to_string(viewers.size()) + " |P|=" + fmt(P->norm(), 4) +
-                     " 最差重投影=" + fmt(worst, 3) + "px" +
-                     (worst <= kSeedRejectPx ? "" : " → 拒收"));
-            if (worst > kSeedRejectPx) continue;   // 粗差级种子拒收
+                     " 最差重投影=" + fmt(worst, 3) + "px");
+            // 认证语义：不加拒收门，P 非 None 即入（粗差由 mini-BBA/全局 BBA 消化）
             if (!m.objectPoints.count(o.pid)) m.pointOrder.push_back(o.pid);
             m.objectPoints[o.pid] = *P;
         }
@@ -515,6 +513,16 @@ bool incrementalOrient(const std::vector<ObsImage>& imgs, IncrementalNet& net) {
         for (auto& o : *obsByName[imgs[j].name])
             if (pidSets[i].count(o.pid)) L2.emplace_back(o.pid, o.u, o.v);
         rr = pg::relativeOrientationRobust(*cam, *cam, L1, L2, kRelOriMaxRms);
+        if (debugLog() && !L1.empty() && !L2.empty()) {
+            std::fprintf(stderr, "  [对拍] %s+%s L1[0]=(%d,%.6f,%.6f) L1[1]=(%d,%.6f,%.6f) "
+                                 "L2[0]=(%d,%.6f,%.6f) L2[1]=(%d,%.6f,%.6f) n=%d/%d\n",
+                         imgs[i].name.c_str(), imgs[j].name.c_str(),
+                         std::get<0>(L1[0]), std::get<1>(L1[0]), std::get<2>(L1[0]),
+                         std::get<0>(L1[1]), std::get<1>(L1[1]), std::get<2>(L1[1]),
+                         std::get<0>(L2[0]), std::get<1>(L2[0]), std::get<2>(L2[0]),
+                         std::get<0>(L2[1]), std::get<1>(L2[1]), std::get<2>(L2[1]),
+                         (int)L1.size(), (int)L2.size());
+        }
         if (0.0 <= rr.ret && rr.ret < kRelOriMaxRms) {
             dlog("  试对 " + imgs[i].name + "+" + imgs[j].name + " (公共" + std::to_string(cnt) +
                  ")... OK rms=" + fmt(rr.ret, 3));
@@ -535,36 +543,12 @@ bool incrementalOrient(const std::vector<ObsImage>& imgs, IncrementalNet& net) {
     net.order = {imgs[i0].name, imgs[i1].name};
     net.oriented[imgs[i0].name] = NetPose{rr.pose1.X0, rr.pose1.R};
     net.oriented[imgs[i1].name] = NetPose{rr.pose2.X0, rr.pose2.R};
-    for (auto& [pid, P] : rr.model_points) {
+    for (auto& [pid, P] : rr.model_points) {   // 认证语义：仅相对定向模型点
         if (!net.objectPoints.count(pid)) net.pointOrder.push_back(pid);
         net.objectPoints[pid] = P;
     }
 
-    // 初始模型加密：起始对公共点全集交会（认证 computeLinear 路径）。相对定向
-    // RANSAC 的 6 点子集模型覆盖太窄——远片与其公共常仅 4~5 点，连重交会最小
-    // 点数（RESECTION_MIN_POINTS=5）都不够，多样性站位根本无从尝试入网；以起
-    // 始对位姿交会补全公共点全集后全网站位重交会适定。回投影门 kSeedRejectPx
-    // 拒粗差种子（与认证交会定种同门）。
-    {
-        int densified = 0;
-        for (auto& o : imgs[i0].obs) {
-            if (net.objectPoints.count(o.pid) || !pidSets[i1].count(o.pid)) continue;
-            std::vector<std::string> viewers;
-            auto [P, worst] = intersectOne(net, o.pid, viewers);
-            if (!P || worst > kSeedRejectPx) continue;
-            net.pointOrder.push_back(o.pid);
-            net.objectPoints[o.pid] = *P;
-            ++densified;
-        }
-        dlog("  初始模型加密: +" + std::to_string(densified) + " 点 → " +
-             std::to_string(net.objectPoints.size()));
-    }
-
-    // 单片重交会（含两段式净点重解守护）：obs2D 只含 field 内已定点；
-    // 返回 {可入网, 结果}。两段式说明：认证重交会的幸存者重定向支在本内核
-    // 采样序下常落到病态盆（对拍实测 000020 对认证 5 片态：认证 rms 8.2 /
-    // 本实现 206.8，门 20px 拒收→网络停摆），以第一段的粗差分区做净点重解
-    // （外层 RANSAC 语义，认证词汇内），第二段全点解即恢复认证水平。
+    // 单片重交会（认证语义：resectionRobust 一次调用，ok 且 rms<20 即入网）
     auto resectImage = [&](int imgIdx, const std::vector<std::pair<int, Eigen::Vector3d>>& field3D,
                            int* commonOut = nullptr)
         -> std::pair<bool, pg::ResectionRobustResult> {
@@ -576,20 +560,6 @@ bool incrementalOrient(const std::vector<ObsImage>& imgs, IncrementalNet& net) {
         if (commonOut) *commonOut = (int)obs2D.size();
         if ((int)obs2D.size() < kResectionMinCommon) return {false, {}};
         auto rr2 = pg::resectionRobust(*cam, obs2D, field3D, kResectionMaxRms);
-        if (!(rr2.ok && rr2.erroneous_ids.empty() && rr2.rms < kResectionMaxRms) &&
-            (rr2.ok || !rr2.erroneous_ids.empty())) {
-            std::set<int> errSet(rr2.erroneous_ids.begin(), rr2.erroneous_ids.end());
-            std::vector<std::tuple<int, double, double>> obsClean;
-            for (auto& [pid, u, v] : obs2D)
-                if (!errSet.count(pid)) obsClean.emplace_back(pid, u, v);
-            std::vector<std::pair<int, Eigen::Vector3d>> ptsClean;
-            for (auto& [pid, P] : field3D)
-                if (!errSet.count(pid)) ptsClean.emplace_back(pid, P);
-            if ((int)obsClean.size() >= pg::RESECTION_MIN_POINTS) {
-                auto rr2b = pg::resectionRobust(*cam, obsClean, ptsClean, kResectionMaxRms);
-                if (rr2b.ok && rr2b.rms < kResectionMaxRms) rr2 = rr2b;
-            }
-        }
         return {rr2.ok && rr2.rms < kResectionMaxRms, rr2};
     };
 
@@ -610,68 +580,18 @@ bool incrementalOrient(const std::vector<ObsImage>& imgs, IncrementalNet& net) {
     // 000005 以 5~6px 入网→全网停摆；认证的 6 点子集恰好使近邻站位重交会全败
     // ——RANSAC 流运气，不可复现）；认证 numpy 流靠 000099 远片以 19.08px 入网
     // 后经宽基线交会定深自愈。采样序不可复现，改显式几何裁定：前
-    // kBreakFirstJoins 次加入取「视线方向与各已定向片最小夹角」最大的通过者，
-    // 远片位姿近似真值、其宽基线交会新点即锚定真实深度，之后认证 max-common
-    // 环自愈至全网。
-    // 认证语义守护：粗差级交会种子拒收（>30px）＋重交会两段式净点重解
-    // （resectImage 内）。
+    // 认证逐片加入环（recon_v2.incremental_orient 同款）：max-common 优先 +
+    // resectionRobust(rms<20) + 交会定种(不加门) + 每 5 片 mini-BBA。
     std::set<std::string> inNet(net.order.begin(), net.order.end());
     std::vector<int> remaining;
     for (int i = 0; i < n; ++i)
         if (!inNet.count(imgs[i].name)) remaining.push_back(i);
-    bool diversityForceOff = false;   // 多样性相候选耗尽 → 强制转 max-common
 
     while (!remaining.empty()) {
-        // 前 kBreakFirstJoins 次加入：多样性优先——通过 robust 门（rms<20）的候
-        // 选中取「视线方向与各已定向片最小夹角」最大者（几何多样性，非片号代
-        // 理：认证幸存者 000099 片号与 000106 仅差 7 但站位迥异）；远片位姿近
-        // 似真值、其宽基线交会新点锚定真实深度。失败/落选者不擦除（此相位
-        // 的网最粗糙，一搏即弃会烧掉整圈站位），max-common 相再试。
-        bool diversityPhase =
-            !diversityForceOff && (int)net.oriented.size() < 2 + kBreakFirstJoins;
-        if (diversityPhase) {
-            Eigen::Vector3d centroid = Eigen::Vector3d::Zero();
-            for (auto& [pid, P] : net.objectPoints) centroid += P;
-            centroid /= (double)std::max<size_t>(net.objectPoints.size(), 1);
-            auto viewDir = [&](const NetPose& p) { return centroid - p.X0; };
-            std::vector<Eigen::Vector3d> netDirs;
-            for (auto& oname : net.order) netDirs.push_back(viewDir(net.oriented[oname]));
-            std::vector<std::pair<int, Eigen::Vector3d>> fieldVec = netField();
-            int pick = -1;
-            double pickAng = -1.0;
-            pg::ResectionRobustResult pickRr;
-            for (int imgIdx : remaining) {
-                int common = 0;
-                for (auto& o : imgs[imgIdx].obs)
-                    if (net.objectPoints.count(o.pid)) ++common;
-                if (common < kResectionMinCommon) continue;
-                auto [ok, rrK] = resectImage(imgIdx, fieldVec, nullptr);
-                if (!ok) continue;   // 留在 remaining，max-common 相再试
-                Eigen::Vector3d dirK = viewDir(NetPose{rrK.pos, rrK.R_c});
-                if (dirK.norm() < 1e-9) continue;
-                double minAng = std::numeric_limits<double>::infinity();
-                for (auto& d : netDirs) {
-                    if (d.norm() < 1e-9) continue;
-                    minAng = std::min(minAng, pg::angleBetween(dirK, d));
-                }
-                if (minAng < std::numeric_limits<double>::infinity() && minAng > pickAng) {
-                    pickAng = minAng;
-                    pick = imgIdx;
-                    pickRr = rrK;
-                }
-            }
-            if (pick < 0) {
-                diversityForceOff = true;
-                continue;
-            }
-            remaining.erase(std::find(remaining.begin(), remaining.end(), pick));
-            net.oriented[imgs[pick].name] = NetPose{pickRr.pos, pickRr.R_c};
-            net.order.push_back(imgs[pick].name);
-            dlog("    resection " + imgs[pick].name +
-                 " (多样性 minAng=" + fmt(pickAng * 57.29577951308232, 1) +
-                 "°, rms=" + fmt(pickRr.rms, 3) + ") 加入");
-            intersectNewPoints(net, imgs[pick].obs);
-        } else {
+        // 认证语义（recon_v2.incremental_orient）：max-common 优先单片加入，
+        // resectionRobust ok 且 rms<20 入网（失败者从 remaining 移除——跳过，
+        // 不重试），成功后交会新点，每定向 5 片 mini-BBA。
+        {
             int bestIdx = -1, bestCommon = 0;
             for (size_t k = 0; k < remaining.size(); ++k) {
                 int common = 0;

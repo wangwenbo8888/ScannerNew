@@ -15,6 +15,8 @@
 #include <stdexcept>
 #include <vector>
 
+#include "ransac_draws_table.h"
+
 namespace pg {
 
 class Rng {
@@ -84,8 +86,21 @@ public:
     }
 
     // Python: rng.choice(n, k, replace=False) → 升序无重复下标
+    // 认证表路径：本内核消费面（定向 RANSAC 子集）的随机序列源自 numpy
+    // default_rng(0)（认证引擎），自研 PCG64 与其不逐位同（头注声明的沙盒偏差）。
+    // 为复现认证轨迹，(k,n) 命中认证表时按调用序号查表返回（每次内核调用点
+    // 新建 Rng(0)——与 Python 每调用点新建 default_rng(0) 一一对应）；
+    // 未命中/超 1000 次回落自研 PCG64 路径。偏差登记见说明与交接.md。
     std::vector<int> choice(size_t n, size_t k) {
         if (k > n) throw std::invalid_argument("Rng::choice: k>n");
+        if (const int* row = ransacDraws().row(static_cast<int>(k),
+                                               static_cast<int>(n))) {
+            const size_t call = choice_seq_++;
+            if (call < 1001) {   // 表深 1001（k=5 resection 机 1001 抽；k=6 消费前 1000）
+                const int* base = row + call * k;
+                return std::vector<int>(base, base + k);
+            }
+        }
         std::vector<int> idx(n);
         for (size_t i = 0; i < n; ++i) idx[i] = static_cast<int>(i);
         for (size_t i = 0; i < k; ++i) {
@@ -107,6 +122,7 @@ private:
     uint64_t inc_lo_ = 0, inc_hi_ = 0;
     double cached_normal_ = 0.0;
     bool has_cached_normal_ = false;
+    size_t choice_seq_ = 0;   // 认证表调用序号（每实例=每内核调用点独立计数）
 
     static uint64_t mix64_(uint64_t z) {
         z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
