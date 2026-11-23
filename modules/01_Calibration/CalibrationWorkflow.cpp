@@ -15,12 +15,21 @@
 #include "pipelines/calibcompute/CalibComputePipeline.h"
 #include "pipelines/calibcompute/CalibSerialize.h"
 
+// 261123 客户端标定模式（阶段三：09 ClientCalibAdapter）
+#include <calibration/client/client_calib_adapter.h>
+
 #include <nlohmann/json.hpp>
 #include "core/common/json_utils.h"     // calib::jsonToMatAuto
 
 #include <spdlog/spdlog.h>
 #include "jmw_logging.h"
 #include <utility>
+
+// 261123 客户端标定 Holder（完整定义须先于 unique_ptr 使用点——stop() 在前）
+class ClientCalibAdapterHolder {
+public:
+    std::unique_ptr<Scanner::calibration::ClientCalibAdapter> adapter;
+};
 
 namespace Scanner::workflow {
 namespace {
@@ -268,6 +277,8 @@ Result CalibrationWorkflow::stop() {
     posture_.reset();
     compute_.reset();
     calibRepo_.reset();
+    clientAdapter_.reset();                  // 261123 客户端模式收口
+    clientMode_ = false;
     state_ = WorkflowState::Idle;
     return Result::ok();
 }
@@ -297,6 +308,68 @@ void CalibrationWorkflow::notifyError(const std::string& msg) {
     p.message = msg;
     p.progress = 0.0f;
     callback_(p);
+}
+
+// ============================================================================
+// 261123 客户端标定模式（阶段三：直接调用 09 ClientCalibAdapter）
+// Holder 定义已移至 .cpp 头部（unique_ptr 完整类型要求）
+
+Result CalibrationWorkflow::startClientMode(
+    const std::string& boardJson,
+    const std::string& stationsJson,
+    const std::string& intrinsicsJson) {
+
+    stop();
+
+    if (!clientAdapter_)
+        clientAdapter_ = std::make_unique<ClientCalibAdapterHolder>();
+    if (!clientAdapter_->adapter)
+        clientAdapter_->adapter =
+            std::make_unique<Scanner::calibration::ClientCalibAdapter>();
+
+    if (!clientAdapter_->adapter->loadConfig(boardJson, stationsJson, intrinsicsJson)) {
+        notifyError("客户端标定配置加载失败");
+        return Result::fail("client calib config load failed");
+    }
+
+    clientMode_ = true;
+    running_ = true;
+    state_ = WorkflowState::Running;
+
+    const int total = clientAdapter_->adapter->totalStations();
+    notifyProgress(0, total, "客户端标定就绪");
+    JMW_LOG_INFO("01-CalibWorkflow",
+        "[ClientCalib] 客户端标定模式启动: {} 站", total);
+    return Result::ok();
+}
+
+bool CalibrationWorkflow::processClientFrame(const cv::Mat& markerL) {
+    if (!clientMode_ || !clientAdapter_ || !clientAdapter_->adapter) return false;
+    if (clientAdapter_->adapter->allStationsDone()) return true;
+
+    auto result = clientAdapter_->adapter->processMarkerFrame(markerL);
+    const bool confirmed = clientAdapter_->adapter->feed(result);
+
+    if (confirmed) {
+        const auto s = clientAdapter_->adapter->summary();
+        notifyProgress(s.stationsConfirmed, s.totalStations,
+            "站 " + std::to_string(s.stationsConfirmed) + "/" +
+            std::to_string(s.totalStations) + " 确认");
+
+        if (s.allDone) {
+            JMW_LOG_INFO("01-CalibWorkflow", "[ClientCalib] 全部 {} 站确认完成", s.totalStations);
+            state_ = WorkflowState::Completed;
+            running_ = false;
+            if (onFinished_) onFinished_(true);
+            return true;
+        }
+    }
+    return confirmed;
+}
+
+bool CalibrationWorkflow::clientModeDone() const {
+    return clientMode_ && clientAdapter_ && clientAdapter_->adapter &&
+           clientAdapter_->adapter->allStationsDone();
 }
 
 } // namespace Scanner::workflow

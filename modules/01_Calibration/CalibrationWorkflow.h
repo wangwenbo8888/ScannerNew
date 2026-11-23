@@ -38,6 +38,10 @@
 // 前向声明（07 流水线对象）
 namespace Scanner::pipeline { class CalibComputePipeline; class ICalibRepoWriter; class CancelToken; }
 
+// 前向声明（09 客户端标定适配器——261123 阶段三）
+namespace Scanner::calibration { class ClientCalibAdapter; }
+class ClientCalibAdapterHolder;
+
 namespace Scanner::workflow {
 
 struct CalibrationResult {
@@ -104,12 +108,29 @@ private:
     std::atomic<bool> running_{false};
     std::function<void(bool)> onFinished_;         // 完成回报（app 注入；可空）
 
+    // —— 261123 客户端标定模式（阶段三：直接调用 09 ClientCalibAdapter）——
+    // 客户端模式 = 手持设备 + 圆点板：用沙盒验证过的 numberBoard + solvePnP
+    // 替代 PosturePipeline 的 GPU 三段链。帧源由调用方逐帧推入（非 SlotRing）。
+    bool clientMode_ = false;
+    std::unique_ptr<class ClientCalibAdapterHolder> clientAdapter_;
+
     /// 装配参数是否齐备（初始参数/目标表/板点）
     bool paramsReady() const;
     /// A 装配+启动（start 内调用；失败自清理）
     Result startPosture();
     /// B 批算+记账（completionHook 异步线程内；阻塞 run）
     void runCompute(Scanner::pipeline::PostureSessionData session);
+
+    // —— 客户端标定（编排层：帧驱动由外部推入，本类只做状态管理）——
+    /// 客户端模式初始化（加载配置＋建站位表）
+    Result startClientMode(const std::string& boardJson,
+                           const std::string& stationsJson,
+                           const std::string& intrinsicsJson);
+    /// 逐帧处理（外部每标记帧调用——08 DeviceManager 或测试端）
+    /// 返回 false 表示当前站确认达标（自动推进到下一站）
+    bool processClientFrame(const cv::Mat& markerL);
+    /// 客户端模式是否全部完成
+    bool clientModeDone() const;
 
     void notifyProgress(int current, int total, const std::string& stage);
     void notifyError(const std::string& msg);
