@@ -114,6 +114,13 @@ Scanner::Result ScanPipeline::start() {
             FiveChainConfig fcCfg;              // 沙盒 config_flat.json 值域默认
             fcCfg.laserEnabled = cfg_.enableLaser;   // 标点模式=false：跳过激光链（防崩溃）
             fcCfg.testFrameGate = cfg_.testFrameGate; // 261029 测试回放帧门（app 注入；可空=恒开）
+        // 【261121 提速试验批】markerLanes 3→1（默认）：三并行车道重排缓冲结构
+        // 性 3 帧成簇放行＝显示有效到达 ~16Hz/dtAvg 60ms 观感卡顿的根因
+        //（261103 问题池 A 案；标志点链单帧亚毫秒，单车道吞吐足够）。
+        // env JMW_FC_LANES=3 可回退对照（离线测试走 FiveChainConfig{} 默认 3
+        // 不受此影响——golden 对拍口径不变）
+        fcCfg.markerLanes = 1;
+        if (const char* e = getenv("JMW_FC_LANES")) fcCfg.markerLanes = atoi(e);
         // 体素下限 0.25mm（五链验证口径；UI 更细档（如 0.01）爆显存/拖垮融合）
         if (cfg_.voxelSizeMm >= 0.25) {
             fcCfg.voxelSizeMm = cfg_.voxelSizeMm;

@@ -663,8 +663,17 @@ void ScanWorkflow::runFinalBA() {
             for (const auto& m : out.gbaMarkers) {
                 artMarkers.push_back({ m.X.x, m.X.y, m.X.z, m.globalId, m.covisCount });
             }
-            if (serializeMarkers(artMarkers, blob) && store.put("scan/markers_gba", blob))
+            // 【261121 守卫】GBA 失败/零点不落盘——防覆盖上一份好地图（261120
+            // 实证链：算子配置失效→无有效观测→GBA fail 初值兜底 3 点→
+            // markers_gba 被清空落盘→下会话 L4 读侧装 0 点＝上一份 31 点地图灭失）
+            if (artMarkers.empty()) {
+                JMW_LOG_WARN("02-ScanWorkflow",
+                    "[L4] GBA 标志点为空（GBA 失败/无观测）——跳过落盘，"
+                    "保留 artifacts/scan/markers_gba 既有内容");
+            } else if (serializeMarkers(artMarkers, blob)
+                       && store.put("scan/markers_gba", blob)) {
                 JMW_LOG_INFO("02-ScanWorkflow", "[L4] GBA 标志点 {} 个落盘 ← artifacts/scan/markers_gba", artMarkers.size());
+            }
             // 会话元信息
             blob.clear();
             Scanner::data::ArtifactSessionMeta meta{};
