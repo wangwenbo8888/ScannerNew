@@ -376,3 +376,41 @@ TEST(ReconstructSynthetic, RecoversKnownScene) {
     EXPECT_LE(std::abs(r.scaleBarResidual[1]), 0.02);
     EXPECT_EQ(r.nRejected, 0);   // 0.1px 噪声无粗差
 }
+
+// ============================================================================
+// G2 网格门（Task 6）—— 编码点管线的 A/B 级点相邻间距统计。
+// 编码点管线只有 ~30 个标志点，相邻对落入 10~15mm 频带者极少；本门在编码点
+// 管线上以"有空对则中位<=0.03、对少则 SKIP"的弱形态存在，全量网格统计
+// （千对级）由 Task 5b 稠密网启用后升级为硬门（设计文档 §二 G2）。
+// ============================================================================
+
+#include "photogram_report.h"
+
+TEST(ReportGolden, G2_GridStat_CodedPipeline) {
+    const std::string photosDir = kDataRoot + "/photos";
+    if (countRegularByExt(photosDir, ".png") != 190) GTEST_SKIP() << "数据未整备";
+    calib::DetectParams dp;
+    std::vector<calib::ImageObservation> coded, uncoded;
+    photogramDetectDirectory(photosDir, dp, coded, uncoded);
+    const std::vector<calib::ScaleBarCfg> bars = {{139, 45, 318.0}, {175, 152, 265.0}};
+    calib::PhotogramResult r = photogramReconstruct(coded, bars);
+    ASSERT_TRUE(r.converged);
+
+    calib::GridStat g = calib::gridStatistics(r, 13.25, 10.0, 15.0, 0.02);
+    if (g.nPairs < 5) {
+        GTEST_SKIP() << "编码点管线相邻对不足 (nPairs=" << g.nPairs
+                     << "), 全量网格门待 Task 5b 稠密网";
+    }
+    EXPECT_LE(g.medianErr, 0.03) << "G2(v5b 认证 0.026mm)";
+    auto tab = calib::distanceTable(r);          // 距离表冒烟: 标尺对在表中且过门
+    ASSERT_FALSE(tab.empty());
+    bool found = false;
+    for (auto& t : tab) {
+        const int a = std::get<0>(t), b = std::get<1>(t);
+        if ((a == 45 && b == 139) || (a == 139 && b == 45)) {
+            EXPECT_NEAR(std::get<2>(t), 318.0, 0.02);
+            found = true;
+        }
+    }
+    EXPECT_TRUE(found) << "标尺对 45-139 不在距离表";
+}
