@@ -587,13 +587,17 @@ bool incrementalOrient(const std::vector<ObsImage>& imgs, IncrementalNet& net) {
     for (int i = 0; i < n; ++i)
         if (!inNet.count(imgs[i].name)) remaining.push_back(i);
 
-    while (!remaining.empty()) {
-        // 认证语义（recon_v2.incremental_orient）：max-common 优先单片加入，
-        // resectionRobust ok 且 rms<20 入网（失败者从 remaining 移除——跳过，
-        // 不重试），成功后交会新点，每定向 5 片 mini-BBA。
-        {
+    // 平台期稳健化（偏差登记 #8 用户裁定 261123）：认证语义为"失败即永久移除"
+    // （recon_v2），其 115/181 结果依赖 numpy 数值轨迹运气；本内核（Eigen 路径）
+    // 在 90 片后平台期多烧 19 片候选致网形偏软（G4' 未闭）。改为"本轮失败标记
+    // 跳过、每轮若有加入则下轮重试"——mini-BBA 改善场后先前失败片再入网。
+    // 终止＝一整轮零加入。确定性（无新随机源），终点由 G3/G4'/G5' 门裁决。
+    {
+        std::set<int> failedThisSweep;
+        while (!remaining.empty()) {
             int bestIdx = -1, bestCommon = 0;
             for (size_t k = 0; k < remaining.size(); ++k) {
+                if (failedThisSweep.count(remaining[k])) continue;
                 int common = 0;
                 for (auto& o : imgs[remaining[k]].obs)
                     if (net.objectPoints.count(o.pid)) ++common;
@@ -602,9 +606,11 @@ bool incrementalOrient(const std::vector<ObsImage>& imgs, IncrementalNet& net) {
                     bestIdx = (int)k;
                 }
             }
-            if (bestIdx < 0 || bestCommon < kResectionMinCommon) break;
+            if (bestIdx < 0 || bestCommon < kResectionMinCommon) {
+                // 本轮候选全部失败（场已无改善）或公共不足 → 终止
+                break;
+            }
             int next = remaining[bestIdx];
-            remaining.erase(remaining.begin() + bestIdx);
 
             std::vector<std::pair<int, Eigen::Vector3d>> pts3D = netField();  // 插入序（认证 dict 序）
             auto [joined, rr2] = resectImage(next, pts3D);
@@ -613,22 +619,26 @@ bool incrementalOrient(const std::vector<ObsImage>& imgs, IncrementalNet& net) {
                      " → ok=" + std::to_string(rr2.ok ? 1 : 0) + " rms=" + fmt(rr2.rms, 3) +
                      (joined ? " 加入" : ""));
             if (joined) {
+                remaining.erase(std::find(remaining.begin(), remaining.end(), next));
                 net.oriented[imgs[next].name] = NetPose{rr2.pos, rr2.R_c};
                 net.order.push_back(imgs[next].name);
-
-                // 交会新点：该照片看到、网络还没有（≥2 张已定向片可见，最多取 3 张）
                 intersectNewPoints(net, imgs[next].obs);
+                if (((int)net.oriented.size() >= kMiniBbaMinCams &&
+                     (int)net.oriented.size() % kMiniBbaEvery == 0)) {
+                    miniBba(imgs, net, kMiniBbaMaxIter);
+                    if ((int)net.oriented.size() % 10 == 0)
+                        dlog("  已定向 " + std::to_string(net.oriented.size()) + "/" +
+                             std::to_string(n) + " (点 " +
+                             std::to_string(net.objectPoints.size()) + ")");
+                    failedThisSweep.clear();   // 场已改善：失败标记重置重试
+                }
+            } else {
+                failedThisSweep.insert(next);
             }
         }
-
-        if (((int)net.oriented.size() >= kMiniBbaMinCams &&
-             (int)net.oriented.size() % kMiniBbaEvery == 0) ||
-            remaining.empty()) {
+        // 终局 mini-BBA（认证 || remaining.empty() 同款收尾）
+        if ((int)net.oriented.size() >= kMiniBbaMinCams)
             miniBba(imgs, net, kMiniBbaMaxIter);
-            if ((int)net.oriented.size() % 10 == 0)
-                dlog("  已定向 " + std::to_string(net.oriented.size()) + "/" + std::to_string(n) +
-                     " (点 " + std::to_string(net.objectPoints.size()) + ")");
-        }
     }
     dlog("定向完成: " + std::to_string(net.oriented.size()) + "/" + std::to_string(n) +
          " 影像, " + std::to_string(net.objectPoints.size()) + " 物点");
@@ -863,6 +873,8 @@ ConstrainedResult constrainedBba(const BbaState& st, const std::vector<Eigen::Ve
     double lam = kLamConstrained0;
     for (int it = 0; it < maxIt; ++it) {
         double phi = totalPhi(st, wc, Xc, Pt, constraints, wD);
+        if (!std::isfinite(phi)) phi = 1e300;   // inf 门防护（点穿越相机面）：
+        // 视为最坏强制拒绝，防止任意步长经 inf<=inf 比较被接受
         // 行集＝影像行 + 约束行（列严格升序：ja>jb 时整行换序）
         std::vector<std::vector<int>> rowCols;
         std::vector<std::vector<double>> rowVals;
@@ -938,7 +950,7 @@ ConstrainedResult constrainedBba(const BbaState& st, const std::vector<Eigen::Ve
         for (int i = 0; i < st.npid; ++i)
             for (int k = 0; k < 3; ++k) Pt2(i, k) = Pt(i, k) + delta[st.basePt + 3 * i + k];
         double phi2 = totalPhi(st, wc2, Xc2, Pt2, constraints, wD);
-        if (phi2 <= phi) {
+        if (std::isfinite(phi2) && phi2 <= phi) {
             wc = wc2;
             Xc = Xc2;
             Pt = Pt2;
@@ -956,10 +968,29 @@ ConstrainedResult constrainedBba(const BbaState& st, const std::vector<Eigen::Ve
     for (size_t oi = 0; oi < st.obsArr.size(); ++oi) {
         auto& [ci, j, u, v] = st.obsArr[oi];
         auto [pu, pv] = projectObs(ci, j, wc, Xc, Pt);
-        double du = u - pu, dv = v - pv;
-        res[oi] = du * du + dv * dv;
+        res[oi] = std::hypot(u - pu, v - pv);   // 范数（与 runBba 约定一致——
+        // effRmsOf 内部再平方；原实现此处存平方致指标四次矩膨胀假高）
     }
     out.effRms = effRmsOf(res, st.weights);
+    if (debugLog()) {
+        // 对拍探针: 入口/出口 phi 与 rms 一致性（定位约束段 rms 反常劣化）
+        double phiIn = totalPhi(st, wc0, Xc0, Pt0, constraints, wD);
+        double phiOut = totalPhi(st, wc, Xc, Pt, constraints, wD);
+        std::vector<double> res0(st.nobs, 0.0);
+        for (size_t oi = 0; oi < st.obsArr.size(); ++oi) {
+            auto& [ci, j, u, v] = st.obsArr[oi];
+            auto [pu, pv] = projectObs(ci, j, wc0, Xc0, Pt0);
+            res0[oi] = std::hypot(u - pu, v - pv);
+        }
+        dlog("    [constrained] sigma=" + fmt(sigmaD, 4) +
+             " 入口phi=" + fmt(phiIn, 2) + " 出口phi=" + fmt(phiOut, 2) +
+             " 入口rms=" + fmt(effRmsOf(res0, st.weights), 4) +
+             " 出口rms=" + fmt(out.effRms, 4) +
+             " nEff=" + std::to_string((int)std::count_if(
+                 st.weights.begin(), st.weights.end(),
+                 [](double w) { return w > 0.5; })) +
+             " nObs=" + std::to_string(st.nobs));
+    }
     return out;
 }
 
