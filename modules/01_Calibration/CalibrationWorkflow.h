@@ -39,8 +39,8 @@
 namespace Scanner::pipeline { class CalibComputePipeline; class ICalibRepoWriter; class CancelToken; }
 
 // 前向声明（09 客户端标定适配器——261123 阶段三）
-namespace Scanner::calibration { class ClientCalibAdapter; }
-class ClientCalibAdapterHolder;
+// ClientPoseResult 是值类型须完整定义——直接 include（01 已引 07/06 头先例）
+#include <calibration/client/client_calib_adapter.h>
 
 namespace Scanner::workflow {
 
@@ -112,7 +112,14 @@ private:
     // 客户端模式 = 手持设备 + 圆点板：用沙盒验证过的 numberBoard + solvePnP
     // 替代 PosturePipeline 的 GPU 三段链。帧源由调用方逐帧推入（非 SlotRing）。
     bool clientMode_ = false;
-    std::unique_ptr<class ClientCalibAdapterHolder> clientAdapter_;
+    std::unique_ptr<Scanner::calibration::ClientCalibAdapter> clientAdapter_;
+
+    // 帧源回调（app 层注入——08 DeviceManager 帧流或测试端直推）
+    // 返回 true 表示该帧触发了站确认（UI 可更新进度）
+    std::function<bool(const cv::Mat&)> clientFrameCallback_;
+
+    /// 客户端模式门控读数回调（UI 显示用——每帧调用）
+    std::function<void(const Scanner::calibration::ClientPoseResult&)> clientPoseCallback_;
 
     /// 装配参数是否齐备（初始参数/目标表/板点）
     bool paramsReady() const;
@@ -131,6 +138,16 @@ private:
     bool processClientFrame(const cv::Mat& markerL);
     /// 客户端模式是否全部完成
     bool clientModeDone() const;
+
+    // —— 帧源/回调注入（app 层装配期调用）——
+    /// 帧源回调：每标记帧由此驱动（08 帧流或测试端直推）
+    void setClientFrameSource(std::function<bool(const cv::Mat&)> cb) { clientFrameCallback_ = std::move(cb); }
+    /// 门控读数回调：每帧调用（UI 显示三表盘/提示行）
+    void setClientPoseCallback(std::function<void(const Scanner::calibration::ClientPoseResult&)> cb) { clientPoseCallback_ = std::move(cb); }
+    /// 获取当前站 ID（UI 显示）
+    int clientCurrentStation() const;
+    /// 获取总站数（UI 显示）
+    int clientTotalStations() const;
 
     void notifyProgress(int current, int total, const std::string& stage);
     void notifyError(const std::string& msg);
