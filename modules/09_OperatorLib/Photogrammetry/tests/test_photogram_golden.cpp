@@ -414,3 +414,31 @@ TEST(ReportGolden, G2_GridStat_CodedPipeline) {
     }
     EXPECT_TRUE(found) << "标尺对 45-139 不在距离表";
 }
+
+// ============================================================================
+// 稠密网门（Task 5b）—— v5b 认证水平：G4 rms≤0.35px、G3 不回归、G2 硬门
+// （相邻网格中位 ≤0.03mm——稠密网后相邻对充足，不再 SKIP）
+// ============================================================================
+
+TEST(DenseGolden, G2G3G4_DensePipeline) {
+    const std::string photosDir = kDataRoot + "/photos";
+    if (countRegularByExt(photosDir, ".png") != 190) GTEST_SKIP() << "数据未整备";
+    // 检测一次（编码+未编码共用）
+    calib::DetectParams dp;
+    std::vector<calib::ImageObservation> coded, uncoded;
+    calib::DetectSummary s;
+    {
+        // 复用 detectCodedOnce 的缓存不适合（需要 uncoded）——直接调（约 37s）
+        s = calib::photogramDetectDirectory(photosDir, dp, coded, uncoded, nullptr);
+        ASSERT_EQ(s.nImages, 190);
+    }
+    calib::PhotogramResult r = calib::photogramReconstructDense(coded, uncoded, kCertBars);
+    ASSERT_TRUE(r.converged) << "稠密重建未收敛";
+    EXPECT_LE(r.rms2dPx, 0.35) << "G4(v5b 认证 0.3266px)";
+    EXPECT_NEAR(pointDist(r, 139, 45), 318.0, 0.02) << "G3 不回归";
+    EXPECT_NEAR(pointDist(r, 175, 152), 265.0, 0.02) << "G3 不回归";
+
+    calib::GridStat g = calib::gridStatistics(r, 13.25, 10.0, 15.0, 0.02);
+    EXPECT_GE(g.nPairs, 100) << "稠密网相邻对应足量（v5b 认证 1287）";
+    EXPECT_LE(g.medianErr, 0.03) << "G2 硬门(v5b 认证 0.026mm)";
+}

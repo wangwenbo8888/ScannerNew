@@ -32,4 +32,13 @@ PhotogramResult photogramReconstruct(const std::vector<ImageObservation>& coded,
                                      const std::vector<ScaleBarCfg>& scaleBars,
                                      const ReconstructParams& p = {});
 
+/// 稠密网（Task 5b）：编码管线建网 → 未编码轨迹入网（单应匹配＋模型化指派）
+/// → 大网 BBA＋剔除 → 定尺＋约束阶梯 → 逐点分级。
+/// uncoded 为检测的未编码观测（原始像素，内部去畸变）；minViews 指派保留门。
+PhotogramResult photogramReconstructDense(const std::vector<ImageObservation>& coded,
+                                          const std::vector<ImageObservation>& uncoded,
+                                          const std::vector<ScaleBarCfg>& scaleBars,
+                                          const ReconstructParams& p = {},
+                                          int minTrackViews = 6);
+
 } // namespace calib

@@ -45,6 +45,7 @@
 #include "Num.h"
 #include "Orientation.h"
 #include "Solver.h"
+#include "track_matching.h"
 
 namespace calib {
 namespace {
@@ -403,7 +404,8 @@ void miniBba(const std::vector<ObsImage>& imgs, IncrementalNet& net, int maxIter
     for (size_t i = 0; i < pids.size(); ++i) net.objectPoints[pids[i]] = Pt.row(i).transpose();
 }
 
-bool incrementalOrient(const std::vector<ObsImage>& imgs, IncrementalNet& net) {
+bool incrementalOrient(const std::vector<ObsImage>& imgs, IncrementalNet& net,
+                        bool plateauRetry = true) {
     auto io = std::make_shared<IdentityIO>();
     pg::CoordinateTransformation ct(kCamW, kCamH);
     auto cam = std::make_shared<pg::OriCamera>(kCamW, kCamH, io, kF0, ct);
@@ -630,10 +632,15 @@ bool incrementalOrient(const std::vector<ObsImage>& imgs, IncrementalNet& net) {
                         dlog("  已定向 " + std::to_string(net.oriented.size()) + "/" +
                              std::to_string(n) + " (点 " +
                              std::to_string(net.objectPoints.size()) + ")");
-                    failedThisSweep.clear();   // 场已改善：失败标记重置重试
+                    if (plateauRetry) failedThisSweep.clear();   // 场已改善：重试（偏差#8）
                 }
             } else {
-                failedThisSweep.insert(next);
+                if (plateauRetry) {
+                    failedThisSweep.insert(next);   // 延后重试（偏差#8）
+                } else {
+                    remaining.erase(std::find(remaining.begin(), remaining.end(), next));
+                    // 认证语义：失败即弃（稠密管线用——边缘位姿毒化轨迹重投影）
+                }
             }
         }
         // 终局 mini-BBA（认证 || remaining.empty() 同款收尾）
@@ -1131,6 +1138,302 @@ PhotogramResult photogramReconstruct(const std::vector<ImageObservation>& coded,
         result.converged = true;
     } catch (const std::exception&) {
         // 装配层防御：内核异常路径按未收敛返回（认证数据正常路径不触发）
+        result.converged = false;
+    }
+    return result;
+}
+
+// ===========================================================================
+// 稠密网（Task 5b）：编码管线建网 → 未编码轨迹入网 → 大网 BBA → 定尺+阶梯
+// 认证源：optimize_v4/v5（单应匹配/轨迹/三角化/模型化指派/大网剔除）
+// ===========================================================================
+constexpr int kUncodedPidBase = 1000000;
+
+// 大网状态扩展：st 追加轨迹点（Pt 行 + obsArr 行 + 单位权）
+static void appendTracks(BbaState& st,
+                         const std::vector<std::pair<Eigen::Vector3d, TrackViews>>& tracks) {
+    int baseN = st.npid;
+    st.pids.reserve(baseN + tracks.size());
+    for (size_t k = 0; k < tracks.size(); ++k) {
+        st.pids.push_back(kUncodedPidBase + (int)k);
+        st.pidCol[kUncodedPidBase + (int)k] = baseN + (int)k;
+    }
+    Eigen::MatrixXd Pt2 = Eigen::MatrixXd::Zero(baseN + (int)tracks.size(), 3);
+    Pt2.topRows(baseN) = st.Pt;
+    for (size_t k = 0; k < tracks.size(); ++k)
+        Pt2.row(baseN + (int)k) = tracks[k].first.transpose();
+    st.Pt = Pt2;
+    size_t addObs = 0;
+    for (auto& tr : tracks) addObs += tr.second.size();
+    st.obsArr.reserve(st.obsArr.size() + addObs);
+    st.weights.reserve(st.weights.size() + addObs);
+    for (size_t k = 0; k < tracks.size(); ++k) {
+        int col = st.pidCol[kUncodedPidBase + (int)k];
+        for (auto& [imgIdx, uv] : tracks[k].second) {
+            st.obsArr.emplace_back(imgIdx, col, uv.first, uv.second);
+            st.weights.push_back(1.0);
+        }
+    }
+    st.npid = (int)st.pids.size();
+    st.nunk = st.basePt + 3 * st.npid;
+    st.nobs = (int)st.obsArr.size();
+}
+
+// 剔除轮（认证 stageA 同款：thr=max(3×中位数,2px)、权重 1e-10、重平差）
+static void rejectLoop(BbaState& st, int rounds) {
+    for (int rnd = 0; rnd < rounds; ++rnd) {
+        std::vector<double> eff;
+        for (size_t i = 0; i < st.res.size(); ++i)
+            if (st.weights[i] > kEffWeightGate) eff.push_back(st.res[i]);
+        if (eff.empty()) break;
+        double med = pg::median(eff);
+        double thr = std::max(kRejectFactor * med, kRejectFloor);
+        int nOut = 0;
+        for (size_t i = 0; i < st.res.size(); ++i)
+            if (st.weights[i] > kEffWeightGate && st.res[i] > thr) {
+                st.weights[i] = kRejectWeight;
+                ++nOut;
+            }
+        dlog("  稠密剔除轮" + std::to_string(rnd + 1) + ": " + std::to_string(nOut) +
+             "条, med=" + fmt(med, 3));
+        if (nOut == 0) break;
+        st.res = runBba(st, st.wc, st.Xc, st.Pt, st.weights, kBbaMaxIter);
+    }
+    st.effRms = effRmsOf(st.res, st.weights);
+}
+
+PhotogramResult photogramReconstructDense(const std::vector<ImageObservation>& coded,
+                                          const std::vector<ImageObservation>& uncoded,
+                                          const std::vector<ScaleBarCfg>& scaleBars,
+                                          const ReconstructParams& p,
+                                          int minTrackViews) {
+    PhotogramResult result;
+    try {
+        // ---- 1. 编码管线建网（同 photogramReconstruct 步骤 1-4，未定尺）----
+        std::vector<ObsImage> imgs = buildObsImages(coded, p.windowN);
+        if (imgs.size() < 2) return result;
+        IncrementalNet net;
+        if (!incrementalOrient(imgs, net, /*plateauRetry=*/false)) return result;   // 认证语义（稠密）
+        BbaState st;
+        if (!stageA(imgs, net, p.rejectRounds, st)) return result;
+
+        // ---- 2. 未编码观测装配（去畸变、按 st.names 索引）----
+        std::map<std::string, int> nameIdx;
+        for (int i = 0; i < st.nCams; ++i) nameIdx[st.names[i]] = i;
+        std::vector<std::vector<std::pair<double, double>>> uncPerImg(st.nCams);
+        int nUncTotal = 0;
+        for (auto& o : uncoded) {
+            auto it = nameIdx.find(o.imageName);
+            if (it == nameIdx.end()) continue;
+            auto uv = undistortUv(quantizePx3(o.u), quantizePx3(o.v));
+            uncPerImg[it->second].push_back(uv);
+            ++nUncTotal;
+        }
+        dlog("稠密: 未编码观测 " + std::to_string(nUncTotal) + " 条入网");
+
+        // 模型尺度自适应死点门（认证模型单位不定——比例不变性；绝对阈值会误杀）
+        double normGate = 1e4;
+        {
+            std::vector<double> mags;
+            for (int i = 0; i < st.npid; ++i) mags.push_back(st.Pt.row(i).norm());
+            std::sort(mags.begin(), mags.end());
+            if (!mags.empty() && mags[mags.size() / 2] > 0)
+                normGate = 100.0 * mags[mags.size() / 2];
+        }
+        std::vector<SimplePose> poses(st.nCams);
+        TrackCam tcam{kCamW, kCamH, kF0};
+        for (int i = 0; i < st.nCams; ++i) {
+            poses[i].R = pg::rodrigues(st.wc[i]);
+            poses[i].C = st.Xc[i];
+        }
+
+        // ---- 2a. 单应对匹配（≥6 公共编码；同款跳对规则）----
+        std::vector<std::tuple<int, int, int, int>> pairMatches;
+        int nPairsTried = 0, nPairsOk = 0;
+        for (int i = 0; i < st.nCams; ++i) {
+            for (int j = i + 1; j < st.nCams; ++j) {
+                // 公共编码点（i 的观测序；B 侧按 pid 对齐）
+                std::set<int> pidsJ;
+                for (auto& o : imgs[j].obs) pidsJ.insert(o.pid);
+                std::map<int, std::pair<double, double>> mapJ;
+                for (auto& o : imgs[j].obs) mapJ[o.pid] = {o.u, o.v};
+                std::vector<std::pair<double, double>> cA, cB;
+                for (auto& o : imgs[i].obs)
+                    if (pidsJ.count(o.pid)) {
+                        cA.push_back({o.u, o.v});
+                        cB.push_back(mapJ[o.pid]);
+                    }
+                if ((int)cA.size() < 6) continue;
+                ++nPairsTried;
+                auto m = matchPairByHomography(cA, cB, uncPerImg[i], uncPerImg[j]);
+                if (m.empty()) continue;
+                ++nPairsOk;
+                for (auto& [ia, ib] : m) pairMatches.emplace_back(i, ia, j, ib);
+            }
+        }
+        dlog("稠密: 匹配对 " + std::to_string(nPairsOk) + "/" + std::to_string(nPairsTried) +
+             ", 匹配 " + std::to_string(pairMatches.size()) + " 对");
+
+        // ---- 2b. 轨迹 + 三角化（种子）----
+        std::vector<Eigen::Vector3d> seedPts;
+        {
+            auto tracks = buildTracks(pairMatches, uncPerImg, 3);
+            dlog("稠密: 轨迹 " + std::to_string(tracks.size()) + " 条(≥3视角)");
+            auto seeds = triangulateTracks(std::move(tracks), poses, tcam, 2.0);
+            dlog("稠密: 种子 " + std::to_string(seeds.size()) + " 个");
+            for (auto& [X, _] : seeds) seedPts.push_back(X);
+        }
+
+        // ---- 2c. 模型化指派两轮（5px 粗 → 3px 精，轮间大网 BBA）----
+        // 认证 v5 语义：每轮从编码态重建 + 只挂当轮轨迹（模型改进经由相机/
+        // 编码点吸收，不累积旧轨迹列——避免重复点膨胀系统）
+        BbaState stDense;                       // 末轮大网态（成果基）
+        for (double radius : {5.0, 3.0}) {
+            if (seedPts.empty()) break;
+            auto tracksA = assignModelProjections(seedPts, poses, uncPerImg, tcam,
+                                                  radius, minTrackViews);
+            dlog("稠密: 指派@" + fmt(radius, 1) + "px → 轨迹 " +
+                 std::to_string(tracksA.size()) + " 条(≥" + std::to_string(minTrackViews) + "视角)");
+            auto fresh = triangulateTracks(std::move(tracksA), poses, tcam, 2.0);
+            dlog("稠密: 三角化 " + std::to_string(fresh.size()) + " 个");
+            if (fresh.empty()) break;
+
+            // 大网状态：编码（带阶段A权重）+ 当轮新轨迹（单位权）
+            BbaState stD = st;
+            appendTracks(stD, fresh);
+            stD.res = runBba(stD, stD.wc, stD.Xc, stD.Pt, stD.weights, kBbaMaxIter);
+            stD.effRms = effRmsOf(stD.res, stD.weights);
+            dlog("稠密: BBA rms2d=" + fmt(stD.effRms, 4) + "px (观测 " +
+                 std::to_string(stD.nobs) + ", 点 " + std::to_string(stD.npid) + ")");
+            rejectLoop(stD, 4);
+            stDense = stD;                      // 末轮态（深拷贝）
+
+            // 回写：相机/编码点吸收改进；种子＝本轮存活轨迹点（死点 |P|>normGate 剔除）
+            for (int i = 0; i < st.nCams; ++i) {
+                st.wc[i] = stD.wc[i];
+                st.Xc[i] = stD.Xc[i];
+            }
+            for (int i = 0; i < st.npid; ++i) st.Pt.row(i) = stD.Pt.row(i);
+            st.effRms = stD.effRms;
+            for (int i = 0; i < st.nCams; ++i) {
+                poses[i].R = pg::rodrigues(st.wc[i]);
+                poses[i].C = st.Xc[i];
+            }
+            seedPts.clear();
+            for (int k = 0; k < (int)fresh.size(); ++k) {
+                int col = stD.pidCol[kUncodedPidBase + k];
+                if (stD.Pt.row(col).norm() < normGate)
+                    seedPts.push_back(stD.Pt.row(col).transpose());
+            }
+            dlog("稠密: 存活种子 " + std::to_string(seedPts.size()));
+        }
+        if (stDense.nobs == 0) stDense = st;    // 无轨迹轮发生 → 编码态兜底
+
+        // ---- 3. 定尺 + 约束阶梯（同编码管线）----
+        std::vector<std::tuple<int, int, double>> constraints;
+        for (auto& bar : scaleBars)
+            if (stDense.pidCol.count(bar.idA) && stDense.pidCol.count(bar.idB))
+                constraints.emplace_back(bar.idA, bar.idB, bar.distMm);
+        if (!constraints.empty()) {
+            double sNum = 0.0, sDen = 0.0;
+            for (auto& [a, b, dtrue] : constraints) {
+                double d = distBetween(stDense, stDense.Pt, a, b);
+                sNum += dtrue * d;
+                sDen += d * d;
+            }
+            double scale = sDen > 0.0 ? sNum / sDen : 1.0;
+            stDense.Pt *= scale;
+            for (auto& x : stDense.Xc) x *= scale;
+            dlog("定尺因子: " + fmt(scale, 6) + " | 稠密 rms2d=" + fmt(stDense.effRms, 4) + "px");
+
+            std::vector<Eigen::Vector3d> curWc = stDense.wc, curXc = stDense.Xc;
+            Eigen::MatrixXd curPt = stDense.Pt;
+            bool haveBest = false;
+            double bestErr = std::numeric_limits<double>::infinity();
+            std::vector<Eigen::Vector3d> bestWc, bestXc;
+            Eigen::MatrixXd bestPt;
+            double bestRms = 0.0;
+            for (double sd : p.sigmaLadder) {
+                ConstrainedResult cr = constrainedBba(stDense, curWc, curXc, curPt, constraints, sd,
+                                                      kConstrainedMaxIter);
+                curWc = cr.wc;
+                curXc = cr.Xc;
+                curPt = cr.Pt;
+                double maxErr = 0.0;
+                for (auto& [a, b, dtrue] : constraints)
+                    maxErr = std::max(maxErr, std::abs(distBetween(stDense, cr.Pt, a, b) - dtrue));
+                dlog("    sigma=" + fmt(sd, 8) + " rms2d=" + fmt(cr.effRms, 4) +
+                     "px max_err=" + fmt(maxErr, 6) + "mm" +
+                     (maxErr <= kTargetMm ? " PASS" : ""));
+                if (maxErr < bestErr) {
+                    bestErr = maxErr;
+                    bestWc = cr.wc;
+                    bestXc = cr.Xc;
+                    bestPt = cr.Pt;
+                    bestRms = cr.effRms;
+                    haveBest = true;
+                }
+                if (maxErr <= kTargetMm) break;
+            }
+            if (haveBest) {
+                stDense.wc = bestWc;
+                stDense.Xc = bestXc;
+                stDense.Pt = bestPt;
+                stDense.effRms = bestRms;
+            }
+        }
+
+        // ---- 4. 成果组装 + 分级（同编码管线；死点自动落 C 级）----
+        result.poses.reserve(stDense.nCams);
+        for (int i = 0; i < stDense.nCams; ++i) {
+            Eigen::Matrix3d R = pg::rodrigues(stDense.wc[i]);
+            CameraPose pose;
+            pose.imageName = stDense.names[i];
+            for (int r = 0; r < 3; ++r)
+                for (int c = 0; c < 3; ++c) pose.R[r * 3 + c] = R(r, c);
+            pose.C[0] = stDense.Xc[i][0];
+            pose.C[1] = stDense.Xc[i][1];
+            pose.C[2] = stDense.Xc[i][2];
+            result.poses.push_back(pose);
+        }
+        std::vector<int> nViews(stDense.npid, 0);
+        std::vector<double> sqSum(stDense.npid, 0.0);
+        for (size_t oi = 0; oi < stDense.obsArr.size(); ++oi) {
+            if (stDense.weights[oi] <= kEffWeightGate) continue;
+            auto& [ci, j, u, v] = stDense.obsArr[oi];
+            auto [pu, pv] = projectObs(ci, j, stDense.wc, stDense.Xc, stDense.Pt);
+            double du = u - pu, dv = v - pv;
+            nViews[j] += 1;
+            sqSum[j] += du * du + dv * dv;
+        }
+        result.points.reserve(stDense.npid);
+        for (int i = 0; i < stDense.npid; ++i) {
+            if (stDense.Pt.row(i).norm() > normGate) continue;   // 死点不入成果（自适应门）
+            PhotogramPoint pt;
+            pt.pointId = stDense.pids[i] >= kUncodedPidBase ? -1 : stDense.pids[i];
+            pt.X = stDense.Pt(i, 0);
+            pt.Y = stDense.Pt(i, 1);
+            pt.Z = stDense.Pt(i, 2);
+            pt.nViews = nViews[i];
+            pt.rmsPx = nViews[i] > 0 ? std::sqrt(sqSum[i] / nViews[i]) : 0.0;
+            if (pt.nViews >= kGradeAViews && pt.rmsPx <= kGradeARmsPx)
+                pt.grade = PointGrade::A;
+            else if (pt.nViews >= kGradeBViews && pt.rmsPx <= kGradeBRmsPx)
+                pt.grade = PointGrade::B;
+            else
+                pt.grade = PointGrade::C;
+            result.points.push_back(pt);
+        }
+        result.rms2dPx = stDense.effRms;
+        for (size_t i = 0; i < stDense.obsArr.size(); ++i)
+            if (stDense.weights[i] <= kEffWeightGate) ++result.nRejected;
+        result.nObservations = stDense.nobs;
+        for (size_t i = 0; i < scaleBars.size() && i < 2; ++i) {
+            double d = distBetween(stDense, stDense.Pt, scaleBars[i].idA, scaleBars[i].idB);
+            result.scaleBarResidual[i] = d > 0.0 ? d - scaleBars[i].distMm : 0.0;
+        }
+        result.converged = true;
+    } catch (const std::exception&) {
         result.converged = false;
     }
     return result;
