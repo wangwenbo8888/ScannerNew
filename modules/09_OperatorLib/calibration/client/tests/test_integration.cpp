@@ -1,5 +1,9 @@
-// test_client_calib_integration.cpp -- 客户端标定算法集成验证
-// 验证：09 OperatorLib 中的 scal::numberBoard / gateStation / buildStations 可正常调用
+// test_integration.cpp -- 客户端标定算法集成验证（09 OperatorLib）
+// 验证：scal::numberBoard / gateStation / buildStations(JSON) / StationAcceptor 可正常调用。
+// 261125 修复：CTEST 工作目录是 build/modules/09_OperatorLib——相对路径
+// config/client_stations.json 找不到文件 → buildStations throw → 无捕获崩
+// （0xC0000409 实证）。改为自 CWD 逐级向上定位仓库根 config/；异常捕获
+// 报错返回非零（原版恒返 0＝假绿）。
 #include <calibration/client/client_calib_types.h>
 #include <calibration/client/board_numbering.h>
 #include <calibration/client/station_gate.h>
@@ -7,9 +11,29 @@
 #include <opencv2/imgproc.hpp>   // cv::circle
 #include <cstdio>
 #include <filesystem>
+#include <string>
+#include <vector>
+
+namespace {
+// 自 CWD 逐级向上找 rel（最多 6 级）——覆盖 ctest CWD（build/modules/
+// 09_OperatorLib → 仓库根）与仓库根直跑两种口径。空＝未找到。
+std::string locateRepoFile(const std::string& rel) {
+    namespace fs = std::filesystem;
+    fs::path dir = fs::current_path();
+    for (int i = 0; i < 6; ++i) {
+        const fs::path cand = dir / rel;
+        if (fs::exists(cand)) return cand.string();
+        if (!dir.has_parent_path() || dir.parent_path() == dir) break;
+        dir = dir.parent_path();
+    }
+    return std::string();
+}
+} // namespace
 
 int main() {
+    setvbuf(stdout, nullptr, _IONBF, 0);
     std::printf("=== 客户端标定算法集成验证 ===\n\n");
+    int failures = 0;
 
     // 1. BoardSpec 构造
     scal::BoardSpec spec;
@@ -31,27 +55,37 @@ int main() {
     // 3. RectCtx（安装滚转 90°）
     auto rect = scal::makeRectCtx(rig.Rrl, rig.trl, 90.0);
     std::printf("RectCtx: valid=%d\n", rect.valid);
+    if (!rect.valid) { std::printf("[FAIL] RectCtx 无效\n"); ++failures; }
 
-    // 4. 站位表（JSON 加载）
+    // 4. 站位表（JSON 加载——逐级向上定位仓库根 config/）
+    const std::string jsonPath = locateRepoFile("config/client_stations.json");
+    std::printf("Stations JSON: %s\n",
+                jsonPath.empty() ? "<未找到——将回退内置 t25m>" : jsonPath.c_str());
     std::vector<std::string> notes;
-    auto stations = scal::buildStations("file:config/client_stations.json",
-                                         rig, spec, 1688, 1400, notes);
-    std::printf("Stations: %zu loaded from JSON\n", stations.size());
-    for (size_t i = 0; i < stations.size(); ++i)
+    std::vector<scal::StationTarget> stations;
+    try {
+        stations = jsonPath.empty()
+            ? scal::buildStations("t25m", rig, spec, 1688, 1400, notes)
+            : scal::buildStations(("file:" + jsonPath).c_str(), rig, spec, 1688, 1400, notes);
+    } catch (const std::exception& e) {
+        std::printf("[FAIL] buildStations 异常: %s\n", e.what());
+        ++failures;
+    }
+    std::printf("Stations: %zu loaded\n", stations.size());
+    if (stations.size() < 6) { std::printf("[FAIL] 站数 <6（gateStation 需要 st5）\n"); ++failures; }
+    for (size_t i = 0; i < stations.size() && i < 3; ++i)
         std::printf("  st%02d: t%02.0f/a%03.0f Z=%03.0f\n",
                     stations[i].id, stations[i].tiltDeg,
                     stations[i].azimuthDeg, stations[i].zMm);
 
-    // 5. numberBoard（在白板上画一个合成标记帧测试）
+    // 5. numberBoard（合成标记帧）
     cv::Mat img = cv::Mat::zeros(1400, 1688, CV_8UC1);
-    // 在标准位置画 99 个圆点（暗底亮斑）
     const double z = 400.0;
     const auto& K = rig.camL;
     for (int r = 0; r < spec.rows; ++r) {
         for (int c = 0; c < spec.cols; ++c) {
             if (spec.isMissing(c, r)) continue;
             const auto b = spec.dotAt(c, r);
-            // 简化投影（无畸变）
             const double X = b.x, Y = b.y, Z = z;
             const int u = (int)(K.fx * X / Z + K.cx);
             const int v = (int)(K.fy * Y / Z + K.cy);
@@ -62,22 +96,29 @@ int main() {
     }
     auto nr = scal::numberBoard(img, spec);
     std::printf("\nnumberBoard: success=%d dots=%zu\n", nr.success, nr.dots.size());
+    if (!nr.success || nr.dots.empty()) { std::printf("[FAIL] numberBoard 失败\n"); ++failures; }
 
-    // 6. gateStation
-    if (nr.success && !stations.empty()) {
+    // 6. gateStation（正对合成帧 × st5——读数应接近站目标）
+    if (nr.success && stations.size() > 5) {
         auto g = scal::gateStation(img, spec, stations[5], rig.camL, rect);
         std::printf("gateStation: ok=%d dist=%.1fmm dYaw=%.1f dPitch=%.1f\n",
                     g.ok, g.distMm, g.dYawDeg, g.dPitchDeg);
+        if (!g.ok) { std::printf("[FAIL] gateStation ok=false\n"); ++failures; }
     }
 
-    // 7. StationAcceptor
+    // 7. StationAcceptor（3/5 滑窗）
     scal::StationAcceptor acc;
     scal::GateReading gr;
     gr.ok = true; gr.dDistMm = 2.0; gr.dYawDeg = 1.0; gr.dPitchDeg = 1.0;
     bool triggered = false;
     for (int i = 0; i < 5; ++i) triggered = acc.feed(gr);
     std::printf("StationAcceptor: triggered=%d (expected=1)\n", triggered);
+    if (!triggered) { std::printf("[FAIL] 5 帧达标未触发\n"); ++failures; }
 
-    std::printf("\n=== 集成验证通过 ===\n");
-    return 0;
+    if (failures == 0) {
+        std::printf("\n=== 集成验证通过 ===\n");
+        return 0;
+    }
+    std::printf("\n=== 集成验证失败：%d 项 ===\n", failures);
+    return 1;
 }

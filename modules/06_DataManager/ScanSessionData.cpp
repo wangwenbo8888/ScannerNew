@@ -26,8 +26,11 @@ Scanner::Result ScanSessionData::pushFrame(const cv::Mat& grayL, const cv::Mat& 
                                            bool tvKnown, bool tvLeftSkew,
                                            Scanner::ScanMode scanMode) {
     EnhancedFrame out;
+    // 261125 滞回选档：传上一帧档（lastStereoTier_/lastLaserTier_——pushFrame
+    // 单线程约定下恒为当前档；初始 -9＝无前帧）——enrich 边界抖动抑制
     const Result r =
-        enrich(grayL, grayR, temperatureC, stereoTable_, laserTiers_, frameId, out);
+        enrich(grayL, grayR, temperatureC, stereoTable_, laserTiers_, frameId, out,
+               lastStereoTier_, lastLaserTier_);
     if (!r.success) {
         const uint64_t n = droppedFrames_.fetch_add(1, std::memory_order_relaxed) + 1;
         if (n == 1) {   // 流程不走点：首丢告警（后续静默计数——会话账本汇总）

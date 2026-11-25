@@ -35,11 +35,32 @@ int nearestTier(const std::vector<TierT>& tiers, double t, bool& clamped) {
     return best;
 }
 
+// 滞回选档（261125 边界抖动修复）：帧温在档边界亚噪声（打印值同 29.8℃）抖动
+// 时 nearest 每帧翻转（261121 实测 14:09:29-31 连翻 44↔45，全天 19 次查表
+// 15 次翻档）——逐帧温补快照在两套内参间切换，相邻帧重建基准不同＝点云
+// 错层（「扫描后面几帧点衔接不上」根因之一）。滞回语义：候选档（nearest）
+// 须比当前档（prevIdx）近出「档距×kHystRatio」才切换；温度正落在候选档温
+// 上（dNear=0）恒切换（档心标定精确）。有效滞回带＝±档距/4（对称噪声
+// ±0.05℃ 全吸收）。clamp 场景（越界）距离差必超滞回带——clamp 语义不变。
+template <typename TierT>
+int hysteresisTier(const std::vector<TierT>& tiers, double t, int prevIdx, bool& clamped) {
+    const int nearest = nearestTier(tiers, t, clamped);
+    if (prevIdx < 0 || prevIdx >= static_cast<int>(tiers.size()) || nearest == prevIdx)
+        return nearest;
+    constexpr double kHystRatio = 0.5;   // 滞回带＝档距 50%（0.2℃ 档距→0.1℃）
+    const double dPrev = std::abs(t - tiers[prevIdx].tempC);
+    const double dNear = std::abs(t - tiers[nearest].tempC);
+    if (dNear + kHystRatio * std::abs(tiers[nearest].tempC - tiers[prevIdx].tempC) < dPrev)
+        return nearest;                   // 新档优势超滞回带 → 切换
+    return prevIdx;                       // 边界噪声 → 保持当前档
+}
+
 } // namespace
 
 Result enrich(const cv::Mat& grayL, const cv::Mat& grayR, double temperatureC,
               const StereoTempTable& stereoTable, const PlaneMapTempTableRef& laserTable,
-              uint64_t frameId, EnhancedFrame& out) {
+              uint64_t frameId, EnhancedFrame& out,
+              int prevStereoTier, int prevLaserTier) {
     if (stereoTable.tiers.empty() && laserTable.tiers.empty())
         return Result::fail("enrich: 立体/激光温度表均为空，无法查表");
 
@@ -61,7 +82,7 @@ Result enrich(const cv::Mat& grayL, const cv::Mat& grayR, double temperatureC,
     // 立体侧：填档数据 + 档索引
     if (!stereo.empty()) {
         bool clamped = false;
-        const int idx = nearestTier(stereo, temperatureC, clamped);
+        const int idx = hysteresisTier(stereo, temperatureC, prevStereoTier, clamped);
         out.snapshot.R1 = stereo[idx].R1;
         out.snapshot.R2 = stereo[idx].R2;
         out.snapshot.P1 = stereo[idx].P1;
@@ -81,7 +102,7 @@ Result enrich(const cv::Mat& grayL, const cv::Mat& grayR, double temperatureC,
     // 激光映射侧：只填档索引（表数据由 07/09 侧持有）
     if (!laser.empty()) {
         bool clamped = false;
-        const int idx = nearestTier(laser, temperatureC, clamped);
+        const int idx = hysteresisTier(laser, temperatureC, prevLaserTier, clamped);
         out.snapshot.laserTier = idx;
         if (clamped) {
             warn = true;

@@ -179,3 +179,49 @@ TEST(ScanSession, SingleEmptyTableWarningFrameWritten) {
     EXPECT_EQ(s.droppedFrames(), 0u);                  // warning 不算丢帧
     fs::remove(tmpPath("t10_warn.json"));
 }
+
+// T10-5：261125 滞回选档——档边界亚噪声抖动不翻档（实测 29.8℃ 连翻 44↔45
+//        ＝逐帧温补快照两套内参切换→点云错层），真实漂移仍切换。
+//        档表 25.0+0.2i（档 1=25.2 档 2=25.4，边界中点 25.3）：
+//        帧0 25.2（档 1 档心，dNear=0 恒选）→ 帧1 25.31（无滞回时翻档 2；
+//        有滞回保持档 1）→ 帧2 25.29（回摆不翻回）→ 帧3 25.31（仍保持）
+//        → 帧4 25.6（档 3 档心，真实漂移切换）。档数据身份标记同步校验。
+TEST(ScanSession, TierHysteresisSuppressesBoundaryJitter) {
+    CalibrationRepository repo;
+    ASSERT_TRUE(writeRepo(repo, 4, 4, "t10_hyst.json"));
+    ScanSessionData s;
+    ASSERT_TRUE(s.assemble(repo).success);
+
+    const cv::Mat gray(2, 2, CV_8UC1, cv::Scalar(7));
+    EXPECT_TRUE(s.pushFrame(gray, gray, 25.2, 0).success);    // 档 1 档心
+    EXPECT_TRUE(s.pushFrame(gray, gray, 25.31, 1).success);   // 边界+0.01：无滞回翻档 2
+    EXPECT_TRUE(s.pushFrame(gray, gray, 25.29, 2).success);   // 边界-0.01：不翻回
+    EXPECT_TRUE(s.pushFrame(gray, gray, 25.31, 3).success);   // 再抖：仍稳定
+    EXPECT_TRUE(s.pushFrame(gray, gray, 25.6, 4).success);    // 真实漂移：切档 3
+
+    auto& ring = s.ring();
+    for (uint64_t i = 0; i < 5; ++i)
+        ASSERT_TRUE(ring.waitFor(i, std::chrono::milliseconds(1000)));
+    auto f1 = ring.read(1);
+    auto f2 = ring.read(2);
+    auto f3 = ring.read(3);
+    auto f4 = ring.read(4);
+    ASSERT_NE(f1, nullptr);
+    ASSERT_NE(f2, nullptr);
+    ASSERT_NE(f3, nullptr);
+    ASSERT_NE(f4, nullptr);
+    // 抖动三帧全部保持档 1（数据身份标记 200.0＝档 1）
+    EXPECT_EQ(f1->snapshot.stereoTier, 1);
+    EXPECT_EQ(f2->snapshot.stereoTier, 1);
+    EXPECT_EQ(f3->snapshot.stereoTier, 1);
+    EXPECT_DOUBLE_EQ(f1->snapshot.R1(0, 0), 200.0);
+    EXPECT_DOUBLE_EQ(f3->snapshot.R1(0, 0), 200.0);
+    EXPECT_EQ(f1->snapshot.laserTier, 1);
+    EXPECT_EQ(f3->snapshot.laserTier, 1);
+    // 真实漂移（档 3 档心 25.6）正常切换——滞回不吞真实温漂
+    EXPECT_EQ(f4->snapshot.stereoTier, 3);
+    EXPECT_EQ(f4->snapshot.laserTier, 3);
+    EXPECT_DOUBLE_EQ(f4->snapshot.R1(0, 0), 400.0);
+    EXPECT_EQ(s.droppedFrames(), 0u);
+    fs::remove(tmpPath("t10_hyst.json"));
+}

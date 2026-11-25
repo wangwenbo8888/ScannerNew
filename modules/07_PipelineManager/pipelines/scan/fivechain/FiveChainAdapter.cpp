@@ -926,13 +926,31 @@ void FcHarnessCompat::runRegistration(scr::CycleProductsCompat& p, bool record) 
         // ＝光流劣解（真机位姿增量实测 P95=16.1mm/最大 28.9mm 每帧＝55fps 下
         // 1.6m/s 不可能——劣解整帧平面被甩离＝"成片飞点"）。拒采纳 → 走既有
         // frame_fuse 兜底/hold。阈值 env JMW_FC_JUMPMM（默认 15mm，0=关）＋
-        // 旋转 8°（快扫保守界）
+        // 旋转 8°（快扫保守界）。
+        // 【261125 低帧率自适应】阈值按「上次配准成功→本帧」墙钟间隔缩放（基准
+        // 55fps=18.2ms）：15mm 门按 55fps 实测标定，collector 掉速（WDDM 排程
+        // 停顿实测 4.6Hz=232ms/帧）时帧间真实位移等比放大——固定门把全部正常
+        // 运动误判劣解＝86/90 帧 hold 死锁→激光点零融合（261121 14:46 会话
+        // 「扫描后只显示标志点」根因）。跳变量＝本帧对 prevState（上次成功
+        // 采纳位姿）的增量，按累积墙钟时间缩放语义自洽；上限 kMaxScale=15
+        //（225mm/25°）防深 hold 期门失效——深 hold 恢复本就由 fuse 绝对锚定
+        // 路径兜底（261115 超时恢复模式）。
         bool flowOkGated = flowOk;
         if (flowOkGated && !prevState_.empty()) {
             static const double sJumpMm = [] {
                 const char* e = getenv("JMW_FC_JUMPMM");
                 return e ? atof(e) : 15.0;
             }();
+            double gateScale = 1.0;
+            if (lastRegSuccessTime_.time_since_epoch().count() > 0) {
+                const double elMs = std::chrono::duration<double, std::milli>(
+                    std::chrono::steady_clock::now() - lastRegSuccessTime_).count();
+                constexpr double kNominalFrameMs = 1000.0 / 55.0;   // 门标定基准
+                constexpr double kMaxScale = 15.0;
+                gateScale = std::min(std::max(elMs / kNominalFrameMs, 1.0), kMaxScale);
+            }
+            const double jumpGateMm = sJumpMm * gateScale;
+            const double angGateDeg = std::min(8.0 * gateScale, 25.0);
             const cv::Vec3d dt(p.regFlow.T.val[0] - prevState_.T.val[0],
                                p.regFlow.T.val[1] - prevState_.T.val[1],
                                p.regFlow.T.val[2] - prevState_.T.val[2]);
@@ -944,10 +962,11 @@ void FcHarnessCompat::runRegistration(scr::CycleProductsCompat& p, bool record) 
             const double tr = Rd(0, 0) + Rd(1, 1) + Rd(2, 2);
             const double angDeg = std::acos(std::min(1.0, std::max(-1.0,
                 (tr - 1.0) / 2.0))) * 180.0 / CV_PI;
-            if ((sJumpMm > 0 && jumpMm > sJumpMm) || angDeg > 8.0) {
+            if ((sJumpMm > 0 && jumpMm > jumpGateMm) || angDeg > angGateDeg) {
                 flowOkGated = false;
                 p.flowMessageDiag += " [jump-gate: dT=" + std::to_string(jumpMm)
-                                   + "mm ang=" + std::to_string(angDeg) + "deg]";
+                                   + "mm ang=" + std::to_string(angDeg)
+                                   + "deg gate=" + std::to_string(jumpGateMm) + "mm]";
                 diagRegHold_.fetch_add(1, std::memory_order_relaxed);
             }
         }
