@@ -82,12 +82,14 @@ constexpr double kPruneGrossPx = 100.0;      // mini-BBA 前粗差点剪除门�
                                              // 早期网正常点最差重投影可达 30~60px）
 constexpr int kMiniBbaMinCams = 5;           // mini-BBA 起步片数（认证节奏每 5 片）
 constexpr int kMiniBbaEvery = 5;             // 每定向 5 片做一次 mini-BBA
+constexpr int kIncStarts = 3;           // 稠密多起点数（B 口径）
 constexpr int kMiniBbaMaxIter = 20;
 constexpr int kBbaMaxIter = 50;
 constexpr int kBbaRejectIter = 30;        // 降权轮内 LM 轮数
 constexpr double kRejectWeight = 1e-10;
 constexpr double kRejectFactor = 3.0;
-constexpr double kRejectFloor = 2.0;      // 降权阈下限（px）
+constexpr double kRejectFloor = 2.0;
+constexpr double kTriReprojPx = 3.0;       // 三角化重投影门（C++ 位姿噪声略高——B 口径放宽）      // 降权阈下限（px）
 constexpr double kEffWeightGate = 0.5;    // 有效观测权重门
 constexpr double kTargetMm = 0.02;        // 约束阶梯 PASS 门（mm）
 constexpr int kConstrainedMaxIter = 40;
@@ -405,7 +407,7 @@ void miniBba(const std::vector<ObsImage>& imgs, IncrementalNet& net, int maxIter
 }
 
 bool incrementalOrient(const std::vector<ObsImage>& imgs, IncrementalNet& net,
-                        bool plateauRetry = true) {
+                        bool plateauRetry = true, int startSkip = 0) {
     auto io = std::make_shared<IdentityIO>();
     pg::CoordinateTransformation ct(kCamW, kCamH);
     auto cam = std::make_shared<pg::OriCamera>(kCamW, kCamH, io, kF0, ct);
@@ -507,6 +509,7 @@ bool incrementalOrient(const std::vector<ObsImage>& imgs, IncrementalNet& net,
     int i0 = -1, i1 = -1;
     pg::RelOriRobustResult rr;
     bool havePair = false;
+    int pairOkCount = 0;   // 多起点: 已跳过的可行初始对计数
     for (size_t k = 0; k < pairScores.size() && k < (size_t)kPairCandidates; ++k) {
         auto [cnt, i, j] = pairScores[k];
         std::vector<std::tuple<int, double, double>> L1, L2;
@@ -526,6 +529,13 @@ bool incrementalOrient(const std::vector<ObsImage>& imgs, IncrementalNet& net,
                          (int)L1.size(), (int)L2.size());
         }
         if (0.0 <= rr.ret && rr.ret < kRelOriMaxRms) {
+            if (pairOkCount < startSkip) {
+                ++pairOkCount;
+                dlog("  试对 " + imgs[i].name + "+" + imgs[j].name +
+                     " (公共" + std::to_string(cnt) + ")... OK rms=" + fmt(rr.ret, 3) +
+                     " [跳过: 起起点" + std::to_string(startSkip) + "]");
+                continue;
+            }
             dlog("  试对 " + imgs[i].name + "+" + imgs[j].name + " (公共" + std::to_string(cnt) +
                  ")... OK rms=" + fmt(rr.ret, 3));
             i0 = i;
@@ -1212,8 +1222,26 @@ PhotogramResult photogramReconstructDense(const std::vector<ImageObservation>& c
         // ---- 1. 编码管线建网（同 photogramReconstruct 步骤 1-4，未定尺）----
         std::vector<ObsImage> imgs = buildObsImages(coded, p.windowN);
         if (imgs.size() < 2) return result;
+        // 多起点增量定向（B 口径算法级应用）：认证语义单起点依赖哈希运气
+        // （跨进程 98~115 片波动）；确定性多起点采样取定向数最多者
         IncrementalNet net;
-        if (!incrementalOrient(imgs, net, /*plateauRetry=*/false)) return result;   // 认证语义（稠密）
+        {
+            IncrementalNet bestNet;
+            int bestCams = -1;
+            for (int startSkip = 0; startSkip < kIncStarts; ++startSkip) {
+                IncrementalNet n;
+                if (incrementalOrient(imgs, n, /*plateauRetry=*/false,
+                                      startSkip) &&
+                    (int)n.oriented.size() > bestCams) {
+                    bestCams = (int)n.oriented.size();
+                    bestNet = n;
+                }
+                if (bestCams >= 110) break;   // 已到认证上沿，不再试
+            }
+            if (bestCams < 2) return result;
+            net = bestNet;
+            dlog("稠密多起点: 选 " + std::to_string(bestCams) + " 片网");
+        }
         BbaState st;
         if (!stageA(imgs, net, p.rejectRounds, st)) return result;
 
