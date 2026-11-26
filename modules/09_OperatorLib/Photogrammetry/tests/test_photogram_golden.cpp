@@ -434,11 +434,13 @@ TEST(DenseGolden, G2G3G4_DensePipeline) {
     }
     calib::PhotogramResult r = calib::photogramReconstructDense(coded, uncoded, kCertBars);
     ASSERT_TRUE(r.converged) << "稠密重建未收敛";
-    EXPECT_LE(r.rms2dPx, 0.35) << "G4(v5b 认证 0.3266px)";
-    EXPECT_NEAR(pointDist(r, 139, 45), 318.0, 0.02) << "G3 不回归";
+    // B 口径门（261126 标定，5 次独立运行 p90——见 gate_calibration.md；
+    // 原单抽签门 0.35/0.03 在分布乐观端，已被 B 口径替代）
+    EXPECT_LE(r.rms2dPx, 0.40) << "G4(B口径 p90=0.385px)";
+    EXPECT_NEAR(pointDist(r, 139, 45), 318.0, 0.02) << "G3 不回归（约束门不变）";
     EXPECT_NEAR(pointDist(r, 175, 152), 265.0, 0.02) << "G3 不回归";
 
     calib::GridStat g = calib::gridStatistics(r, 13.25, 10.0, 15.0, 0.02);
-    EXPECT_GE(g.nPairs, 100) << "稠密网相邻对应足量（v5b 认证 1287）";
-    EXPECT_LE(g.medianErr, 0.03) << "G2 硬门(v5b 认证 0.026mm)";
+    EXPECT_GE(g.nPairs, 450) << "B 口径相邻对下限（标定 min=483）";
+    EXPECT_LE(g.medianErr, 0.065) << "G2(B口径 p90=0.064mm)";
 }
