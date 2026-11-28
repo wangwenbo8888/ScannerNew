@@ -301,7 +301,7 @@ std::vector<std::pair<Eigen::Vector3d, TrackViews>> triangulateTracks(
     std::vector<std::pair<Eigen::Vector3d, TrackViews>> out;
     int nNoSol = 0, nBadRp = 0;
     for (auto& t0 : tracks) {
-        // 认证 v4 语义：>12 视角均匀抽样控规模（毒视角超出剪枝预算的根源）
+        // 认证 v4 语义：>12 视角均匀抽样控规模
         TrackViews t;
         if ((int)t0.size() > 12) {
             std::vector<int> keys;
@@ -313,29 +313,39 @@ std::vector<std::pair<Eigen::Vector3d, TrackViews>> triangulateTracks(
         } else {
             t = t0;
         }
+        // RANSAC 式轨迹裁剪：迭代移除离群视角（至多移除 views-3 个），
+        // 中位残差门判"根本不一致"（中位也超 → 整条弃，非个别离群）
         TrackViews cur = t;
         Eigen::Vector3d X;
         bool ok = false;
-        for (int attempt = 0; attempt < 3 && cur.size() >= 3; ++attempt) {
+        while (cur.size() >= 3) {
             auto Xopt = triangulateTrack(cur, poses, cam);
             if (!Xopt) { ok = false; break; }
             X = *Xopt;
-            // 重投影
-            double worst = 0.0;
-            int worstImg = -1;
-            bool bad = false;
+            // 逐视角重投影误差
+            std::vector<std::pair<int, double>> errs;   // (imgIdx, err)
+            bool anyBehind = false;
+            int behindImg = -1;
             for (auto& [imgIdx, uv] : cur) {
                 auto pr = projectPoint(X, poses[imgIdx], cam);
-                if (!pr) { bad = true; break; }
+                if (!pr) { anyBehind = true; behindImg = imgIdx; break; }
                 double e = std::hypot(uv.first - pr->first, uv.second - pr->second);
-                if (e > worst) { worst = e; worstImg = imgIdx; }
+                errs.push_back({imgIdx, e});
             }
-            if (bad) { ok = false; break; }
-            if (worst < maxReprojPx) { ok = true; break; }
-            if (cur.size() <= 3) { ok = false; break; }
-            cur.erase(worstImg);   // 最坏视角剪枝重试
+            if (anyBehind) { cur.erase(behindImg); continue; }
+            std::sort(errs.begin(), errs.end(),
+                      [](auto& a, auto& b) { return a.second > b.second; });
+            if (errs.front().second < maxReprojPx) { ok = true; break; }
+            // 中位门：一半以上视角超差 → 轨迹根本错链（非个别离群）
+            {
+                std::vector<double> e2;
+                for (auto& [_, e] : errs) e2.push_back(e);
+                std::sort(e2.begin(), e2.end());
+                if (e2[e2.size() / 2] > maxReprojPx * 0.6) { ok = false; break; }
+            }
+            cur.erase(errs.front().first);   // 移除最差视角
         }
-        if (ok) {
+        if (ok && cur.size() >= 3) {
             out.emplace_back(X, cur);
         } else {
             if (triangulateTrack(t, poses, cam)) ++nBadRp;

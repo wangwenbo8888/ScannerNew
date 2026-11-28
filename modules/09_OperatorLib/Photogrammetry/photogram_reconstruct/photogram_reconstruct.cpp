@@ -83,7 +83,8 @@ constexpr double kPruneGrossPx = 100.0;      // mini-BBA 前粗差点剪除门�
 constexpr int kMiniBbaMinCams = 5;           // mini-BBA 起步片数（认证节奏每 5 片）
 constexpr int kMiniBbaEvery = 5;             // 每定向 5 片做一次 mini-BBA
 constexpr int kIncStarts = 3;           // 稠密多起点数（B 口径）
-constexpr int kMiniBbaMaxIter = 20;
+constexpr int kMiniBbaMaxIter = 40;          // 加深（原20）：C++ LM 收敛慢于认证 numpy
+constexpr double kMiniBbaConverge = 1e-4;    // 早停：phi 相对改善 < 此值
 constexpr int kBbaMaxIter = 50;
 constexpr int kBbaRejectIter = 30;        // 降权轮内 LM 轮数
 constexpr double kRejectWeight = 1e-10;
@@ -348,6 +349,14 @@ bool miniBbaCore(const std::vector<std::tuple<int, int, double, double>>& obsLis
                  " it" + std::to_string(iter) + " phi=" + fmt(phi, 4) + " phi2=" + fmt(phi2, 4) +
                  " lam=" + fmt(lam, 9) + (phi2 <= phi ? " 接受" : " 拒绝"));
         if (phi2 <= phi) {
+            // 早停：phi 相对改善 < 收敛门（已到位，不浪费迭代）
+            if (phi > 0 && (phi - phi2) / phi < kMiniBbaConverge) {
+                wc = wc2;
+                Xc = Xc2;
+                Pt = Pt2;
+                anyAccepted = true;
+                break;
+            }
             wc = wc2;
             Xc = Xc2;
             Pt = Pt2;
