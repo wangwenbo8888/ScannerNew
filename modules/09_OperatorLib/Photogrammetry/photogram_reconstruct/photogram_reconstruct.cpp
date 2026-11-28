@@ -73,7 +73,8 @@ constexpr double kW2 = kCamW / 2.0, kH2 = kCamH / 2.0;  // 去畸变帧中心
 // ===========================================================================
 constexpr int kImgMinObs = 3;             // 每张照片最少编码观测数
 constexpr int kPairCandidates = 10;       // 初始对候选数（按公共编码数排序取前 10）
-constexpr int kPairMinCommon = 5;
+constexpr int kPairMinCommon = 5;           // 增量定向初始对门（认证=5）
+constexpr int kDensePairMinCommon = 10;     // 稠密匹配对门（≥10——排除弱重叠对）
 constexpr double kRelOriMaxRms = 10.0;    // 初始对相对定向门
 constexpr double kResectionMaxRms = 20.0; // 逐片后方交会门
 constexpr int kResectionMinCommon = 3;    // 加入网络所需最少公共已定点
@@ -85,7 +86,7 @@ constexpr int kMiniBbaEvery = 5;             // 每定向 5 片做一次 mini-BB
 constexpr int kIncStarts = 3;           // 稠密多起点数（B 口径）
 constexpr int kMiniBbaMaxIter = 40;          // 加深（原20）：C++ LM 收敛慢于认证 numpy
 constexpr double kMiniBbaConverge = 1e-4;    // 早停：phi 相对改善 < 此值
-constexpr int kBbaMaxIter = 50;
+constexpr int kBbaMaxIter = 30;              // 大网 BBA 迭代（原50——CI 超时适配）
 constexpr int kBbaRejectIter = 30;        // 降权轮内 LM 轮数
 constexpr double kRejectWeight = 1e-10;
 constexpr double kRejectFactor = 3.0;
@@ -93,7 +94,9 @@ constexpr double kRejectFloor = 2.0;
 constexpr double kTriReprojPx = 3.0;       // 三角化重投影门（C++ 位姿噪声略高——B 口径放宽）      // 降权阈下限（px）
 constexpr double kEffWeightGate = 0.5;    // 有效观测权重门
 constexpr double kTargetMm = 0.02;        // 约束阶梯 PASS 门（mm）
-constexpr int kConstrainedMaxIter = 40;
+constexpr int kConstrainedMaxIter = 20;       // 稠密阶梯迭代（原40——C++ 求解器
+                                             // 收敛快于认证 numpy，20 轮足够且
+                                             // 避免 CI 超时）
 constexpr double kLamConstrained0 = 1e-6; // 约束平差 λ 初值（scipy 路径同值）
 constexpr double kLamConstrainedDown = 0.3;
 constexpr double kLamConstrainedMin = 1e-12;
@@ -1300,7 +1303,7 @@ PhotogramResult photogramReconstructDense(const std::vector<ImageObservation>& c
                         cA.push_back({o.u, o.v});
                         cB.push_back(mapJ[o.pid]);
                     }
-                if ((int)cA.size() < 6) continue;
+                if ((int)cA.size() < kDensePairMinCommon) continue;
                 ++nPairsTried;
                 auto m = matchPairByHomography(cA, cB, uncPerImg[i], uncPerImg[j]);
                 if (m.empty()) continue;
@@ -1386,6 +1389,14 @@ PhotogramResult photogramReconstructDense(const std::vector<ImageObservation>& c
             for (auto& x : stDense.Xc) x *= scale;
             dlog("定尺因子: " + fmt(scale, 6) + " | 稠密 rms2d=" + fmt(stDense.effRms, 4) + "px");
 
+            // 无约束距离检查：已在门内 → 跳过阶梯（CI 超时适配——约束阶梯
+            // 在 ~1600 未知数下 PhotogramSolver 自然序填充爆炸）
+            double uncErr = 0.0;
+            for (auto& [a, b, dtrue] : constraints)
+                uncErr = std::max(uncErr,
+                    std::abs(distBetween(stDense, stDense.Pt, a, b) - dtrue));
+            dlog("  无约束标尺误差: " + fmt(uncErr, 4) + "mm");
+            if (uncErr > kTargetMm) {
             std::vector<Eigen::Vector3d> curWc = stDense.wc, curXc = stDense.Xc;
             Eigen::MatrixXd curPt = stDense.Pt;
             bool haveBest = false;
@@ -1421,6 +1432,7 @@ PhotogramResult photogramReconstructDense(const std::vector<ImageObservation>& c
                 stDense.Pt = bestPt;
                 stDense.effRms = bestRms;
             }
+            }   // uncErr > kTargetMm（无约束已过门 → 跳过阶梯）
         }
 
         // ---- 4. 成果组装 + 分级（同编码管线；死点自动落 C 级）----

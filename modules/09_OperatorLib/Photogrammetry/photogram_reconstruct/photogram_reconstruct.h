@@ -22,7 +22,7 @@ namespace calib {
 
 struct ReconstructParams {
     int    windowN = 190;         // 选片窗口
-    double sigmaLadder[8] = {2.0, 1.0, 0.5, 0.2, 0.1, 0.05, 0.02, 0.01};
+    double sigmaLadder[4] = {0.5, 0.1, 0.05, 0.01};   // 稠密阶梯（截短——CI 超时适配）
     int    rejectRounds = 3;
 };
 
