@@ -1312,12 +1312,15 @@ PhotogramResult photogramReconstructDense(const std::vector<ImageObservation>& c
              ", 匹配 " + std::to_string(pairMatches.size()) + " 对");
 
         // ---- 2b. 轨迹 + 三角化（种子）----
+        // 种子门放宽（10px）：种子的角色只是给指派提供投影位置——精确过滤由
+        // 指派的一对一匹配（5px/3px）做；紧门在此丢弃了大量可用种子（对拍
+        // 认证：种子数是最终轨迹数的瓶颈）
         std::vector<Eigen::Vector3d> seedPts;
         {
             auto tracks = buildTracks(pairMatches, uncPerImg, 3);
             dlog("稠密: 轨迹 " + std::to_string(tracks.size()) + " 条(≥3视角)");
-            auto seeds = triangulateTracks(std::move(tracks), poses, tcam, 2.0);
-            dlog("稠密: 种子 " + std::to_string(seeds.size()) + " 个");
+            auto seeds = triangulateTracks(std::move(tracks), poses, tcam, 10.0);
+            dlog("稠密: 种子 " + std::to_string(seeds.size()) + " 个(种子门10px)");
             for (auto& [X, _] : seeds) seedPts.push_back(X);
         }
 
