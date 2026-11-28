@@ -39,7 +39,7 @@ class CalibDialog;
 class CameraControl;
 class LEADSCANSeries;
 class AppContext;
-namespace calib_display { class CalibBoard2D; }
+namespace calib_display { class CalibBoard2D; class CalibBoardStatus; }
 namespace Scanner::service { enum class SystemState : uint8_t; }   // P1-2 前向声明（值传递签名）
 
 class QProgressDialog;
@@ -193,6 +193,9 @@ void startPostProcessUi(const QString& path);    // 261121 后处理统一 UI �
     // 标定分屏
     QWidget* m_calibSplitWidget = nullptr;
     calib_display::CalibBoard2D* m_calibBoard2D = nullptr;
+    // 261128 标定分屏：左＝相机画面＋检测（CalibBoard2D 实时面板），右＝棋盘（CalibBoardStatus
+    // 按真实板定义画、实时标绿本帧检出的点）；三维视图标定期间让位隐藏，切回扫描恢复
+    calib_display::CalibBoardStatus* m_calibBoardStatus = nullptr;
 
     QWidget *m_integrateTestDialog;
     CalibDialog *m_calibDialog;

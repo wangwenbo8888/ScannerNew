@@ -18,7 +18,7 @@
 - 编入 01~05 工作流/渲染源码：达成｜app/CMakeLists.txt:50-62 直接编入 exe
 - 11 个自源文件＋5 个 stubs 占位头：部分达成｜自源文件齐；stubs/ 5 个旧头占位（scan_workflow.h 等）勿引用——清理时机待人工裁定（问题段挂账）
 - 加密狗检测：过渡达成｜验证码弹窗＋软门禁落地（main.cpp 启动弹窗 → AppContext::submitLicenseCode → 08 LicenseGate SHA-256 校验 → license 自检项；armScanSession/armCalibCapture＋MainWindow 三处导出守卫）——真狗到货换 DongleGuard 实检（方案：docs/plans/2026-11-04-加密验证系统-design.md §二/§七）
-- 客户端标定会话（「校准设备」按钮）：采集链达成｜AppContext::startClientCalibration/stopClientCalibration/clientCalibSnapshot（组合根建 09 ClientCaptureSession；帧回调线程串行喂帧；互斥快照供 UI 轮询）＋MainWindow::onCalibDeviceClicked 点击即启动、updateClientCalibUi 250ms 驱动状态栏引导与左右/前后彩条、帧流停 3s／全部站完成自动收口、启动失败回退旧五态循环布防；输出 calib_sessions/capture_<时间戳>（261128）
+- 客户端标定会话（「校准设备」按钮）：采集链达成｜AppContext::startClientCalibration/stopClientCalibration/clientCalibSnapshot（组合根建 09 ClientCaptureSession；帧回调线程串行喂帧；互斥快照供 UI 轮询）＋MainWindow::onCalibDeviceClicked 点击即启动、updateClientCalibUi 250ms 驱动状态栏引导与左右/前后彩条、帧流停 3s／全部站完成自动收口、启动失败回退旧五态循环布防；输出 calib_sessions/capture_<时间戳>；标定分屏＝左相机实时面板＋右棋盘检出图（三维视图标定期间隐藏、切回恢复；261128）
 - 目录单测：未达成｜无 tests/；窗口层走查未做（问题段挂账）
 
 ## 3. 问题与方法
@@ -35,6 +35,7 @@
 
 - 261128｜客户端标定会话接入「校准设备」按钮（沙盒验证链同步主仓）：`AppContext` 客户端标定会话 API 重写（替换 261123 草稿：当时 startClientCalibration 零调用、只确认站不存图）——装载 config/client_{board,stations,intrinsics}.json → 09 ClientCaptureSession → 08 帧流（预览链＋会话喂帧）→ 08 灯序两帧制；`MainWindow` 按钮接入＋轮询 UI；closeAll 收口（终版 manifest＋等后台落盘）｜验证：全量构建绿（14:49 OperatorLib/DeviceManager/PipelineManager/LeadScannerK2 全部重链接，产物含新符号）＋09 `test_integration` 通过（旧板合成帧；**新增**新标准板段：`client_board.json` 装载→6×7＠35/45、4 锚、3 缺孔→合成帧编号成功）；全量 ctest 未跑（build 目录与摄影测量工作流共用——合入前建议人工跑一次全量回归）；真机未验（AI 纪律）｜人工指令·AI 实施｜规范 §2.3
 - 261128｜客户端标定界面接通（真机首测修正）：真机首测与修正（261128 15:00 人工）——根因 `seed_config.cmake` 未播种 client_*.json（会话启动失败回退老流程）；修正播种脚本；`MainWindow` 进度条（视图底部）＋三根条接门控读数＋`CalibBoard2D`（01）实时面板；虚拟按键表盘仅回退流程弹出（贴主窗左缘会盖住导航栏）；扫描模式键先收口标定会话｜全量构建绿＋test_integration 通过；真机待复测｜人工反馈·AI 实施｜规范 §2.3
+- 261128｜客户端标定分屏定版（左相机面板＋右棋盘实时检出）：用户真机二测两轮 25/25 站全采；分屏按用户口径＝左半 CalibBoard2D 相机实时面板（由右半 insertWidget(1) 移到左半）、右半新增 01 CalibBoardStatus 棋盘（真实板定义、本帧检出标绿，沿 Y 轴镜像＝用户指令）；三维视图标定期间 hide、切回扫描模式恢复（onScanClicked＋模式键恢复 lambda 两处补 show）；AppContext 增 clientCalibBoardSpec()（组合根持有板定义）、快照带 dotCol/dotRow；末站完成面板明示「采集完成、灯已自动关闭」（曾被误读为通信断）｜验证：全量构建绿＋用户 VS 自编真机验收「可以」；测试用例未跑（用户指令后置）｜人工反馈·AI 实施｜规范 §2.3
 
 
 - 261117｜键控状态卡图标双前缀修复：`MainWindow.cpp` 信息卡第 7 项 icon 键 `"icon/left/marklist-black-11"`→`"marklist-black-11"`（模板 `":/icons/resources/icons/icon/left/%1.svg"` 再拼一层前缀→路径失效→QSvgRenderer 静默空图，图标自始隐形）——沙盒 ui_render_bench 同函数同 diff 共修（回迁通道首例实弹）；界面 BUG 清单二档第 5 项销账｜人工授权（排版优化执行方案批复）·AI 实施｜规范 §2.3

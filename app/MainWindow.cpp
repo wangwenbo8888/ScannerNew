@@ -985,7 +985,14 @@ void MainWindow::onCalibDeviceClicked()
 
             // 右侧竖排：前后（ArrowSlider 垂直 + 标签，和远近一样）
             if (hLayout) {
-                hLayout->addWidget(m_calibBoard2D, 1);
+                // 261128 用户指令：相机图像＋板检测结果显示窗口放三维视图【左半边】
+                //（insertWidget(1)＝远近条之后、3D 视图之前；原 addWidget 落在右半边）
+                hLayout->insertWidget(1, m_calibBoard2D, 1);
+                // 261128 右半边"棋盘"：标定板标志点状态图（按真实板定义画，实时标绿本帧
+                // 检出的点、未检出红）——与左半相机面板各占一半（三维视图标定时让位隐藏）
+                m_calibBoardStatus = new calib_display::CalibBoardStatus();
+                m_calibBoardStatus->setObjectName("calibBoardStatus");
+                hLayout->insertWidget(2, m_calibBoardStatus, 1);
                 // 前后容器（和远近完全一样的结构）
                 auto* fbWidget = new QWidget();
                 fbWidget->setObjectName("calibFbBar");
@@ -1036,8 +1043,12 @@ void MainWindow::onCalibDeviceClicked()
         }
         // 每次进入标定都显示（第二次以后也能显示）
         m_calibBoard2D->show();
+        if (m_calibBoardStatus) m_calibBoardStatus->show();
         if (m_calibProgress) m_calibProgress->show();
         m_calibBoard2D->update();
+        // 261128 标定分屏＝左相机面板＋右棋盘：三维视图让位隐藏（切回扫描模式时恢复显示；
+        // 隐藏期间 OSGWidget 的 update() 定时器空转，场景保留到恢复路径 clearScene）
+        if (m_3dView) m_3dView->hide();
         {
             auto* va = m_3dView ? m_3dView->parentWidget()->parentWidget() : nullptr;
             if (va) { auto* b = va->findChild<QWidget*>("calibLrBar"); if (b) b->show(); }
@@ -1052,11 +1063,21 @@ void MainWindow::onCalibDeviceClicked()
     // 不开流零帧，灯序停在补光态不循环）；M 键启采分流进五态灯序自动循环
     // 261128 客户端标定会话（沙盒验证链同步主仓）：点「校准设备」即启动——灯序自动
     // 循环（两帧制）；门控读数驱动三根条（左远近/上左右/右前后）＋视图底部进度条＋
-    // 右侧实时面板（第 N 个姿态/目标/读数/标记帧与检测点）；逐站截获帧组落盘到
-    // calib_sessions/。启动失败（配置缺失等）→ 面板显示原因，回退旧五态循环采集布防
-    //（M 键开拍——虚拟按键表盘仅回退流程弹出：表盘贴主窗左缘会盖住导航栏）
+    // 左侧实时面板（第 N 个姿态/目标/读数/标记帧与检测点）＋右侧棋盘（本帧检出的点标绿）；
+    // 逐站截获帧组落盘到 calib_sessions/。启动失败（配置缺失等）→ 面板显示原因，回退旧五态
+    // 循环采集布防（M 键开拍——虚拟按键表盘仅回退流程弹出：表盘贴主窗左缘会盖住导航栏）
     if (m_appCtx) {
         auto r = m_appCtx->startClientCalibration();
+        // 右侧棋盘：会话启动成功才有板定义（按真实板画）与检测数据；回退流程保持静态示意图
+        if (m_calibBoardStatus) {
+            m_calibBoardStatus->setDetected({}, {}, {}, false);
+            if (r.success) {
+                m_calibBoardStatus->setBoardSpec(m_appCtx->clientCalibBoardSpec());
+                m_calibBoardStatus->setNotice(QStringLiteral("等待相机画面…"));
+            } else {
+                m_calibBoardStatus->setNotice(QString());
+            }
+        }
         if (m_calibBoard2D) {
             m_calibBoard2D->setLiveActive(true);
             m_calibBoard2D->setLiveFrame(QImage(), {}, {}, false);
@@ -1102,7 +1123,8 @@ void MainWindow::onCalibDeviceClicked()
 // 261128 客户端标定 UI 轮询（250ms）：读数来自 AppContext 互斥快照（相机帧回调线程写）
 //   ① 底部进度条：已采站数 / 总站   ② 三根条：左远近（rangeSlider）/上左右/右前后——
 //   偏差为正＝远/右/前，满量程距离 ±60mm、角度 ±20°（方向口径待真机走查）
-//   ③ 右侧面板：第 N 个姿态＋目标＋持机提示＋三项读数＋标记帧与检测点
+//   ③ 左侧面板：第 N 个姿态＋目标＋持机提示＋三项读数＋标记帧与检测点
+//   ④ 右侧棋盘：本帧检出的标志点标绿（未检出红）
 //   帧流停（如 M 键停采）或全部站完成自动收口
 void MainWindow::updateClientCalibUi() {
     if (!m_appCtx) { if (m_clientCalibTimer) m_clientCalibTimer->stop(); return; }
@@ -1115,6 +1137,13 @@ void MainWindow::updateClientCalibUi() {
             m_calibProgress->setValue(m_calibProgress->maximum());
             m_calibProgress->setFormat(QStringLiteral("标定进度  %v / %m 个姿态  ✓ 全部完成"));
         }
+        // 面板明示完成与关灯（261128 真机：最后一站采完灯自动全灭，被误读为"通信断了"）
+        if (m_calibBoard2D)
+            m_calibBoard2D->setLiveText(
+                QStringLiteral("✔ 全部 %1 个姿态采集完成").arg(s.total),
+                QStringLiteral("采集已结束，补光和激光已自动关闭（正常）。数据目录：%1")
+                    .arg(QString::fromStdString(s.outDir)),
+                QString());
         statusBar()->showMessage(
             QStringLiteral("✔ 客户端标定采集完成：%1 站 → %2")
                 .arg(s.total).arg(QString::fromStdString(s.outDir)), 20000);
@@ -1153,7 +1182,7 @@ void MainWindow::updateClientCalibUi() {
         auto* fb = viewContainer ? viewContainer->findChild<QWidget*>("calibFbBar") : nullptr;
         setBar(fb ? fb->findChild<ArrowSlider*>() : nullptr, s.dPitchDeg, 20.0);
     }
-    // ③ 右侧实时面板（标记帧深拷贝成 QImage——快照里的 Mat 离开作用域即释放）
+    // ③ 左侧实时面板（标记帧深拷贝成 QImage——快照里的 Mat 离开作用域即释放）
     if (m_calibBoard2D) {
         QImage img;
         if (!s.markerFrame.empty())
@@ -1164,6 +1193,13 @@ void MainWindow::updateClientCalibUi() {
         dots.reserve(s.dotCenters.size());
         for (const auto& d : s.dotCenters) dots.emplace_back(d.x, d.y);
         m_calibBoard2D->setLiveFrame(img, dots, s.dotAnchorIdx, s.gateOk);
+        // 右侧棋盘：同一帧的检测结果——本帧检出的点标绿（与左侧画面上的绿圈一一对应）；
+        // 首帧到达前保持"等待相机画面…"
+        if (m_calibBoardStatus && !s.markerFrame.empty()) {
+            m_calibBoardStatus->setDetected(s.dotAnchorIdx, s.dotCol, s.dotRow, s.gateOk);
+            m_calibBoardStatus->setNotice(s.gateOk ? QString()
+                : QStringLiteral("未识别到标定板——对准板心"), !s.gateOk);
+        }
         const QString title = QStringLiteral("客户端标定   第 %1 / %2 个姿态（已采 %3）")
                                   .arg(std::min(s.station, std::max(s.total, 1))).arg(s.total).arg(s.captured);
         const QString target = s.targetZ > 0.0
@@ -1223,6 +1259,7 @@ void MainWindow::onScanClicked()
     if (m_appCtx && m_appCtx->clientCalibRunning()) m_appCtx->stopClientCalibration();
     // 切换回默认界面：隐藏标定板和彩条，恢复相机
     if (m_calibBoard2D) m_calibBoard2D->hide();
+    if (m_calibBoardStatus) m_calibBoardStatus->hide();   // 261128 右半棋盘
     // 隐藏左右、前后彩条
     auto* viewArea = m_3dView ? m_3dView->parentWidget()->parentWidget() : nullptr;
     if (viewArea) {
@@ -1237,6 +1274,7 @@ void MainWindow::onScanClicked()
     }
     // 清空 3D 场景，恢复初始状态
     if (m_3dView) {
+        m_3dView->show();   // 261128 标定分屏期间三维视图让位隐藏——切回时恢复
         m_3dView->clearScene();
         m_3dView->setCenterOverlayVisible(true);
         m_3dView->viewer()->getCamera()->setClearColor(osg::Vec4(0.412f, 0.412f, 0.412f, 1.0f));
@@ -2906,6 +2944,7 @@ QWidget *MainWindow::createToolBar()
                 // -y up 视角打架）"三症并发，2026-08-31）
                 if (!m_calibBoard2D || !m_calibBoard2D->isVisible()) return;
                 if (m_calibBoard2D) m_calibBoard2D->hide();
+                if (m_calibBoardStatus) m_calibBoardStatus->hide();   // 261128 右半棋盘
                 // 隐藏左右、前后彩条
                 auto* va = m_3dView ? m_3dView->parentWidget()->parentWidget() : nullptr;
                 if (va) { auto* b = va->findChild<QWidget*>("calibLrBar"); if (b) b->hide(); }
@@ -2913,6 +2952,7 @@ QWidget *MainWindow::createToolBar()
                 auto* vc = m_3dView ? m_3dView->parentWidget() : nullptr;
                 if (vc) { auto* b = vc->findChild<QWidget*>("calibFbBar"); if (b) b->hide(); }
                 if (m_3dView) {
+                    m_3dView->show();   // 261128 标定分屏期间三维视图让位隐藏——切回时恢复
                     m_3dView->clearScene();
                     m_3dView->setCenterOverlayVisible(true);
                     m_3dView->viewer()->getCamera()->setClearColor(osg::Vec4(0.412f, 0.412f, 0.412f, 1.0f));

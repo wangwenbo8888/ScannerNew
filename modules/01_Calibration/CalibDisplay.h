@@ -2,10 +2,13 @@
 
 #include <osg/Group>
 #include <QImage>
+#include <QRectF>
 #include <QString>
 #include <QWidget>
 
 #include <vector>
+
+namespace scal { struct BoardSpec; }   // 09 客户端标定板定义（仅 .cpp 需要完整类型）
 
 namespace calib_display {
 
@@ -42,6 +45,45 @@ private:
     QString title_, target_, hint_;
     QString distText_, yawText_, pitchText_;
     bool distOk_ = false, yawOk_ = false, pitchOk_ = false;
+};
+
+// 标定板标志点状态图（261128：客户端标定分屏右半边的"棋盘"）
+// 按真实板定义（scal::BoardSpec：网格/双间距/缺孔/锚点）画板，实时标出最新标记帧
+// 检测到的标志点——绿＝本帧检出、红＝未检出、虚线圈＝缺孔、A~D＝锚点。
+// 261128 用户指令：棋盘沿 Y 轴翻转（左右镜像，与左侧相机画面同向）。
+// 未设板定义（客户端标定启动失败→回退旧流程，无检测数据）时保持原静态示意图。
+// 数据由 app 装配层 UI 线程灌入。
+class CalibBoardStatus : public QWidget {
+public:
+    explicit CalibBoardStatus(QWidget* parent = nullptr);
+
+    // 板定义（设置后按真实板画；格位锚落格位、网格外锚按板 mm）
+    void setBoardSpec(const scal::BoardSpec& spec);
+    // 最新标记帧的检测结果：三者等长、与 09 GateReading::dotAnchorIdx/dotCol/dotRow
+    // 同序（网格外锚点 col=row=-1）；numberingOk=false＝该帧未识别到板（全部按未检出画）
+    void setDetected(const std::vector<int>& anchorIdx, const std::vector<int>& col,
+                     const std::vector<int>& row, bool numberingOk);
+    // 板下方提示条（空＝不显示；warning＝红底，用于"未识别到标定板"）
+    void setNotice(const QString& text, bool warning = false) { notice_ = text; noticeWarn_ = warning; update(); }
+
+protected:
+    void paintEvent(QPaintEvent*) override;
+
+private:
+    // setBoardSpec 换算的纯几何（真实板系 mm：x 沿列、y 沿行；绘制时 x 镜像——见 .cpp）
+    int cols_ = 0, rows_ = 0;
+    std::vector<char> cellKind_;      // 行主序 r*cols+c：0 小点 / 1 缺孔 / 2 格位锚
+    std::vector<int> cellAnchor_;     // 格位锚的统一锚表下标（其余 -1）
+    std::vector<QPointF> cellMm_;     // 格位板系 mm
+    std::vector<QPointF> anchorMm_;   // 统一锚表（格位锚在前、网格外锚在后）
+    std::vector<char> anchorInGrid_;  // 该锚是否落在格位上（落格者随格位画，不另画）
+    QRectF boardMm_;                  // 板外形（非空＝板定义已就位；网格＋锚外扩留边）
+    double dotR_ = 0.0, bigR_ = 0.0;  // 小点/锚点半径 mm
+    double pitchMinMm_ = 0.0;         // 双间距取小者（点径封顶防重叠用）
+    std::vector<char> gridHit_, anchorHit_;   // 本帧检出标志
+    bool numberingOk_ = false;
+    QString notice_;
+    bool noticeWarn_ = false;
 };
 
 } // namespace calib_display

@@ -1286,6 +1286,7 @@ Scanner::Result AppContext::startClientCalibration() {
     const auto& ac = adapter.config();
     cfg.stations = ac.stations;
     cfg.spec = ac.spec;
+    clientCalibBoard_ = ac.spec;         // UI 棋盘按真实板定义画（clientCalibBoardSpec）
     cfg.K0 = ac.rig.camL;
     cfg.K0R = ac.rig.camR;
     cfg.hasK0R = true;
@@ -1337,6 +1338,8 @@ Scanner::Result AppContext::startClientCalibration() {
         clientCalibSnap_.markerFrame = f.leftGray;
         clientCalibSnap_.dotCenters = g.dotCenters;
         clientCalibSnap_.dotAnchorIdx = g.dotAnchorIdx;
+        clientCalibSnap_.dotCol = g.dotCol;
+        clientCalibSnap_.dotRow = g.dotRow;
     };
     session->onLog = [this](const std::string& line) {
         {

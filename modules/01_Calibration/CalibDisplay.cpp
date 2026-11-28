@@ -33,6 +33,8 @@
 #include <QRectF>
 #include <algorithm>   // 261128 实时面板 std::min/max（NOMINMAX 已于文件头定义）
 
+#include "calibration/client/client_calib_types.h"   // 261128 scal::BoardSpec（棋盘按真实板定义画）
+
 #include <cmath>
 #include <cstdio>
 #include <vector>
@@ -607,6 +609,236 @@ void CalibBoard2D::paintEvent(QPaintEvent*)
         f.setBold(true);
         p.setFont(f);
         p.drawText(strip, Qt::AlignCenter, QStringLiteral("未识别到标定板——对准板心"));
+    }
+}
+
+// ============================================================================
+// CalibBoardStatus — 标定板标志点状态图（261128：客户端标定分屏右半边的"棋盘"）
+// ============================================================================
+namespace {
+constexpr double kBoardMarginMm = 15.0;   // 板外形留边（client_board.json boardMarginMm 同值——BoardSpec 不带该字段）
+
+QString anchorLabel(int k) { return QString(QChar(static_cast<ushort>('A' + k))); }
+}
+
+CalibBoardStatus::CalibBoardStatus(QWidget* parent) : QWidget(parent)
+{
+    setAutoFillBackground(true);
+    QPalette pal = palette();
+    pal.setColor(QPalette::Window, Qt::white);
+    setPalette(pal);
+    setMinimumWidth(240);
+}
+
+void CalibBoardStatus::setBoardSpec(const scal::BoardSpec& spec)
+{
+    boardMm_ = QRectF();
+    cellKind_.clear(); cellAnchor_.clear(); cellMm_.clear();
+    anchorMm_.clear(); anchorInGrid_.clear();
+    gridHit_.clear();   anchorHit_.clear();
+    numberingOk_ = false;
+    cols_ = spec.cols;
+    rows_ = spec.rows;
+    dotR_ = spec.dotRadiusMm;
+    bigR_ = spec.bigDotRadiusMm;
+    pitchMinMm_ = std::max(1.0, std::min(spec.pitchX(), spec.pitchY()));
+    update();
+    if (cols_ < 2 || rows_ < 2) return;    // 退化板定义：保持静态示意图
+
+    const size_t cols = static_cast<size_t>(cols_), rows = static_cast<size_t>(rows_);
+    const size_t n = cols * rows;
+    cellKind_.assign(n, 0);
+    cellAnchor_.assign(n, -1);
+    cellMm_.reserve(n);
+    for (int r = 0; r < rows_; ++r) {
+        for (int c = 0; c < cols_; ++c) {
+            const cv::Point2d mm = spec.dotAt(c, r);
+            cellMm_.push_back(QPointF(mm.x, mm.y));
+            if (spec.isMissing(c, r)) cellKind_[static_cast<size_t>(r) * cols + static_cast<size_t>(c)] = 1;
+        }
+    }
+    const std::vector<cv::Point2d> anchors = spec.anchorsMm();
+    for (size_t k = 0; k < anchors.size(); ++k) {
+        anchorMm_.push_back(QPointF(anchors[k].x, anchors[k].y));
+        bool inGrid = false;
+        if (k < spec.bigDots.size()) {                    // 格位锚：落格位画大点
+            const int c = spec.bigDots[k].x, r = spec.bigDots[k].y;
+            if (c >= 0 && c < cols_ && r >= 0 && r < rows_) {
+                const size_t i = static_cast<size_t>(r) * cols + static_cast<size_t>(c);
+                cellKind_[i] = 2;
+                cellAnchor_[i] = static_cast<int>(k);
+                inGrid = true;
+            }
+        }
+        anchorInGrid_.push_back(inGrid ? 1 : 0);
+    }
+    // 板外形：网格四角外扩（容纳网格外锚）＋留边
+    double x0 = cellMm_.front().x(), y0 = cellMm_.front().y();
+    double x1 = cellMm_[cols - 1].x();
+    double y1 = cellMm_[(rows - 1) * cols].y();
+    for (const QPointF& a : anchorMm_) {
+        x0 = std::min(x0, a.x() - bigR_); x1 = std::max(x1, a.x() + bigR_);
+        y0 = std::min(y0, a.y() - bigR_); y1 = std::max(y1, a.y() + bigR_);
+    }
+    boardMm_ = QRectF(x0 - kBoardMarginMm, y0 - kBoardMarginMm,
+                      (x1 - x0) + 2.0 * kBoardMarginMm, (y1 - y0) + 2.0 * kBoardMarginMm);
+    gridHit_.assign(n, 0);
+    anchorHit_.assign(anchorMm_.size(), 0);
+}
+
+void CalibBoardStatus::setDetected(const std::vector<int>& anchorIdx, const std::vector<int>& col,
+                                   const std::vector<int>& row, bool numberingOk)
+{
+    std::fill(gridHit_.begin(), gridHit_.end(), 0);
+    std::fill(anchorHit_.begin(), anchorHit_.end(), 0);
+    numberingOk_ = numberingOk;
+    const size_t n = std::min({anchorIdx.size(), col.size(), row.size()});   // 三者等长；取最短防越界
+    const size_t cols = static_cast<size_t>(cols_);
+    for (size_t i = 0; i < n; ++i) {
+        if (col[i] >= 0 && col[i] < cols_ && row[i] >= 0 && row[i] < rows_)
+            gridHit_[static_cast<size_t>(row[i]) * cols + static_cast<size_t>(col[i])] = 1;
+        if (anchorIdx[i] >= 0 && static_cast<size_t>(anchorIdx[i]) < anchorHit_.size())
+            anchorHit_[static_cast<size_t>(anchorIdx[i])] = 1;
+    }
+    update();
+}
+
+void CalibBoardStatus::paintEvent(QPaintEvent*)
+{
+    QPainter p(this);
+    p.setRenderHint(QPainter::Antialiasing);
+    if (boardMm_.isNull()) {                 // 无板定义（回退旧流程，无检测数据）：原静态示意图
+        paintStaticBoard(p, rect());
+        return;
+    }
+    const int w = width(), h = height();
+    p.fillRect(rect(), QColor(250, 250, 250));
+    const int m = 10;
+
+    // 本帧检出统计（格位小点＋锚；缺孔不计）
+    int hit = 0, total = 0, anchorHit = 0;
+    for (size_t i = 0; i < cellKind_.size(); ++i) {
+        if (cellKind_[i] == 1) continue;
+        ++total;
+        const bool isHit = cellKind_[i] == 2 ? anchorHit_[static_cast<size_t>(cellAnchor_[i])] != 0
+                                             : gridHit_[i] != 0;
+        if (isHit) ++hit;
+    }
+    for (size_t k = 0; k < anchorMm_.size(); ++k) {
+        if (anchorInGrid_[k]) continue;
+        ++total;
+        if (anchorHit_[k]) ++hit;
+    }
+    for (char v : anchorHit_) anchorHit += v;
+
+    int y = m;
+    {
+        const QRectF titleRect(m, y, w - 2 * m, 30);
+        QFont f = font();
+        f.setPixelSize(20);
+        f.setBold(true);
+        p.setFont(f);
+        p.setPen(QPen(QColor(30, 30, 30)));
+        p.drawText(titleRect, Qt::AlignLeft | Qt::AlignVCenter, QStringLiteral("标定板标志点"));
+        f.setPixelSize(17);
+        p.setFont(f);
+        p.setPen(QPen(numberingOk_ && hit == total ? QColor(0x2d, 0x8a, 0x2d) : QColor(90, 90, 90)));
+        p.drawText(titleRect, Qt::AlignRight | Qt::AlignVCenter,
+                   QStringLiteral("本帧检出 %1 / %2（锚 %3/%4）")
+                       .arg(hit).arg(total).arg(anchorHit).arg(static_cast<int>(anchorMm_.size())));
+        y += 34;
+    }
+    {
+        QFont f = font();
+        f.setPixelSize(14);
+        p.setFont(f);
+        p.setPen(QPen(QColor(110, 110, 110)));
+        p.drawText(QRectF(m, y, w - 2 * m, 20), Qt::AlignLeft | Qt::AlignVCenter,
+                   QStringLiteral("绿＝本帧检出　红＝未检出　虚线＝缺孔　A 起＝锚点"));
+        y += 24;
+    }
+
+    // 板：保持真实长宽比居中；有提示条时底部留一行
+    const double availW = w - 2.0 * m;
+    const double availH = std::max(60.0, double(h - y - m) - (notice_.isEmpty() ? 0.0 : 38.0));
+    const double sc = std::min(availW / boardMm_.width(), availH / boardMm_.height());
+    const double bw = boardMm_.width() * sc, bh = boardMm_.height() * sc;
+    const double ox = m + (availW - bw) / 2.0, oy = y + (availH - bh) / 2.0;
+    const double bx0 = boardMm_.left(), by0 = boardMm_.top();
+    // 261128 用户指令：棋盘沿 Y 轴翻转（左右镜像，与左侧相机画面同向）——x 由板右缘
+    // 反向映射；存储几何仍是真实板系，检出映射按 col/row 下标不走 mm，均不受影响
+    const double bx1 = boardMm_.right();
+    auto toPx = [&](const QPointF& mm) {
+        return QPointF(ox + (bx1 - mm.x()) * sc, oy + (mm.y() - by0) * sc);
+    };
+    const size_t cols = static_cast<size_t>(cols_);
+
+    p.setPen(QPen(QColor(150, 150, 150), 1));
+    p.setBrush(QBrush(Qt::white));
+    p.drawRoundedRect(QRectF(ox, oy, bw, bh), 6.0, 6.0);
+    // 过点心的行列引导线
+    p.setPen(QPen(QColor(228, 228, 228), 1));
+    for (int c = 0; c < cols_; ++c)
+        p.drawLine(toPx(cellMm_[static_cast<size_t>(c)]),
+                   toPx(cellMm_[static_cast<size_t>(rows_ - 1) * cols + static_cast<size_t>(c)]));
+    for (int r = 0; r < rows_; ++r)
+        p.drawLine(toPx(cellMm_[static_cast<size_t>(r) * cols]),
+                   toPx(cellMm_[(static_cast<size_t>(r) + 1) * cols - 1]));
+
+    // 点径：真实比例，下限保可读、上限按最小间距封顶防重叠（小窗口）
+    const QColor kHit(0x2d, 0x8a, 0x2d), kMiss(200, 50, 50);
+    const double rSmall = std::min(std::max(9.0, dotR_ * sc), 0.36 * pitchMinMm_ * sc);
+    const double rBig = std::max(rSmall + 2.0,
+                                 std::min(std::max(13.0, bigR_ * sc), 0.46 * pitchMinMm_ * sc));
+    auto drawDot = [&](const QPointF& c, double radius, bool isHit, const QString& label, bool isAnchor) {
+        p.setPen(QPen(isAnchor ? QColor(40, 40, 40) : (isHit ? kHit : kMiss), isAnchor ? 2.5 : 1.0));
+        p.setBrush(QBrush(isHit ? kHit : kMiss));
+        p.drawEllipse(c, radius, radius);
+        QFont f = font();
+        f.setPixelSize(std::max(9, int(std::lround(radius * 1.15))));
+        f.setBold(true);
+        p.setFont(f);
+        p.setPen(QPen(Qt::white));
+        p.drawText(QRectF(c.x() - radius, c.y() - radius, 2.0 * radius, 2.0 * radius),
+                   Qt::AlignCenter, label);
+    };
+    for (int r = 0; r < rows_; ++r) {
+        for (int c = 0; c < cols_; ++c) {
+            const size_t i = static_cast<size_t>(r) * cols + static_cast<size_t>(c);
+            const QPointF cpx = toPx(cellMm_[i]);
+            if (cellKind_[i] == 1) {                 // 缺孔：虚线空心圈＋灰编号（不计入统计）
+                p.setPen(QPen(QColor(170, 170, 170), 1.2, Qt::DashLine));
+                p.setBrush(Qt::NoBrush);
+                p.drawEllipse(cpx, rSmall * 0.8, rSmall * 0.8);
+                QFont f = font();
+                f.setPixelSize(9);
+                p.setFont(f);
+                p.setPen(QPen(QColor(150, 150, 150)));
+                p.drawText(QRectF(cpx.x() - rSmall, cpx.y() - rSmall, 2.0 * rSmall, 2.0 * rSmall),
+                           Qt::AlignCenter, QString::number(c * rows_ + r));
+                continue;
+            }
+            const bool isAnchor = cellKind_[i] == 2;
+            const bool isHit = isAnchor ? anchorHit_[static_cast<size_t>(cellAnchor_[i])] != 0
+                                        : gridHit_[i] != 0;
+            drawDot(cpx, isAnchor ? rBig : rSmall, isHit,
+                    isAnchor ? anchorLabel(cellAnchor_[i]) : QString::number(c * rows_ + r), isAnchor);
+        }
+    }
+    for (size_t k = 0; k < anchorMm_.size(); ++k) {      // 网格外锚
+        if (anchorInGrid_[k]) continue;
+        drawDot(toPx(anchorMm_[k]), rBig, anchorHit_[k] != 0, anchorLabel(static_cast<int>(k)), true);
+    }
+
+    if (!notice_.isEmpty()) {
+        const QRectF strip(m, oy + bh + 2.0, w - 2.0 * m, 32.0);
+        p.fillRect(strip, noticeWarn_ ? QColor(200, 50, 40, 225) : QColor(90, 90, 90, 200));
+        p.setPen(QPen(Qt::white));
+        QFont f = font();
+        f.setPixelSize(16);
+        f.setBold(true);
+        p.setFont(f);
+        p.drawText(strip, Qt::AlignCenter, notice_);
     }
 }
 

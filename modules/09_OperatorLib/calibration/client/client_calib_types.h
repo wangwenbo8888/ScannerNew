@@ -162,6 +162,8 @@ struct GateReading {
     // ＋锚点下标（≥0＝统一锚表下标；-1＝网格小点）。编号失败为空。
     std::vector<cv::Point2f> dotCenters;
     std::vector<int> dotAnchorIdx;
+    // 261128 网格位回传（与 dotCenters 同序；网格外锚点＝-1）——UI 棋盘图标绿"本帧检出的标志点"用
+    std::vector<int> dotCol, dotRow;
     // 文字引导（中文动作指令，UI 直接显示；例 "再靠近 23mm"/"向左转 4.2°"/"已达标 ✓"）
     std::string distHint, yawHint, pitchHint;
 };

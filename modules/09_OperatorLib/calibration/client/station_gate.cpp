@@ -83,9 +83,13 @@ GateReading gateStation(const cv::Mat& markerGray, const scal::BoardSpec& spec,
     // 261128 检测点回传（UI 实时显示用）：编号成功的全部点＋锚点下标
     g.dotCenters.reserve(nr.dots.size());
     g.dotAnchorIdx.reserve(nr.dots.size());
+    g.dotCol.reserve(nr.dots.size());
+    g.dotRow.reserve(nr.dots.size());
     for (const auto& d : nr.dots) {
         g.dotCenters.push_back(d.center);
         g.dotAnchorIdx.push_back(d.anchorIdx);
+        g.dotCol.push_back(d.col);
+        g.dotRow.push_back(d.row);
     }
 
     // ② 板面 mm ↔ 像面 px 配对（全部编号点）

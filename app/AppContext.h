@@ -139,6 +139,7 @@ public:
         cv::Mat markerFrame;                       // 最近标记帧（左相机；空＝尚无）
         std::vector<cv::Point2f> dotCenters;       // 该帧编号成功的点（像素坐标）
         std::vector<int> dotAnchorIdx;             // 锚点下标（-1＝网格小点）
+        std::vector<int> dotCol, dotRow;           // 该帧编号成功的点的网格位（-1＝网格外锚；右半棋盘标绿用）
         std::vector<std::string> logs;    // 自上次取走后的新日志行
         std::string outDir;               // 会话输出目录（capture.json＋station_XX/）
         uint64_t frames = 0;              // 帧流计数（判帧流是否已停）
@@ -153,6 +154,9 @@ public:
     bool clientCalibRunning() const { return clientCalibFeeding_.load(); }
     /// UI 线程轮询的状态快照（QTimer 驱动；logs 取走即清）
     ClientCalibSnapshot clientCalibSnapshot();
+    /// 最近一次启动成功的客户端标定会话所用板定义（config/client_board.json 装载结果；
+    /// UI 按真实板画棋盘用——UI 线程读，start 写）
+    const scal::BoardSpec& clientCalibBoardSpec() const { return clientCalibBoard_; }
 
     // —— 就绪态（05 D2/D8，实施计划 P3）——
     /// 停止采集但**保活会话**：设备侧灭灯停采（stopCapture），管线 pause——
@@ -260,6 +264,7 @@ private:
     mutable std::mutex clientCalibMtx_;               // 快照互斥（帧回调线程写 / UI 线程读）
     ClientCalibSnapshot clientCalibSnap_;             // 门控读数/进度累积
     std::vector<std::string> clientCalibLogQueue_;    // 会话日志行（UI 取走即清）
+    scal::BoardSpec clientCalibBoard_;                // 最近一次启动成功时装载的板定义（UI 画棋盘用）
 
     // 自检清单（ScannerWindow 线程回调与查询并发防护）
     struct SelfCheck {
