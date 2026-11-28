@@ -1,33 +1,158 @@
 {
-  "_comment": "客户端标定站位表 v2（261123 从 station_gate.cpp 硬编码提取；FOV 检查 25/25 PASS）",
+  "_comment": "客户端标定站位表 v4（261128 距离分层由近到远：300→320→400→550mm；层内最近邻+2-opt 按扫描仪物理位置排序——标定结果与顺序无关）",
   "name": "t25m",
   "distCompThresh": 18.0,
   "distCompMm": -8.0,
   "stations": [
-    { "tilt":  5, "azimuth":   0, "distance": 400, "roll":   0 },
-    { "tilt":  5, "azimuth":  90, "distance": 400, "roll":   0 },
-    { "tilt":  5, "azimuth": 180, "distance": 400, "roll":   0 },
-    { "tilt":  5, "azimuth": 270, "distance": 400, "roll":   0 },
-    { "tilt": 12, "azimuth":   0, "distance": 400, "roll":   0 },
-    { "tilt": 12, "azimuth":  90, "distance": 400, "roll":   0 },
-    { "tilt": 12, "azimuth": 180, "distance": 400, "roll":   0 },
-    { "tilt": 12, "azimuth": 270, "distance": 400, "roll":   0 },
-    { "tilt": 18, "azimuth":   0, "distance": 400, "roll":   0 },
-    { "tilt": 18, "azimuth":  90, "distance": 400, "roll":   0 },
-    { "tilt": 18, "azimuth": 180, "distance": 400, "roll":   0 },
-    { "tilt": 18, "azimuth": 270, "distance": 400, "roll":   0 },
-    { "tilt": 24, "azimuth":   0, "distance": 400, "roll":   0 },
-    { "tilt": 24, "azimuth":  90, "distance": 400, "roll":   0 },
-    { "tilt": 24, "azimuth": 180, "distance": 400, "roll":   0 },
-    { "tilt": 24, "azimuth": 270, "distance": 400, "roll":   0 },
-    { "tilt": 30, "azimuth":   0, "distance": 400, "roll":   0 },
-    { "tilt": 30, "azimuth":  90, "distance": 400, "roll":   0 },
-    { "tilt": 30, "azimuth": 180, "distance": 400, "roll":   0 },
-    { "tilt": 30, "azimuth": 270, "distance": 400, "roll":   0 },
-    { "tilt": 15, "azimuth":  45, "distance": 300, "roll": 180 },
-    { "tilt": 25, "azimuth": 225, "distance": 250, "roll": 180 },
-    { "tilt":  8, "azimuth": 315, "distance": 550, "roll":   0 },
-    { "tilt": 20, "azimuth": 135, "distance": 550, "roll": 180 },
-    { "tilt": 28, "azimuth":  45, "distance": 550, "roll":   0 }
+    {
+      "tilt": 15,
+      "azimuth": 45,
+      "distance": 300,
+      "roll": 180
+    },
+    {
+      "tilt": 25,
+      "azimuth": 225,
+      "distance": 320,
+      "roll": 180
+    },
+    {
+      "tilt": 30,
+      "azimuth": 180,
+      "distance": 400,
+      "roll": 0
+    },
+    {
+      "tilt": 24,
+      "azimuth": 180,
+      "distance": 400,
+      "roll": 0
+    },
+    {
+      "tilt": 18,
+      "azimuth": 180,
+      "distance": 400,
+      "roll": 0
+    },
+    {
+      "tilt": 12,
+      "azimuth": 180,
+      "distance": 400,
+      "roll": 0
+    },
+    {
+      "tilt": 5,
+      "azimuth": 180,
+      "distance": 400,
+      "roll": 0
+    },
+    {
+      "tilt": 5,
+      "azimuth": 270,
+      "distance": 400,
+      "roll": 0
+    },
+    {
+      "tilt": 12,
+      "azimuth": 270,
+      "distance": 400,
+      "roll": 0
+    },
+    {
+      "tilt": 18,
+      "azimuth": 270,
+      "distance": 400,
+      "roll": 0
+    },
+    {
+      "tilt": 24,
+      "azimuth": 270,
+      "distance": 400,
+      "roll": 0
+    },
+    {
+      "tilt": 30,
+      "azimuth": 270,
+      "distance": 400,
+      "roll": 0
+    },
+    {
+      "tilt": 30,
+      "azimuth": 0,
+      "distance": 400,
+      "roll": 0
+    },
+    {
+      "tilt": 24,
+      "azimuth": 0,
+      "distance": 400,
+      "roll": 0
+    },
+    {
+      "tilt": 18,
+      "azimuth": 0,
+      "distance": 400,
+      "roll": 0
+    },
+    {
+      "tilt": 12,
+      "azimuth": 0,
+      "distance": 400,
+      "roll": 0
+    },
+    {
+      "tilt": 5,
+      "azimuth": 0,
+      "distance": 400,
+      "roll": 0
+    },
+    {
+      "tilt": 5,
+      "azimuth": 90,
+      "distance": 400,
+      "roll": 0
+    },
+    {
+      "tilt": 12,
+      "azimuth": 90,
+      "distance": 400,
+      "roll": 0
+    },
+    {
+      "tilt": 18,
+      "azimuth": 90,
+      "distance": 400,
+      "roll": 0
+    },
+    {
+      "tilt": 24,
+      "azimuth": 90,
+      "distance": 400,
+      "roll": 0
+    },
+    {
+      "tilt": 30,
+      "azimuth": 90,
+      "distance": 400,
+      "roll": 0
+    },
+    {
+      "tilt": 28,
+      "azimuth": 45,
+      "distance": 550,
+      "roll": 0
+    },
+    {
+      "tilt": 8,
+      "azimuth": 315,
+      "distance": 550,
+      "roll": 0
+    },
+    {
+      "tilt": 20,
+      "azimuth": 135,
+      "distance": 550,
+      "roll": 180
+    }
   ]
 }

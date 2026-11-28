@@ -1,3 +1,5 @@
+// 261128 同步自沙盒 sandbox/sandbox_client_calib（新标准板/PnP 消歧/单判据容差真机验证版）
+// ——仅 include 路径与命名空间适配；算法与沙盒逐字一致
 // station_gate.cpp -- 站位门控（v3b 261122 定稿：每帧全检测 + solvePnP 完整位姿）
 //
 // 演化史（教训存档）：
@@ -51,17 +53,17 @@ static void decomposeYPR(const cv::Matx33d& R, double& yawDeg, double& pitchDeg,
     rollDeg  = roll;
 }
 
-// 五锚质心在相机系的 3D 位置（板系 mm, z=0 → P = R·p + t）
+// 锚质心在相机系的 3D 位置（板系 mm, z=0 → P = R·p + t）
+// 261128 统一锚表（格位大点＋网格外锚）——新标准板 4 锚口径
 static cv::Vec3d anchorCentroid(const scal::BoardSpec& spec,
                                 const cv::Matx33d& R, const cv::Vec3d& t) {
     cv::Vec3d c(0, 0, 0);
-    for (const auto& bd : spec.bigDots) {
-        const auto p = spec.dotAt(bd.x, bd.y);
+    for (const auto& p : spec.anchorsMm()) {
         c += cv::Vec3d(R(0,0)*p.x + R(0,1)*p.y + t(0),
                        R(1,0)*p.x + R(1,1)*p.y + t(1),
                        R(2,0)*p.x + R(2,1)*p.y + t(2));
     }
-    return c / static_cast<double>(std::max<size_t>(1, spec.bigDots.size()));
+    return c / static_cast<double>(std::max<size_t>(1, spec.anchorCount()));
 }
 
 // ---- 门控主函数 ----
@@ -80,26 +82,77 @@ GateReading gateStation(const cv::Mat& markerGray, const scal::BoardSpec& spec,
     g.dotsUsed = (int)nr.dots.size();
 
     // ② 板面 mm ↔ 像面 px 配对（全部编号点）
+    // 261128 统一入口 d.boardMm：网格点=dotAt、锚点=统一锚表（含网格外锚）——
+    // 消费方不再自行 (col,row)→dotAt 换算（网格外锚无格位）
     std::vector<cv::Point3f> obj;
     std::vector<cv::Point2f> img;
     for (const auto& d : nr.dots) {
-        if (d.col < 0 || d.row < 0 || d.col >= spec.cols || d.row >= spec.rows) continue;
-        if (spec.isMissing(d.col, d.row)) continue;
-        const auto b = spec.dotAt(d.col, d.row);
-        obj.push_back(cv::Point3f((float)b.x, (float)b.y, 0.f));
+        if (d.anchorIdx < 0) {                       // 网格小点：missing 双保险
+            if (d.col < 0 || d.row < 0 || d.col >= spec.cols || d.row >= spec.rows) continue;
+            if (spec.isMissing(d.col, d.row)) continue;
+        }
+        obj.push_back(cv::Point3f((float)d.boardMm.x, (float)d.boardMm.y, 0.f));
         img.push_back(cv::Point2f(d.center.x, d.center.y));
     }
     if (obj.size() < 10) { g.message = "配对点不足"; return g; }
 
     // ③ solvePnP（平面 IPPE，全点，含畸变）→ 完整位姿 R/t（板→左相机）
+    // 261128 IPPE 平面二义性消解：板偏心＋部分可见（30/42 点）时两解近简并，
+    // solvePnP 按重投影误差取胜者会逐帧翻转（实拍 931 帧会话 pitch +2.6↔+9.0
+    // 逐帧跳变、dist 恒定＝卡站根因——3/5 采集窗被跳变填不满）。改
+    // solvePnPGeneric 取双解：有上帧板法向锚时取「时间连续」者（板物理连续
+    // 移动，镜像解法向突跳 ≥30°）；无锚首帧取重投影误差小者。锚仅用于二义
+    // 性选择——检测/编号仍每帧独立（无跟踪，261122 v2 教训不破）。
+    static cv::Vec3d sLastNormal{0.0, 0.0, 1.0};   // 上帧板法向（左系）
+    static bool sHaveLast = false;
     const cv::Mat K = (cv::Mat_<double>(3,3) << K0.fx, 0, K0.cx, 0, K0.fy, K0.cy, 0, 0, 1);
     cv::Mat D;
     if (!K0.dist.empty()) {
         D = cv::Mat::zeros(1, (int)std::min<size_t>(5, K0.dist.size()), CV_64F);
         for (size_t i = 0; i < K0.dist.size() && i < 5; ++i) D.at<double>((int)i) = K0.dist[i];
     }
+    const auto solvePnpDisambig = [&](const std::vector<cv::Point3f>& o,
+                                      const std::vector<cv::Point2f>& im,
+                                      cv::Mat& rv, cv::Mat& tv) -> bool {
+        std::vector<cv::Mat> rvs, tvs;
+        cv::Mat reprojErr;
+        const int ns = cv::solvePnPGeneric(o, im, K, D, rvs, tvs, false,
+                                           cv::SOLVEPNP_IPPE, cv::noArray(), cv::noArray(),
+                                           reprojErr);
+        if (ns <= 0) return false;
+        int pick = 0;
+        if (ns > 1) {
+            // 261128b 锚锁死修复：误差主导＋时间锚仅近简并兜底。原版时间锚
+            // 恒优先——一旦锁错分支（换位大跳变时）自我强化不回头（实测站 16
+            // 用户大幅倾板 pitch 恒 +5..+13 不响应＝镜像分支锁死）。改为：两解
+            // 重投影误差接近（<1.5×）时才用时间锚（近简并——正是原翻转场景）；
+            // 误差悬殊时信误差（真实解终将胜出，锚自动纠偏回真）。
+            int byErr = 0;
+            for (int i = 1; i < ns; ++i)
+                if (reprojErr.at<float>((size_t)i) < reprojErr.at<float>((size_t)byErr))
+                    byErr = i;
+            const int other = byErr == 0 ? 1 : 0;
+            const bool nearDegenerate =
+                reprojErr.at<float>((size_t)other) <
+                1.5f * reprojErr.at<float>((size_t)byErr);
+            if (nearDegenerate && sHaveLast) {
+                double bestAng = 1e300;
+                for (int i = 0; i < ns; ++i) {
+                    cv::Mat R2; cv::Rodrigues(rvs[(size_t)i], R2);
+                    const cv::Vec3d n2(R2.at<double>(0,2), R2.at<double>(1,2), R2.at<double>(2,2));
+                    const double dot = std::max(-1.0, std::min(1.0, n2.dot(sLastNormal)));
+                    const double ang = std::acos(dot);
+                    if (ang < bestAng) { bestAng = ang; pick = i; }
+                }
+            } else {
+                pick = byErr;
+            }
+        }
+        rv = rvs[(size_t)pick]; tv = tvs[(size_t)pick];
+        return true;
+    };
     cv::Mat rvec, tvec;
-    if (!cv::solvePnP(obj, img, K, D, rvec, tvec, false, cv::SOLVEPNP_IPPE)) {
+    if (!solvePnpDisambig(obj, img, rvec, tvec)) {
         g.message = "solvePnP 未解"; return g;
     }
     // 261122 离群点剔除：边缘残点/噪声斑单点可偏 4px+，全点最小二乘被带偏
@@ -112,10 +165,13 @@ GateReading gateStation(const cv::Mat& markerGray, const scal::BoardSpec& spec,
         for (size_t i = 0; i < proj.size(); ++i)
             if (cv::norm(img[i] - proj[i]) <= 1.5) { obj2.push_back(obj[i]); img2.push_back(img[i]); }
         if (obj2.size() >= 20 && obj2.size() < obj.size())
-            cv::solvePnP(obj2, img2, K, D, rvec, tvec, false, cv::SOLVEPNP_IPPE);
+            solvePnpDisambig(obj2, img2, rvec, tvec);
     }
     cv::Rodrigues(rvec, g.R);
     g.t = cv::Vec3d(tvec.at<double>(0), tvec.at<double>(1), tvec.at<double>(2));
+    // 时间锚更新（下一帧二义性消解；仅本轮成功解出时刷新）
+    sLastNormal = cv::Vec3d(g.R(0,2), g.R(1,2), g.R(2,2));
+    sHaveLast = true;
     if (g.t(2) <= 0) { g.message = "位姿异常（板在相机后方）"; return g; }
 
     // ④ 距离（方案 B 校正口径）：五锚质心到基线中点的欧氏距离（设备中心口径；
@@ -141,24 +197,33 @@ GateReading gateStation(const cv::Mat& markerGray, const scal::BoardSpec& spec,
     g.dPitchDeg = tp - mp;            // 正＝需向上仰
     g.dRollDeg  = tr - mr;
 
-    // ⑥ 判定（三表盘口径：距离/左右倾/前后倾；dX/dY/roll 不阻断）
-    g.inTol = std::abs(g.dDistMm) <= kGateTolMm &&
-              std::abs(g.dYawDeg) <= kGateTolDeg &&
-              std::abs(g.dPitchDeg) <= kGateTolDeg;
+    // ⑥ 判定（261128 统一口径：inTol＝截获判据 ±4°/±8mm——所见即所得，表盘绿/
+    // hint ✓/acceptor 触发同一标准；显示容差 kGateTol* 退役为 hint 文案分段参考）
+    g.inTol = std::abs(g.dDistMm) <= kCaptureTolMm &&
+              std::abs(g.dYawDeg) <= kCaptureTolDeg &&
+              std::abs(g.dPitchDeg) <= kCaptureTolDeg;
 
-    // ⑦ 文字引导（与 GUI 表盘同口径）
-    g.distHint = std::abs(g.dDistMm) <= kGateTolMm
-        ? "距离已达标 ✓ (" + fmtMm(g.distMm) + "mm)"
-        : (g.dDistMm > 0 ? "再靠近 " + fmtMm(g.dDistMm) + "mm (现在" + fmtMm(g.distMm) + "→目标" + fmtMm(targetDist) + ")"
-                         : "再远离 " + fmtMm(-g.dDistMm) + "mm (现在" + fmtMm(g.distMm) + "→目标" + fmtMm(targetDist) + ")");
-    g.yawHint = std::abs(g.dYawDeg) <= kGateTolDeg
-        ? "已达标 ✓"
-        : (g.dYawDeg > 0 ? "向左转 " + fmtDeg(g.dYawDeg) + "°"
-                         : "向右转 " + fmtDeg(g.dYawDeg) + "°");
-    g.pitchHint = std::abs(g.dPitchDeg) <= kGateTolDeg
-        ? "已达标 ✓"
-        : (g.dPitchDeg > 0 ? "向上仰 " + fmtDeg(g.dPitchDeg) + "°"
-                           : "向下俯 " + fmtDeg(g.dPitchDeg) + "°");
+    // ⑦ 文字引导（261128 单判据口径：「可截获 ✓」＝截获线内＝表盘绿＝触发条件，
+    // 三者同一标准；截获线 2× 内＝「差 X」剩余量，之外＝方向引导。文案分段挂
+    // 截获线倍数——不引入第二套判据）
+    g.distHint = std::abs(g.dDistMm) <= kCaptureTolMm
+        ? "可截获 ✓ (" + fmtMm(g.distMm) + "mm)"
+        : (std::abs(g.dDistMm) <= 2.0 * kCaptureTolMm
+               ? "差 " + fmtMm(std::abs(g.dDistMm) - kCaptureTolMm) + "mm 可截获 (现在" + fmtMm(g.distMm) + "→目标" + fmtMm(targetDist) + ")"
+               : (g.dDistMm > 0 ? "再靠近 " + fmtMm(g.dDistMm) + "mm (现在" + fmtMm(g.distMm) + "→目标" + fmtMm(targetDist) + ")"
+                                : "再远离 " + fmtMm(-g.dDistMm) + "mm (现在" + fmtMm(g.distMm) + "→目标" + fmtMm(targetDist) + ")"));
+    g.yawHint = std::abs(g.dYawDeg) <= kCaptureTolDeg
+        ? "可截获 ✓"
+        : (std::abs(g.dYawDeg) <= 2.0 * kCaptureTolDeg
+               ? "差 " + fmtDeg(std::abs(g.dYawDeg) - kCaptureTolDeg) + "° 可截获"
+               : (g.dYawDeg > 0 ? "向左转 " + fmtDeg(g.dYawDeg) + "°"
+                                : "向右转 " + fmtDeg(g.dYawDeg) + "°"));
+    g.pitchHint = std::abs(g.dPitchDeg) <= kCaptureTolDeg
+        ? "可截获 ✓"
+        : (std::abs(g.dPitchDeg) <= 2.0 * kCaptureTolDeg
+               ? "差 " + fmtDeg(std::abs(g.dPitchDeg) - kCaptureTolDeg) + "° 可截获"
+               : (g.dPitchDeg > 0 ? "向上仰 " + fmtDeg(g.dPitchDeg) + "°"
+                                  : "向下俯 " + fmtDeg(g.dPitchDeg) + "°"));
 
     g.ok = true;
     g.message = "ok";
@@ -172,7 +237,7 @@ GateReading gateStation(const cv::Mat& markerGray, const scal::BoardSpec& spec,
 // 261123 站位表从 config/client_stations.json 读取（kind="file"，路径可覆盖）；
 //   内置 kind（rigel24/t25/t25m/frontal）保留为代码路径（测试/回退用）。
 // ============================================================================
-// 261123 JSON 站位表（nlohmann 在 09 库已有链接）
+#include "board_config.h"
 #include <nlohmann/json.hpp>
 #include <fstream>
 
@@ -196,12 +261,10 @@ static std::vector<StationTarget> loadStationsFromJson(
     const double distCompMm = j.value("distCompMm", -8.0);
 
     const RectCtx rect = makeRectCtx(rig.Rrl, rig.trl);
+    // 261128 统一锚质心（板系 mm）——新标准板 4 锚（1 格位＋3 网格外）
     cv::Vec3d c0(0, 0, 0);
-    for (const auto& bd : spec.bigDots) {
-        const auto p = spec.dotAt(bd.x, bd.y);
-        c0 += cv::Vec3d(p.x, p.y, 0.0);
-    }
-    c0 = c0 * (1.0 / std::max<size_t>(1, spec.bigDots.size()));
+    for (const auto& p : spec.anchorsMm()) c0 += cv::Vec3d(p.x, p.y, 0.0);
+    c0 = c0 * (1.0 / std::max<size_t>(1, spec.anchorCount()));
 
     std::vector<StationTarget> out;
     for (size_t i = 0; i < j["stations"].size(); ++i) {
@@ -229,13 +292,15 @@ static std::vector<StationTarget> loadStationsFromJson(
     return out;
 }
 
-// 可见性检查（只查五锚，261122 用户口径）
+// 可见性检查（261128 统一锚表口径——沿用 261122 用户裁定「只查锚」语义：
+// 锚是编号指纹的必需特征；边缘格点出画不阻断（部分板可编号，PnP 点数门
+// 在 gateStation 运行期把关 ≥10）。新板 4 锚聚心亦然——角点实证 25/25 站
+// 全过，锚检查自然通过）
 static std::string stationViolations(const StationTarget& t,
                                      const scal::StereoRig& rig,
                                      const scal::BoardSpec& spec,
                                      int width, int height) {
-    for (const auto& bd : spec.bigDots) {
-        const auto d = spec.dotAt(bd.x, bd.y);
+    for (const auto& d : spec.anchorsMm()) {
         const double zc = t.R(2,0)*d.x + t.R(2,1)*d.y + t.t(2);
         if (zc < 50) return "锚点太近";
         const double u = rig.camL.fx * (t.R(0,0)*d.x + t.R(0,1)*d.y + t.t(0)) / zc + rig.camL.cx;

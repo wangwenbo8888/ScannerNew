@@ -18,6 +18,7 @@
 - 编入 01~05 工作流/渲染源码：达成｜app/CMakeLists.txt:50-62 直接编入 exe
 - 11 个自源文件＋5 个 stubs 占位头：部分达成｜自源文件齐；stubs/ 5 个旧头占位（scan_workflow.h 等）勿引用——清理时机待人工裁定（问题段挂账）
 - 加密狗检测：过渡达成｜验证码弹窗＋软门禁落地（main.cpp 启动弹窗 → AppContext::submitLicenseCode → 08 LicenseGate SHA-256 校验 → license 自检项；armScanSession/armCalibCapture＋MainWindow 三处导出守卫）——真狗到货换 DongleGuard 实检（方案：docs/plans/2026-11-04-加密验证系统-design.md §二/§七）
+- 客户端标定会话（「校准设备」按钮）：采集链达成｜AppContext::startClientCalibration/stopClientCalibration/clientCalibSnapshot（组合根建 09 ClientCaptureSession；帧回调线程串行喂帧；互斥快照供 UI 轮询）＋MainWindow::onCalibDeviceClicked 点击即启动、updateClientCalibUi 250ms 驱动状态栏引导与左右/前后彩条、帧流停 3s／全部站完成自动收口、启动失败回退旧五态循环布防；输出 calib_sessions/capture_<时间戳>（261128）
 - 目录单测：未达成｜无 tests/；窗口层走查未做（问题段挂账）
 
 ## 3. 问题与方法
@@ -27,7 +28,12 @@
 - 〔待定〕问题：stubs/ 5 件旧头清理时机未定｜方法：人工裁定清理时机｜提出 261102｜解决 —
 - 〔待定〕问题：窗口层走查未做｜方法：随四功能真机闭环验证补走查｜提出 261102｜解决 —
 
+- 〔待定〕问题：客户端标定计算链未接主仓（采完帧组后无「一键计算」——沙盒 calib_compute 独立 exe）｜方法：相机链/激光链接 07/09 编排（docs/流水线/客户端标定流水线.md 阶段 3/4）｜提出 261128｜解决 —
+- 〔待定〕问题：标定彩条方向/量程口径未真机走查（现按 ±20°↔0..100 线性映射）｜方法：真机走查后校准｜提出 261128｜解决 —
+
 ## 4. 日志
+
+- 261128｜客户端标定会话接入「校准设备」按钮（沙盒验证链同步主仓）：`AppContext` 客户端标定会话 API 重写（替换 261123 草稿：当时 startClientCalibration 零调用、只确认站不存图）——装载 config/client_{board,stations,intrinsics}.json → 09 ClientCaptureSession → 08 帧流（预览链＋会话喂帧）→ 08 灯序两帧制；`MainWindow` 按钮接入＋轮询 UI；closeAll 收口（终版 manifest＋等后台落盘）｜验证：全量构建绿（14:49 OperatorLib/DeviceManager/PipelineManager/LeadScannerK2 全部重链接，产物含新符号）＋09 `test_integration` 通过（旧板合成帧；**新增**新标准板段：`client_board.json` 装载→6×7＠35/45、4 锚、3 缺孔→合成帧编号成功）；全量 ctest 未跑（build 目录与摄影测量工作流共用——合入前建议人工跑一次全量回归）；真机未验（AI 纪律）｜人工指令·AI 实施｜规范 §2.3
 
 - 261117｜键控状态卡图标双前缀修复：`MainWindow.cpp` 信息卡第 7 项 icon 键 `"icon/left/marklist-black-11"`→`"marklist-black-11"`（模板 `":/icons/resources/icons/icon/left/%1.svg"` 再拼一层前缀→路径失效→QSvgRenderer 静默空图，图标自始隐形）——沙盒 ui_render_bench 同函数同 diff 共修（回迁通道首例实弹）；界面 BUG 清单二档第 5 项销账｜人工授权（排版优化执行方案批复）·AI 实施｜规范 §2.3
 

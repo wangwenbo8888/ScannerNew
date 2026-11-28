@@ -1007,14 +1007,81 @@ void MainWindow::onCalibDeviceClicked()
     // 261002 用户标定五态循环采集（用户口径：点校准设备→点 M 开拍→再点 M 停）：
     // 布防＝帧流接线＋标定布防（AppContext::armCalibCapture——不接帧流则相机
     // 不开流零帧，灯序停在补光态不循环）；M 键启采分流进五态灯序自动循环
+    // 261128 客户端标定会话（沙盒验证链同步主仓）：点「校准设备」即启动——灯序自动
+    // 循环（两帧制），门控读数驱动彩条/状态栏引导，逐站截获帧组落盘到
+    // calib_sessions/。配置缺失等启动失败 → 回退旧五态循环采集布防（M 键开拍）
     if (m_appCtx) {
-        const auto r = m_appCtx->armCalibCapture();
-        statusBar()->showMessage(r.success
-            ? QStringLiteral("校准设备：按 M 键（或虚拟按键中键单击）开始五态循环采集"
-                             "——补光→左斜→右斜→精细→深孔；再按 M 停止")
-            : QString::fromStdString("校准采集布防失败: " + r.message), 8000);
+        auto r = m_appCtx->startClientCalibration();
+        if (r.success) {
+            m_clientCalibDoneHandled = false;
+            m_clientCalibLastTick = 0;
+            m_clientCalibTickAt.start();
+            if (!m_clientCalibTimer) {
+                m_clientCalibTimer = new QTimer(this);
+                m_clientCalibTimer->setInterval(250);
+                connect(m_clientCalibTimer, &QTimer::timeout, this, &MainWindow::updateClientCalibUi);
+            }
+            m_clientCalibTimer->start();
+            statusBar()->showMessage(
+                QStringLiteral("客户端标定：灯序已自动循环——按状态栏引导逐站对准标定板"), 8000);
+        } else {
+            JMW_LOG_WARN("app-MainWindow",
+                "[calib] 客户端标定会话启动失败，回退五态循环布防: {}", r.message);
+            r = m_appCtx->armCalibCapture();
+            statusBar()->showMessage(
+                QStringLiteral("客户端标定启动失败——已回退五态循环采集：按 M 键开始"), 8000);
+        }
     }
     showVirtualKeypad();
+}
+
+// 261128 客户端标定会话 UI 轮询（250ms）：门控读数 → 状态栏引导＋左右/前后彩条；
+// 帧流停（如 M 键停采）或全部站完成 → 收口。读数来自 AppContext 互斥快照（相机
+// 帧回调线程写）；彩条映射：偏差 ±20° ↔ 滑条 0..100（方向口径待真机走查校准）
+void MainWindow::updateClientCalibUi() {
+    if (!m_appCtx) { if (m_clientCalibTimer) m_clientCalibTimer->stop(); return; }
+    const auto s = m_appCtx->clientCalibSnapshot();
+    if (!s.running) { if (m_clientCalibTimer) m_clientCalibTimer->stop(); return; }
+    if (s.done && !m_clientCalibDoneHandled) {          // 全部站完成：停采收口
+        m_clientCalibDoneHandled = true;
+        m_appCtx->stopClientCalibration();
+        statusBar()->showMessage(
+            QStringLiteral("✔ 客户端标定采集完成：%1 站 → %2")
+                .arg(s.total).arg(QString::fromStdString(s.outDir)), 20000);
+        if (m_clientCalibTimer) m_clientCalibTimer->stop();
+        return;
+    }
+    if (s.frames != m_clientCalibLastTick) {            // 帧流停：3s 无新帧 → 提示并收口
+        m_clientCalibLastTick = s.frames;
+        m_clientCalibTickAt.restart();
+    } else if (m_clientCalibTickAt.elapsed() > 3000) {
+        m_appCtx->stopClientCalibration();
+        statusBar()->showMessage(
+            QStringLiteral("客户端标定：帧流已停——已采 %1/%2 站保留在 %3；继续请重新点「校准设备」")
+                .arg(s.captured).arg(s.total).arg(QString::fromStdString(s.outDir)), 15000);
+        if (m_clientCalibTimer) m_clientCalibTimer->stop();
+        return;
+    }
+    QString msg = QStringLiteral("客户端标定  站位 %1/%2  已采 %3   ")
+                     .arg(s.station).arg(s.total).arg(s.captured);
+    if (s.gateOk) {
+        msg += (s.inTol ? QStringLiteral("✔ 保持不动——截获中…   ")
+                        : QString()) +
+               QStringLiteral("距离：%1  左右：%2  前后：%3")
+                   .arg(QString::fromStdString(s.distHint),
+                        QString::fromStdString(s.yawHint),
+                        QString::fromStdString(s.pitchHint));
+    } else {
+        msg += QStringLiteral("未识别到标定板——对准板心");
+    }
+    statusBar()->showMessage(msg);
+    auto* viewArea = m_3dView ? m_3dView->parentWidget()->parentWidget() : nullptr;
+    if (auto* lr = viewArea ? viewArea->findChild<QWidget*>("calibLrBar") : nullptr)
+        if (auto* sl = lr->findChild<ArrowSlider*>())
+            sl->setValue(static_cast<int>(std::lround(50.0 + std::clamp(s.dYawDeg, -20.0, 20.0) * 2.5)));
+    if (auto* fb = viewArea ? viewArea->findChild<QWidget*>("calibFbBar") : nullptr)
+        if (auto* sl = fb->findChild<ArrowSlider*>())
+            sl->setValue(static_cast<int>(std::lround(50.0 + std::clamp(s.dPitchDeg, -20.0, 20.0) * 2.5)));
 }
 
 // P0-3 编辑门禁唯一事实源：经 AppContext::canEnterEditSession()（SM==S2 或暂停
@@ -1036,6 +1103,9 @@ bool MainWindow::ensureEditAllowed() {
 
 void MainWindow::onScanClicked()
 {
+    // 261128 客户端标定会话若在进行：切到扫描即收口（停喂帧＋灯灭停采；已采数据保留）
+    if (m_clientCalibTimer) m_clientCalibTimer->stop();
+    if (m_appCtx && m_appCtx->clientCalibRunning()) m_appCtx->stopClientCalibration();
     // 切换回默认界面：隐藏标定板和彩条，恢复相机
     if (m_calibBoard2D) m_calibBoard2D->hide();
     // 隐藏左右、前后彩条

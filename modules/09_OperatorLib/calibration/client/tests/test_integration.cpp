@@ -6,6 +6,7 @@
 // 报错返回非零（原版恒返 0＝假绿）。
 #include <calibration/client/client_calib_types.h>
 #include <calibration/client/board_numbering.h>
+#include <calibration/client/board_config.h>
 #include <calibration/client/station_gate.h>
 #include <opencv2/imgcodecs.hpp>
 #include <opencv2/imgproc.hpp>   // cv::circle
@@ -114,6 +115,39 @@ int main() {
     for (int i = 0; i < 5; ++i) triggered = acc.feed(gr);
     std::printf("StationAcceptor: triggered=%d (expected=1)\n", triggered);
     if (!triggered) { std::printf("[FAIL] 5 帧达标未触发\n"); ++failures; }
+
+    // 8. 新标准板（261128 沙盒同步）：config/client_board.json 装载器＋合成帧编号＋门控
+    //    ——按钮流程依赖的正是这条路径（旧板手工构造覆盖不到装载器/网格外锚/缺孔）
+    {
+        const std::string boardPath = locateRepoFile("config/client_board.json");
+        if (boardPath.empty()) {
+            std::printf("[FAIL] 未找到 config/client_board.json\n"); ++failures;
+        } else {
+            try {
+                const auto bc = scal::loadClientBoard(boardPath);
+                std::printf("\n新标准板: %dx%d @%.0f/%.0fmm 锚=%d 缺孔=%zu\n",
+                            bc.spec.cols, bc.spec.rows, bc.spec.pitchX(), bc.spec.pitchY(),
+                            bc.spec.anchorCount(), bc.spec.missingDots.size());
+                if (bc.spec.cols != 6 || bc.spec.rows != 7 || bc.spec.anchorCount() != 4) {
+                    std::printf("[FAIL] 新标准板参数不符（期望 6x7 四锚）\n"); ++failures;
+                }
+                cv::Mat img2 = cv::Mat::zeros(1400, 1688, CV_8UC1);
+                const auto draw = [&](const cv::Point2d& b, double radMm) {
+                    const int u = (int)(K.fx * b.x / z + K.cx), v = (int)(K.fy * b.y / z + K.cy);
+                    cv::circle(img2, cv::Point(u, v), (int)(radMm * K.fx / z), cv::Scalar(200), -1);
+                };
+                for (int rr = 0; rr < bc.spec.rows; ++rr)
+                    for (int cc = 0; cc < bc.spec.cols; ++cc)
+                        if (!bc.spec.isBig(cc, rr)) draw(bc.spec.dotAt(cc, rr), bc.spec.dotRadiusMm);
+                for (const auto& a : bc.spec.anchorsMm()) draw(a, bc.spec.bigDotRadiusMm);
+                const auto nr2 = scal::numberBoard(img2, bc.spec);
+                std::printf("新标准板 numberBoard: success=%d msg=%s\n", nr2.success, nr2.message.c_str());
+                if (!nr2.success) ++failures;
+            } catch (const std::exception& e) {
+                std::printf("[FAIL] loadClientBoard 异常: %s\n", e.what()); ++failures;
+            }
+        }
+    }
 
     if (failures == 0) {
         std::printf("\n=== 集成验证通过 ===\n");

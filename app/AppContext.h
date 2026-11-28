@@ -11,6 +11,7 @@
 #include "base/EventBus.h"   // EventBus::SubscriberId（故障桥订阅句柄）
 // 261123 客户端标定（ClientPoseResult 值类型——setClientCalibPoseCallback 签名用）
 #include <calibration/client/client_calib_adapter.h>
+#include <calibration/client/client_capture_session.h>   // 261128 客户端标定采集会话（09）
 #include <atomic>
 #include <chrono>
 #include <memory>
@@ -118,20 +119,34 @@ public:
     Scanner::Result startPostProcessSession(const std::string& outputPath,
                                             uint32_t skipStages = 0);
 
-    // —— 261123 客户端标定会话（09 ClientCalibAdapter 驱动）——
-    /// 启动客户端标定：加载配置 → 启动灯序＋帧流 → 相位 0 标记帧路由到
-    /// CalibrationWorkflow::processClientFrame（3/5 滑窗站确认，集齐自动收口）
+    // —— 261128 客户端标定会话 v2（沙盒验证链同步主仓）：09 ClientCalibAdapter 装载
+    //    板/站位/内参 → 09 ClientCaptureSession（门控→3/5 滑窗截获→帧组后台落盘＋
+    //    manifest）→ 08 帧流（预览＋会话喂帧）→ 08 标定灯序（两帧制自动循环）——
+    /// UI 线程轮询的状态快照（线程安全；logs 取走即清）
+    struct ClientCalibSnapshot {
+        bool running = false;             // 会话进行中
+        bool done = false;                // 全部站位采集完成
+        int station = 0;                  // 当前站（1 起；完成时＝总站数）
+        int total = 0;                    // 总站数
+        int captured = 0;                 // 已落账站数（帧组已移交后台落盘）
+        bool gateOk = false;              // 最近一帧门控是否识别成功
+        double dDistMm = 0.0, dYawDeg = 0.0, dPitchDeg = 0.0;
+        bool inTol = false;               // 单判据达标（±8°/±15mm）
+        std::string distHint, yawHint, pitchHint;   // 中文动作引导
+        std::vector<std::string> logs;    // 自上次取走后的新日志行
+        std::string outDir;               // 会话输出目录（capture.json＋station_XX/）
+        uint64_t frames = 0;              // 帧流计数（判帧流是否已停）
+    };
+    /// 启动客户端标定会话：装载 config/client_{board,stations,intrinsics}.json → 建采集
+    /// 会话（输出 calib_sessions/capture_<时间戳>）→ 挂帧流（预览＋会话喂帧）→ 灯序
+    /// 自动循环（两帧制）。失败返回原因（配置缺失/设备未就绪/未授权）
     Scanner::Result startClientCalibration();
-    /// 停止客户端标定（灯灭/停帧流/工作流 stop）
+    /// 停止客户端标定会话（停喂帧＋灯灭停采；已采帧组落盘保留，后台写完为止）
     Scanner::Result stopClientCalibration();
-    /// 客户端标定是否全部完成
-    bool clientCalibrationDone() const;
-    /// 客户端标定当前站/总站（UI 显示）
-    int clientCalibCurrentStation() const;
-    int clientCalibTotalStations() const;
-    /// 门控读数回调（UI 三表盘显示——相机 SDK 线程，订阅方自行切线程）
-    void setClientCalibPoseCallback(
-        std::function<void(const Scanner::calibration::ClientPoseResult&)> cb);
+    /// 会话是否正在进行
+    bool clientCalibRunning() const { return clientSession_ != nullptr; }
+    /// UI 线程轮询的状态快照（QTimer 驱动；logs 取走即清）
+    ClientCalibSnapshot clientCalibSnapshot();
 
     // —— 就绪态（05 D2/D8，实施计划 P3）——
     /// 停止采集但**保活会话**：设备侧灭灯停采（stopCapture），管线 pause——
@@ -229,6 +244,16 @@ private:
     int cameraPreviewFps_ = 10;        // 相机装机口径（config/camera.json；缺省 10fps）
     std::unique_ptr<Scanner::workflow::CalibrationWorkflow> calibWf_;
     std::unique_ptr<Scanner::workflow::PostProcessWorkflow> postWf_;
+
+    // —— 261128 客户端标定会话（对象在此创建＝组合根；帧回调线程串行喂帧，UI 线程轮询快照）——
+    // 生命周期：start 建；stop 只停喂帧＋停采（会话对象保留到下次 start 或 closeAll——
+    // 在途帧回调经 clientCalibFeeding_ 旗标短路，不碰已释放对象）
+    std::unique_ptr<Scanner::calibration::ClientCaptureSession> clientSession_;
+    std::atomic<bool> clientCalibFeeding_{false};     // 帧回调是否向会话喂帧（stop 首先清零）
+    std::atomic<uint64_t> clientCalibFrameTick_{0};   // 帧流计数（UI 判帧流是否已停）
+    mutable std::mutex clientCalibMtx_;               // 快照互斥（帧回调线程写 / UI 线程读）
+    ClientCalibSnapshot clientCalibSnap_;             // 门控读数/进度累积
+    std::vector<std::string> clientCalibLogQueue_;    // 会话日志行（UI 取走即清）
 
     // 自检清单（ScannerWindow 线程回调与查询并发防护）
     struct SelfCheck {

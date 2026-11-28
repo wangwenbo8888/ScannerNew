@@ -238,6 +238,11 @@ public:
     /// 自动循环；再按 M 停）。armed 时 M 键启采分流进灯序而非常规模式掩码；
     /// startCapture(mode) 显式启采/扫描会话布防自动撤防
     void setCalibCaptureArmed(bool on);
+    /// 261128 标定灯序两帧制（客户端标定会话显式开启；缺省关＝旧行为逐帧不变）：
+    /// 每相位 2 帧——首帧为 settle（N10 刚落线、灯未稳）不投递不推进，次帧为数据帧。
+    /// 依据：50Hz 单帧制实测灯态晚于触发脉冲（沙盒 261122 真机实证：激光帧无激光、
+    /// p0 过渡帧 ~18% 失败）。须在 startCalibLightCycle 前设置；stop 后保持
+    void setCalibTwoFrameMode(bool on);
     /// P-1 全局态门禁注入（261002 按键域 §3.2.3）：注入「当前全局态允许按键吗」
     /// 谓词（false＝四类键全拦丢弃，逃生类不受影响）。⚠ 装配期调用（open 前，
     /// 与 setProtocolVersion 同约定——逻辑线程并发调用闭包有数据竞争）
@@ -400,6 +405,9 @@ private:
                                         // 写=相机帧回调推进/逻辑线程启停；帧打点用）
     std::atomic<bool> calibArmed_{false};   // 标定采集布防（校准设备入口置位；
                                             // M 键启采分流进灯序；扫描流程撤防）
+    std::atomic<bool> calibTwoFrame_{false};    // 261128 两帧制开关（app 线程写、帧回调线程读）
+    std::atomic<int> calibSubFrame_{0};         // 261128 两帧制子帧（1=下一帧是 settle 丢弃）：
+                                                // 帧=相机帧回调线程推进/逻辑线程启动时置 1
     std::atomic<bool> scanReady_{false};    // 261004 就绪凭据（app arm 置位/收尾·重置·
                                             // 装配失败清位；按键四功能口＋①防呆判据用）
     std::atomic<bool> voxelLockByScan_{false}; // 261004 分辨率锁定（设计 §3.3.3 ①补充）：

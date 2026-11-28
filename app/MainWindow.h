@@ -11,6 +11,8 @@
 #include <QStackedWidget>
 #include <QPaintEvent>
 #include <QMoveEvent>    // 261017 表盘跟随主窗移动（moveEvent 声明）
+#include <QElapsedTimer>   // 261128 客户端标定会话帧流停判
+#include <cstdint>
 #include <QSlider>
 #include <QSvgRenderer>
 
@@ -81,6 +83,9 @@ private slots:
     void onIntegrateTestClicked();
     void onReloadPointCloud();
     void onCalibDeviceClicked();
+    /// 261128 客户端标定会话 UI 轮询（250ms）：门控读数→状态栏引导＋左右/前后彩条；
+    /// 帧流停（M 键停采等）或全部站完成自动收口
+    void updateClientCalibUi();
     void onScanClicked();
     /// 单键扫描按钮态视觉：idx=2 标点/3 面片/4 精细/5 深孔（四键 2-5）；active=
     /// 红框"停止扫描"、false=复原。各键独立显示自己的会话态（活跃键记录
@@ -189,6 +194,11 @@ void startPostProcessUi(const QString& path);    // 261121 后处理统一 UI �
 
     QWidget *m_integrateTestDialog;
     CalibDialog *m_calibDialog;
+    // 261128 客户端标定会话（校准设备按钮→AppContext::startClientCalibration）
+    QTimer *m_clientCalibTimer = nullptr;
+    uint64_t m_clientCalibLastTick = 0;      // 上次轮询的帧流计数（判帧流是否已停）
+    QElapsedTimer m_clientCalibTickAt;       // 计数最近一次变化的时刻
+    bool m_clientCalibDoneHandled = false;   // 完成收口只做一次
     LEADSCANSeries *m_series = nullptr;
 
     // 系统信息面板

@@ -39,6 +39,8 @@
 #include "WorkflowContext.h"
 #include "ScanWorkflow.h"
 #include "CalibrationWorkflow.h"
+#include <cstdio>    // 261128 客户端标定会话目录时间戳
+#include <ctime>
 #include "PostProcessWorkflow.h"
 #include <spdlog/spdlog.h>
 
@@ -1228,67 +1230,173 @@ void AppContext::shutdown() {
     if (postWf_)    postWf_->stop();
     if (faultHandler_) faultHandler_->stop();
     if (deviceManager_) deviceManager_->close();   // 相机+MCU 收口（门面倒序关）
+    if (clientSession_) {                 // 261128 客户端标定会话收口：设备已关（无在途帧回调）
+        clientCalibFeeding_.store(false); // → 终版 manifest＋等后台落盘完成后释放
+        clientSession_->writeManifest();
+        clientSession_.reset();
+    }
     JMW_LOG_INFO("app-AppContext", "[AppContext] 全部组件已关闭");
 }
 
 // ============================================================================
-// 261123 客户端标定会话（09 ClientCalibAdapter 驱动）
-// 编排：AppContext 组合根——灯序/帧流从 08，算法从 09，状态管理在 01。
-// 帧路由：StereoFrame.lightPhase==0（补光标记帧）→ processClientFrame
+// 261128 客户端标定会话 v2（沙盒验证链同步主仓）
+// 编排（AppContext 组合根）：09 ClientCalibAdapter 装载板/站位/内参 → 09
+// ClientCaptureSession（门控→3/5 滑窗截获→帧组后台落盘＋manifest）→ 08 帧流
+// （预览链＋会话喂帧）→ 08 标定灯序（两帧制：每相位首帧 settle 丢弃）。
+// 线程：会话 feed 在相机帧回调线程串行执行（契约：单帧流串行喂入）；门控读数/日志
+// 经互斥快照累积，UI 线程以 QTimer 轮询 clientCalibSnapshot()。
+// 会话输出：<工作目录>/calib_sessions/capture_<时间戳>/{capture.json, station_XX/}
 // ============================================================================
+namespace {
+std::string clientCalibStamp() {   // yyyyMMdd_HHmmss
+    const std::time_t t = std::chrono::system_clock::to_time_t(std::chrono::system_clock::now());
+    std::tm tm{};
+    localtime_s(&tm, &t);
+    char b[32];
+    std::snprintf(b, sizeof(b), "%04d%02d%02d_%02d%02d%02d", tm.tm_year + 1900, tm.tm_mon + 1,
+                  tm.tm_mday, tm.tm_hour, tm.tm_min, tm.tm_sec);
+    return b;
+}
+} // namespace
+
 Scanner::Result AppContext::startClientCalibration() {
-    if (!calibWf_) return Scanner::Result::fail("标定工作流未装配");
-    if (!deviceManager_) return Scanner::Result::fail("设备管理器未装配");
+    auto* dm = deviceManager_.get();
+    if (!dm || !dm->isDeviceReady())
+        return Scanner::Result::fail("设备未就绪——请等待自检完成（相机/串口）");
+    if (!licensePassed())
+        return Scanner::Result::fail("软件未授权——请重启软件输入验证码后重试");
+    if (clientCalibFeeding_.load())
+        return Scanner::Result::fail("客户端标定会话已在进行");
+    // 上一会话对象若仍在（停采后延迟释放）：此刻未喂帧，释放安全
+    clientSession_.reset();
 
-    // 01 客户端模式初始化（加载板/站位/内参配置）
-    auto r = calibWf_->startClientMode(
-        "config/client_board.json",
-        "config/client_stations.json",
-        "config/calibration.json");
-    if (!r.success) return r;
-
-    // 08 灯序启动（六态：补光→T→V→D→C→E 循环）
-    deviceManager_->startCalibLightCycle();
-
-    // 08 帧流启动（相机 SDK 线程回调 → 相位 0 标记帧路由到客户端标定）
-    deviceManager_->startFrameStream([this](const Scanner::hal::StereoFrame& f) {
-        if (f.lightPhase != 0) return;             // 只处理补光标记帧
-        if (!calibWf_ || !calibWf_->clientModeDone()) {
-            calibWf_->processClientFrame(f.leftGray);
+    // 1) 配置（新标准板 / JSON 站位表 v4 / 实机内参——沙盒真机验证口径）
+    const std::string boardJson = "config/client_board.json";
+    const std::string stationsSpec = "file:config/client_stations.json";
+    const std::string intrJson = "config/client_intrinsics.json";
+    Scanner::calibration::ClientCalibAdapter adapter;
+    if (!adapter.loadConfig(boardJson, stationsSpec, intrJson)) {
+        JMW_LOG_WARN("app-AppContext", "[ClientCalib] 配置加载失败: {} / {} / {}",
+                     boardJson, stationsSpec, intrJson);
+        return Scanner::Result::fail("客户端标定配置加载失败（config/client_board.json / "
+                                     "client_stations.json / client_intrinsics.json）");
+    }
+    // 2) 采集会话
+    Scanner::calibration::ClientCaptureSessionConfig cfg;
+    const auto& ac = adapter.config();
+    cfg.stations = ac.stations;
+    cfg.spec = ac.spec;
+    cfg.K0 = ac.rig.camL;
+    cfg.K0R = ac.rig.camR;
+    cfg.hasK0R = true;
+    cfg.rect = ac.rect;
+    cfg.phaseCount = 5;                 // 08 标定灯序五态：补光/左斜/右斜/精细/深孔
+    cfg.acceptorNeed = 3;               // 3/5 滑窗截获
+    cfg.outDir = "calib_sessions/capture_" + clientCalibStamp();
+    cfg.info.mode = "live";
+    cfg.info.device = "LeadScannerK2";
+    cfg.info.stationsKind = stationsSpec;
+    cfg.info.boardJson = boardJson;
+    cfg.info.intrinsicsJson = intrJson;
+    cfg.info.skippedNotes = ac.stationNotes;
+    try {
+        clientSession_ = std::make_unique<Scanner::calibration::ClientCaptureSession>(cfg);
+    } catch (const std::exception& e) {
+        return Scanner::Result::fail(std::string("客户端标定会话创建失败：") + e.what());
+    }
+    auto* session = clientSession_.get();
+    {
+        std::lock_guard<std::mutex> lock(clientCalibMtx_);
+        clientCalibSnap_ = ClientCalibSnapshot{};
+        clientCalibLogQueue_.clear();
+        clientCalibSnap_.running = true;
+        clientCalibSnap_.total = session->totalStations();
+        clientCalibSnap_.station = session->stationIndex() + 1;
+        clientCalibSnap_.outDir = cfg.outDir;
+    }
+    clientCalibFrameTick_.store(0, std::memory_order_relaxed);
+    session->onGate = [this, session](const scal::GateReading& g) {
+        std::lock_guard<std::mutex> lock(clientCalibMtx_);
+        auto& s = clientCalibSnap_;
+        s.station = session->stationIndex() + 1;
+        s.captured = session->capturedCount();
+        s.gateOk = g.ok;
+        s.dDistMm = g.dDistMm; s.dYawDeg = g.dYawDeg; s.dPitchDeg = g.dPitchDeg;
+        s.inTol = g.inTol;
+        s.distHint = g.distHint; s.yawHint = g.yawHint; s.pitchHint = g.pitchHint;
+    };
+    session->onLog = [this](const std::string& line) {
+        {
+            std::lock_guard<std::mutex> lock(clientCalibMtx_);
+            clientCalibLogQueue_.push_back(line);
+        }
+        JMW_LOG_INFO("app-ClientCalib", "{}", line);
+    };
+    session->onStationCaptured = [this, session](int) {
+        std::lock_guard<std::mutex> lock(clientCalibMtx_);
+        clientCalibSnap_.captured = session->capturedCount();
+        clientCalibSnap_.station = session->stationIndex() + 1;
+    };
+    session->onSummary = [this](const std::string&) {
+        std::lock_guard<std::mutex> lock(clientCalibMtx_);
+        clientCalibSnap_.done = true;
+    };
+    // 3) 帧流（单槽：后注册生效）：预览链＋会话喂帧
+    clientCalibFeeding_.store(true, std::memory_order_release);
+    const auto rStream = dm->startFrameStream([this](const Scanner::hal::StereoFrame& frame) {
+        clientCalibFrameTick_.fetch_add(1, std::memory_order_relaxed);
+        if (frameBuffer_) {                    // 预览链：06 FrameBuffer（同 armCalibCapture）
+            Scanner::data::FrameData fd;
+            fd.frameId = frame.frameId;
+            fd.timestamp = frame.timestamp;
+            fd.leftGray = frame.leftGray;
+            fd.rightGray = frame.rightGray;
+            fd.lightPhase = frame.lightPhase;
+            frameBuffer_->pushFrame(fd);
+        }
+        if (!clientCalibFeeding_.load(std::memory_order_acquire)) return;
+        if (Scanner::calibration::ClientCaptureSession* s = clientSession_.get()) {
+            Scanner::calibration::ClientCaptureFrame fr;   // 帧 Mat 为 08 clone 出的独占副本——共享零拷贝
+            fr.leftGray = frame.leftGray;
+            fr.rightGray = frame.rightGray;
+            fr.tempC = frame.tempC;
+            s->feed(fr, frame.lightPhase);
         }
     });
-
-    JMW_LOG_INFO("app-AppContext",
-        "[ClientCalib] 客户端标定会话启动: {}/{} 站",
-        calibWf_->clientCurrentStation(), calibWf_->clientTotalStations());
-    return Scanner::Result::ok();
+    if (!rStream.success) {
+        clientCalibFeeding_.store(false);
+        clientSession_.reset();
+        std::lock_guard<std::mutex> lock(clientCalibMtx_);
+        clientCalibSnap_.running = false;
+        return Scanner::Result::fail("客户端标定帧流挂接失败: " + rStream.message);
+    }
+    // 4) 灯序（两帧制；08 内顺序铁律：相机先布防→再发 N10）
+    dm->setCalibTwoFrameMode(true);
+    dm->startCalibLightCycle();
+    JMW_LOG_INFO("app-AppContext", "[ClientCalib] 客户端标定会话启动: {} 站 → {}",
+                 session->totalStations(), cfg.outDir);
+    return Scanner::Result::ok("客户端标定已启动——灯序自动循环，按引导逐站对准标定板");
 }
 
 Scanner::Result AppContext::stopClientCalibration() {
+    clientCalibFeeding_.store(false, std::memory_order_release);   // 先停喂帧（在途回调此后只走预览）
     if (deviceManager_) {
-        deviceManager_->lightsAllOff();
-        deviceManager_->stopCapture();
+        deviceManager_->stopCapture();        // N11 H0 收口灭灯＋标定灯序退出
     }
-    if (calibWf_) calibWf_->stop();
-    JMW_LOG_INFO("app-AppContext", "[ClientCalib] 客户端标定会话停止");
+    {
+        std::lock_guard<std::mutex> lock(clientCalibMtx_);
+        clientCalibSnap_.running = false;
+    }
+    JMW_LOG_INFO("app-AppContext", "[ClientCalib] 客户端标定会话停止（已采数据保留）");
     return Scanner::Result::ok();
 }
 
-bool AppContext::clientCalibrationDone() const {
-    return calibWf_ && calibWf_->clientModeDone();
-}
-
-int AppContext::clientCalibCurrentStation() const {
-    return calibWf_ ? calibWf_->clientCurrentStation() : -1;
-}
-
-int AppContext::clientCalibTotalStations() const {
-    return calibWf_ ? calibWf_->clientTotalStations() : 0;
-}
-
-void AppContext::setClientCalibPoseCallback(
-    std::function<void(const Scanner::calibration::ClientPoseResult&)> cb) {
-    if (calibWf_) calibWf_->setClientPoseCallback(std::move(cb));
+AppContext::ClientCalibSnapshot AppContext::clientCalibSnapshot() {
+    std::lock_guard<std::mutex> lock(clientCalibMtx_);
+    ClientCalibSnapshot s = clientCalibSnap_;
+    s.logs.swap(clientCalibLogQueue_);        // 取走即清
+    s.frames = clientCalibFrameTick_.load(std::memory_order_relaxed);
+    return s;
 }
 
 // ============================================================================

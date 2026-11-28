@@ -25,6 +25,8 @@
 - 三元组契约（Params/Result/Operator＋pImpl＋Stream&）：达成｜目录根 README.md＝契约速览（算子规范 v1.9）；Params validate/toJson/fromJson＋Operator 四口＋pImpl 禁拷贝＋QualityFlag 随 Result 不抛业务异常
 - global_optim 不入三元组为独立组件：达成｜global_ba_cpu 为准三元组（无 Warmup）；gba_dataset_runner 独立 exe 不入库（BUILD_GLOBAL_OPTIM 门控）
 
+- calibration/client 客户端标定算法（非算子目录，261123 落地；261128 沙盒同步）：达成｜board_numbering（四锚泛化：格位锚＋网格外锚、双间距、缺孔）＋board_config（client_board.json 装载器，逐字段校验）＋station_gate（PnP IPPE 双解时间锚点消歧、单判据 ±8°/±15mm、视界检查、JSON 站位表）＋client_calib_adapter（配置装载＋门控确认＋配置快照 config()）＋**client_capture_session**（采集编排核心：门控→3/5 滑窗截获→帧组零拷贝移交后台落盘＋manifest；帧形状 ClientCaptureFrame 由 app 转填）——与沙盒算法逐字一致，仅 include/命名空间适配
+
 ## 3. 问题与方法
 
 - 〔待定〕问题：GBA 真机降级根因未查（迭代=0 初值兜底，疑观测帧/先验点条件不满足）｜方法：真机排查根因｜提出 261102｜解决 —
@@ -33,6 +35,8 @@
 - 〔待定〕问题：闲置算子 9 个去留未裁定｜方法：endpoint/pose_optimize/virtual_camera/epipolar_intersect/edge_match/point_reconstruct/normal_cuda/epipolar_pair/laser_match_scan v1 逐个裁定｜提出 261102｜解决 —
 
 ## 4. 日志
+
+- 261128｜客户端标定会话接入「校准设备」按钮（沙盒验证链同步主仓）（09 侧）：calibration/client 七文件同步沙盒真机验证版（新标准板/PnP 消歧/单判据容差），client_calib_types.h 换新 BoardSpec（双间距/bigDotMm/anchorsMm）＋GateReading 引导字段；公共头变更→契约指纹变（依赖方须成套重编）｜验证：全量构建绿（14:49 OperatorLib/DeviceManager/PipelineManager/LeadScannerK2 全部重链接，产物含新符号）＋09 `test_integration` 通过（旧板合成帧；**新增**新标准板段：`client_board.json` 装载→6×7＠35/45、4 锚、3 缺孔→合成帧编号成功）；全量 ctest 未跑（build 目录与摄影测量工作流共用——合入前建议人工跑一次全量回归）；真机未验（AI 纪律）｜人工指令·AI 实施｜规范 §2.3
 
 - 261117｜fullgpu_optimize 迁出 TEST/ → 根级 sandbox/（同事窗口确认后执行）：git mv 1065 件保历史，date_in 4.94GB 随迁；随改两处路径（沙盒 CMake JMW_ROOT ../../../..→../..；本文件 SCR_SOURCE_DIR→${CMAKE_SOURCE_DIR}/sandbox/fullgpu_optimize）＋根 .gitignore 负向豁免（sandbox/*＋!sandbox/fullgpu_optimize/）——验证：v3_split 真数据用例执行非 SKIP＋沙盒新构建目录 configure 通过＋git 状态干净；TEST/ 仍存 speed_optimize（冻结），本模块沙箱条款继续适用｜人工触发·AI 代笔｜规范 §2.3
 - 261117｜W1 指纹窗三笔落地（fb3c9b3/81600b9/c200303）：PJC 整体升级 fc 版（20.1→5.0s 战役全套＋JMW_PJC_ANALYTIC 回退开关，15→29 用例）＋CMTT 非对称档位（装机 10 档表再生能力恢复＋2 新用例）＋cmtt_cuda/curve_map_cuda 引入（OpenMP 启用＋vcomp140 交付补丁＋-fmad=false 红线）；新算子目录两件套已建；全量 110/111 零回归（唯一红＝steger_fast 计时门假红：隔离重跑 1.66ms<3ms 门，fc 文档同款在案）｜人工触发·AI 代笔｜规范 §2.3

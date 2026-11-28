@@ -721,6 +721,7 @@ void DeviceManager::startCalibLightCycleOnLogic() {
     // 顺序铁律（同 startCaptureOnLogic）：相机先布防等触发→再发 N10——防
     // 左右相机布防间隙抢脉冲致帧号错位（2026-09-06 根因修正同款）
     startStreamIfReady();
+    calibSubFrame_.store(1, std::memory_order_relaxed);   // 261128 两帧制：启动首帧＝settle
     calibPhase_.store(0, std::memory_order_relaxed);
     mcu_->setCaptureParams(calibPhaseParams(*params_, 0),
         [this](bool ok, const std::string& p) {
@@ -749,6 +750,13 @@ void DeviceManager::setCalibCaptureArmed(bool on) {
     calibArmed_.store(on, std::memory_order_relaxed);
     JMW_LOG_INFO("08-DeviceManager",
         "[DeviceManager] 标定采集布防={}（M 键启采将走五态灯序自动循环）", on);
+}
+
+// 261128 标定灯序两帧制开关（客户端标定会话用；缺省关）。atomic 直写——同
+// setCalibCaptureArmed 先例：帧回调线程只读，无逻辑线程零件参与
+void DeviceManager::setCalibTwoFrameMode(bool on) {
+    calibTwoFrame_.store(on, std::memory_order_relaxed);
+    JMW_LOG_INFO("08-DeviceManager", "[DeviceManager] 标定灯序两帧制={}", on);
 }
 
 // 261004 矩阵对齐·就绪凭据（设计 §3.2.5 规则 9）：app arm 成功置位、收尾/重置/
@@ -1531,6 +1539,14 @@ Result DeviceManager::startFrameStream(hal::FrameCallback cb) {
                 out.tempTs = tf.ts;
             }
             int phase = calibPhase_.load(std::memory_order_relaxed);
+            if (phase >= 0 && calibTwoFrame_.load(std::memory_order_relaxed)) {
+                // 261128 两帧制（客户端标定会话开启）：每相位首帧＝settle（N10 刚落线、
+                // 灯未稳）——不投递、不推进；次帧为数据帧。50Hz 单帧制实测切灯落线晚于
+                // 下一触发脉冲致帧-灯型错位（沙盒 261122 真机实证）
+                if (calibSubFrame_.exchange(0, std::memory_order_relaxed) == 1)
+                    return;
+                calibSubFrame_.store(1, std::memory_order_relaxed);   // 下一相位首帧为 settle
+            }
             if (phase >= 0) {
                 out.lightPhase = phase;
                 const int next = (phase + 1) % 5;
