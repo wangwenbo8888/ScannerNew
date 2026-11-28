@@ -145,6 +145,7 @@ void ClientCaptureSession::feed(const ClientCaptureFrame& f, int lightPhase) {
                 }
             }
             if (onGate) onGate(g);
+            if (onMarker) onMarker(f, g);   // 261128 UI 实时显示：标记帧＋检测点
             if (acceptor_.feed(g)) {
                 slots_[0] = f;
                 have_ = {};

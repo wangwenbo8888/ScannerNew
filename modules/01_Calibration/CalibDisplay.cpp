@@ -29,6 +29,9 @@
 
 #include <QPainter>
 #include <QPainterPath>
+#include <QPointF>
+#include <QRectF>
+#include <algorithm>   // 261128 实时面板 std::min/max（NOMINMAX 已于文件头定义）
 
 #include <cmath>
 #include <cstdio>
@@ -410,7 +413,7 @@ osg::Group* buildCalibScene(const std::string& stlPath)
 }
 
 // ============================================================================
-// CalibBoard2D — Qt 2D 标定板控件
+// CalibBoard2D — 客户端标定实时面板（261128 扩展；未激活时画原静态示意图）
 // ============================================================================
 CalibBoard2D::CalibBoard2D(QWidget* parent) : QWidget(parent)
 {
@@ -418,30 +421,52 @@ CalibBoard2D::CalibBoard2D(QWidget* parent) : QWidget(parent)
     QPalette pal = palette();
     pal.setColor(QPalette::Window, Qt::white);
     setPalette(pal);
+    setMinimumWidth(380);
 }
 
-void CalibBoard2D::paintEvent(QPaintEvent*)
+void CalibBoard2D::setLiveFrame(const QImage& frame, const std::vector<QPointF>& dots,
+                                const std::vector<int>& anchorIdx, bool numberingOk)
 {
-    QPainter p(this);
-    p.setRenderHint(QPainter::Antialiasing);
+    frame_ = frame;
+    dots_ = dots;
+    anchor_ = anchorIdx;
+    numberingOk_ = numberingOk;
+    update();
+}
 
-    int w = width();
-    int h = height();
+void CalibBoard2D::setLiveText(const QString& title, const QString& target, const QString& hint)
+{
+    title_ = title;
+    target_ = target;
+    hint_ = hint;
+    update();
+}
 
-    // 白色底板
-    p.fillRect(rect(), QColor(245, 245, 245));
+void CalibBoard2D::setLiveReadings(const QString& distText, bool distOk,
+                                   const QString& yawText, bool yawOk,
+                                   const QString& pitchText, bool pitchOk)
+{
+    distText_ = distText; distOk_ = distOk;
+    yawText_ = yawText;   yawOk_ = yawOk;
+    pitchText_ = pitchText; pitchOk_ = pitchOk;
+    update();
+}
 
-    // 标定板区域（居中，留边距）
+// 原静态示意图（旧五态循环采集流程回退时保持原样）
+static void paintStaticBoard(QPainter& p, const QRect& r)
+{
+    const int w = r.width();
+    const int h = r.height();
+    p.fillRect(r, QColor(245, 245, 245));
+
     int margin = 40;
     int boardX = margin;
     int boardY = margin;
     int boardW = w - 2 * margin;
     int boardH = h - 2 * margin;
 
-    // 白色板面
     p.fillRect(boardX, boardY, boardW, boardH, Qt::white);
 
-    // 网格线
     int cols = 7, rows = 6;
     p.setPen(QPen(QColor(200, 200, 200), 1));
     for (int i = 0; i <= cols; ++i) {
@@ -453,7 +478,6 @@ void CalibBoard2D::paintEvent(QPaintEvent*)
         p.drawLine(boardX, y, boardX + boardW, y);
     }
 
-    // 标志点（红色圆点 + 编号）
     int markerCols = 6, markerRows = 7;
     float xMargin = boardW * 0.08f;
     float yMargin = boardH * 0.08f;
@@ -464,25 +488,126 @@ void CalibBoard2D::paintEvent(QPaintEvent*)
     p.setFont(QFont("Arial", 7));
     int idx = 0;
     for (int c = 0; c < markerCols; ++c) {
-        for (int r = 0; r < markerRows; ++r) {
+        for (int rr = 0; rr < markerRows; ++rr) {
             float cx = boardX + xMargin + c * xStep;
-            float cy = boardY + yMargin + r * yStep;
+            float cy = boardY + yMargin + rr * yStep;
 
-            // 圆点
             p.setBrush(QBrush(QColor(200, 50, 50)));
             p.setPen(Qt::NoPen);
             p.drawEllipse(QPointF(cx, cy), radius, radius);
 
-            // 编号
             p.setPen(QPen(Qt::white));
             p.drawText(QRectF(cx - 10, cy - 8, 20, 16), Qt::AlignCenter, QString::number(idx++));
         }
     }
 
-    // 边框
     p.setPen(QPen(QColor(100, 100, 100), 2));
     p.setBrush(Qt::NoBrush);
     p.drawRect(boardX, boardY, boardW, boardH);
+}
+
+// 一行读数（达标绿✓／未达标红✗）
+static int readingWidth(QPainter& p, const QString& text)
+{
+    return p.fontMetrics().boundingRect(text + QStringLiteral("  ✓ ")).width();
+}
+
+static void drawReading(QPainter& p, double x, double y, const QString& text, bool ok)
+{
+    p.setPen(QPen(ok ? QColor(0x2d, 0x8a, 0x2d) : QColor(0xd0, 0x50, 0x3a)));
+    p.drawText(QRectF(x, y, 2000.0, 24.0), Qt::AlignLeft | Qt::AlignVCenter,
+               text + (ok ? QStringLiteral("  ✓") : QStringLiteral("  ✗")));
+}
+
+void CalibBoard2D::paintEvent(QPaintEvent*)
+{
+    QPainter p(this);
+    p.setRenderHint(QPainter::Antialiasing);
+    p.setRenderHint(QPainter::SmoothPixmapTransform);
+    if (!live_) {
+        paintStaticBoard(p, rect());
+        return;
+    }
+
+    const int w = width();
+    const int h = height();
+    p.fillRect(rect(), QColor(250, 250, 250));
+    const int m = 10;
+    int y = m;
+    auto line = [&](const QString& text, int px, bool bold, const QColor& color, int height) {
+        if (text.isEmpty()) return;
+        p.setPen(QPen(color));
+        QFont f = font();
+        f.setPixelSize(px);
+        f.setBold(bold);
+        p.setFont(f);
+        p.drawText(QRectF(m, y, w - 2 * m, height), Qt::AlignLeft | Qt::AlignVCenter, text);
+        y += height;
+    };
+    line(title_, 21, true, QColor(30, 30, 30), 32);       // 客户端标定  第 7/25 个姿态（已采 6）
+    line(target_, 15, false, QColor(90, 90, 90), 24);     // 目标：距离 400mm · 倾斜 12° · 方位 45°
+    line(hint_, 16, true, QColor(0, 102, 255), 26);       // 换位：抬高 8cm，俯视板心
+
+    // 三项读数：宽则并排、窄则竖排——逐项达标着色
+    {
+        QFont f = font();
+        f.setPixelSize(16);
+        f.setBold(true);
+        p.setFont(f);
+        const int wD = readingWidth(p, distText_), wY = readingWidth(p, yawText_), wP = readingWidth(p, pitchText_);
+        const double gap = 22.0;
+        if (m + wD + gap + wY + gap + wP <= w - m) {
+            drawReading(p, m, y, distText_, distOk_);
+            drawReading(p, m + wD + gap, y, yawText_, yawOk_);
+            drawReading(p, m + wD + gap + wY + gap, y, pitchText_, pitchOk_);
+            y += 28;
+        } else {
+            drawReading(p, m, y, distText_, distOk_);   y += 24;
+            drawReading(p, m, y, yawText_, yawOk_);     y += 24;
+            drawReading(p, m, y, pitchText_, pitchOk_); y += 24;
+        }
+    }
+
+    // 标记帧实时画面（等比缩放居中）＋编号成功的点
+    const QRectF viewRect(m, y + 4, w - 2 * m, std::max(60.0, double(h - y - 4 - m)));
+    p.setPen(QPen(QColor(170, 170, 170), 1));
+    p.setBrush(QBrush(QColor(235, 235, 235)));
+    p.drawRect(viewRect);
+    auto centerText = [&](const QString& text) {
+        p.setPen(QPen(QColor(110, 110, 110)));
+        QFont f = font();
+        f.setPixelSize(15);
+        p.setFont(f);
+        p.drawText(viewRect, Qt::AlignCenter, text);
+    };
+    if (frame_.isNull()) {
+        centerText(QStringLiteral("等待相机画面…"));
+        return;
+    }
+    const double sc = std::min(viewRect.width() / frame_.width(),
+                               viewRect.height() / frame_.height());
+    const double fw = frame_.width() * sc, fh = frame_.height() * sc;
+    const double ox = viewRect.x() + (viewRect.width() - fw) / 2.0;
+    const double oy = viewRect.y() + (viewRect.height() - fh) / 2.0;
+    p.drawImage(QRectF(ox, oy, fw, fh), frame_);
+    const QColor dotColor = numberingOk_ ? QColor(0x2d, 0x8a, 0x2d) : QColor(230, 150, 0);
+    p.setBrush(Qt::NoBrush);
+    for (size_t i = 0; i < dots_.size(); ++i) {
+        const QPointF c(ox + dots_[i].x() * sc, oy + dots_[i].y() * sc);
+        const bool anchor = (i < anchor_.size() && anchor_[i] >= 0);
+        p.setPen(QPen(dotColor, anchor ? 3 : 2));
+        p.drawEllipse(c, anchor ? 9.0 : 5.0, anchor ? 9.0 : 5.0);
+    }
+    if (!numberingOk_) {
+        const QRectF strip(ox, oy + fh - 34.0, fw, 34.0);
+        p.fillRect(strip, QColor(200, 50, 40, 215));
+        p.setPen(QPen(Qt::white));
+        QFont f = font();
+        f.setPixelSize(16);
+        f.setBold(true);
+        p.setFont(f);
+        p.drawText(strip, Qt::AlignCenter, QStringLiteral("未识别到标定板——对准板心"));
+    }
 }
 
 } // namespace calib_display

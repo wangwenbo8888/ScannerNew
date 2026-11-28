@@ -215,6 +215,9 @@ public:
 
     // —— UI/测试钩子（首帧前装好；回调在 feed 调用线程执行——GUI 侧即 UI 线程） ——
     std::function<void(const scal::GateReading&)> onGate;      // Guiding 态每个相位0帧
+    // 261128 标记帧回调（UI 实时显示用）：每个通过过渡帧甄别的相位 0 帧（门控之后）
+    // ——参数＝该帧与门控读数（含检测点 dotCenters）。线程纪律同 onGate（feed 调用线程）
+    std::function<void(const ClientCaptureFrame& f, const scal::GateReading& g)> onMarker;
     std::function<void(int stationIdx)> onStationCaptured;     // 一站落盘完成
     std::function<void(const std::string&)> onSummary;         // 全部完成（含摘要文本）
     std::function<void(const std::string&)> onLog;             // 过程日志行

@@ -56,6 +56,7 @@
 #include <QFileDialog>
 #include <QStatusBar>
 #include <QProgressDialog>
+#include <QProgressBar>   // 261128 客户端标定姿态进度条（视图底部）
 #include <QGridLayout>     // 虚拟按键表盘（261002 临时测试机）
 #include <cstdio>
 #include <cstring>   // 261017 STL 三角面计数（二进制头 uint32 读取）
@@ -767,6 +768,29 @@ void MainWindow::onReloadPointCloud()
     m_3dView->loadTestDataFromPLY("D:/pointcloud_100M.ply", 30000000);
 }
 
+// 261128 换位提示文案（沙盒 gui_capture.cpp postureHint 同款）：按站位目标的倾斜/方位给出
+// 持机动作——az0=俯视（抬高）/az180=仰视（放低）/az90=右移+左转/az270=左移+右转
+static QString clientCalibPostureHint(double zMm, double tiltDeg, double azDeg)
+{
+    const double rad = CV_PI / 180.0;
+    if (tiltDeg < 1.0) return QStringLiteral("正对板，板心居中");
+    const double off = zMm * std::sin(tiltDeg * rad) / 10.0;   // cm
+    const double dy = off * std::cos(azDeg * rad);            // + 抬高
+    const double dx = off * std::sin(azDeg * rad);            // + 向右
+    QString s;
+    if (std::abs(dy) >= 3.0)
+        s += (dy > 0 ? QStringLiteral("抬高 ") : QStringLiteral("放低 ")) +
+             QString::number(std::abs(dy), 'f', 0) + QStringLiteral("cm，");
+    if (std::abs(dx) >= 3.0)
+        s += (dx > 0 ? QStringLiteral("右移 ") : QStringLiteral("左移 ")) +
+             QString::number(std::abs(dx), 'f', 0) + QStringLiteral("cm，");
+    if (std::abs(dy) >= std::abs(dx))
+        s += dy > 0 ? QStringLiteral("俯视板心") : QStringLiteral("仰视板心");
+    else
+        s += dx > 0 ? QStringLiteral("左转对板心") : QStringLiteral("右转对板心");
+    return s;
+}
+
 void MainWindow::onCalibDeviceClicked()
 {
     JMW_LOG_INFO("app-MainWindow", "[calib] 校准设备点击（v3 透明验证：材质 alpha=0.15＋双级混合）");
@@ -991,9 +1015,28 @@ void MainWindow::onCalibDeviceClicked()
                 fbLayout->addWidget(labelB);
                 hLayout->addWidget(fbWidget);
             }
+
+            // 261128 客户端标定姿态进度条：视图底部第四根条（左远近/上左右/右前后已占，
+            // 进度放下面——用户指令）。值＝已采站数，文本＝N / 总站 个姿态
+            if (vLayout) {
+                m_calibProgress = new QProgressBar();
+                m_calibProgress->setObjectName("calibProgress");
+                m_calibProgress->setRange(0, 25);
+                m_calibProgress->setValue(0);
+                m_calibProgress->setFormat(QStringLiteral("标定进度  %v / %m 个姿态"));
+                m_calibProgress->setFixedHeight(32);
+                m_calibProgress->setAlignment(Qt::AlignCenter);
+                m_calibProgress->setStyleSheet(
+                    "QProgressBar { border: 1px solid #bdbdbd; border-radius: 4px;"
+                    " text-align: center; font-size: 16px; font-weight: bold; color: #222;"
+                    " background: #f4f4f4; }"
+                    "QProgressBar::chunk { background: #2d8a2d; border-radius: 3px; }");
+                vLayout->addWidget(m_calibProgress);
+            }
         }
         // 每次进入标定都显示（第二次以后也能显示）
         m_calibBoard2D->show();
+        if (m_calibProgress) m_calibProgress->show();
         m_calibBoard2D->update();
         {
             auto* va = m_3dView ? m_3dView->parentWidget()->parentWidget() : nullptr;
@@ -1008,10 +1051,31 @@ void MainWindow::onCalibDeviceClicked()
     // 布防＝帧流接线＋标定布防（AppContext::armCalibCapture——不接帧流则相机
     // 不开流零帧，灯序停在补光态不循环）；M 键启采分流进五态灯序自动循环
     // 261128 客户端标定会话（沙盒验证链同步主仓）：点「校准设备」即启动——灯序自动
-    // 循环（两帧制），门控读数驱动彩条/状态栏引导，逐站截获帧组落盘到
-    // calib_sessions/。配置缺失等启动失败 → 回退旧五态循环采集布防（M 键开拍）
+    // 循环（两帧制）；门控读数驱动三根条（左远近/上左右/右前后）＋视图底部进度条＋
+    // 右侧实时面板（第 N 个姿态/目标/读数/标记帧与检测点）；逐站截获帧组落盘到
+    // calib_sessions/。启动失败（配置缺失等）→ 面板显示原因，回退旧五态循环采集布防
+    //（M 键开拍——虚拟按键表盘仅回退流程弹出：表盘贴主窗左缘会盖住导航栏）
     if (m_appCtx) {
         auto r = m_appCtx->startClientCalibration();
+        if (m_calibBoard2D) {
+            m_calibBoard2D->setLiveActive(true);
+            m_calibBoard2D->setLiveFrame(QImage(), {}, {}, false);
+            m_calibBoard2D->setLiveReadings(QString(), false, QString(), false, QString(), false);
+            if (r.success)
+                m_calibBoard2D->setLiveText(QStringLiteral("客户端标定已启动"), QString(),
+                                            QStringLiteral("等待相机画面…"));
+            else
+                m_calibBoard2D->setLiveText(
+                    QStringLiteral("客户端标定未能启动"), QString::fromStdString(r.message),
+                    QStringLiteral("已回退五态循环采集：按 M 键或表盘「启停」开始"));
+        }
+        if (m_calibProgress) {
+            m_calibProgress->setRange(0, 25);
+            m_calibProgress->setValue(0);
+            m_calibProgress->setFormat(r.success
+                ? QStringLiteral("标定进度  %v / %m 个姿态")
+                : QStringLiteral("标定进度  —（客户端标定未启动）"));
+        }
         if (r.success) {
             m_clientCalibDoneHandled = false;
             m_clientCalibLastTick = 0;
@@ -1023,21 +1087,23 @@ void MainWindow::onCalibDeviceClicked()
             }
             m_clientCalibTimer->start();
             statusBar()->showMessage(
-                QStringLiteral("客户端标定：灯序已自动循环——按状态栏引导逐站对准标定板"), 8000);
+                QStringLiteral("客户端标定：灯序已自动循环——按引导逐站对准标定板"), 8000);
         } else {
             JMW_LOG_WARN("app-MainWindow",
                 "[calib] 客户端标定会话启动失败，回退五态循环布防: {}", r.message);
             r = m_appCtx->armCalibCapture();
             statusBar()->showMessage(
                 QStringLiteral("客户端标定启动失败——已回退五态循环采集：按 M 键开始"), 8000);
+            showVirtualKeypad();   // 回退流程靠表盘注入 M 键
         }
     }
-    showVirtualKeypad();
 }
 
-// 261128 客户端标定会话 UI 轮询（250ms）：门控读数 → 状态栏引导＋左右/前后彩条；
-// 帧流停（如 M 键停采）或全部站完成 → 收口。读数来自 AppContext 互斥快照（相机
-// 帧回调线程写）；彩条映射：偏差 ±20° ↔ 滑条 0..100（方向口径待真机走查校准）
+// 261128 客户端标定 UI 轮询（250ms）：读数来自 AppContext 互斥快照（相机帧回调线程写）
+//   ① 底部进度条：已采站数 / 总站   ② 三根条：左远近（rangeSlider）/上左右/右前后——
+//   偏差为正＝远/右/前，满量程距离 ±60mm、角度 ±20°（方向口径待真机走查）
+//   ③ 右侧面板：第 N 个姿态＋目标＋持机提示＋三项读数＋标记帧与检测点
+//   帧流停（如 M 键停采）或全部站完成自动收口
 void MainWindow::updateClientCalibUi() {
     if (!m_appCtx) { if (m_clientCalibTimer) m_clientCalibTimer->stop(); return; }
     const auto s = m_appCtx->clientCalibSnapshot();
@@ -1045,6 +1111,10 @@ void MainWindow::updateClientCalibUi() {
     if (s.done && !m_clientCalibDoneHandled) {          // 全部站完成：停采收口
         m_clientCalibDoneHandled = true;
         m_appCtx->stopClientCalibration();
+        if (m_calibProgress) {
+            m_calibProgress->setValue(m_calibProgress->maximum());
+            m_calibProgress->setFormat(QStringLiteral("标定进度  %v / %m 个姿态  ✓ 全部完成"));
+        }
         statusBar()->showMessage(
             QStringLiteral("✔ 客户端标定采集完成：%1 站 → %2")
                 .arg(s.total).arg(QString::fromStdString(s.outDir)), 20000);
@@ -1062,12 +1132,64 @@ void MainWindow::updateClientCalibUi() {
         if (m_clientCalibTimer) m_clientCalibTimer->stop();
         return;
     }
-    QString msg = QStringLiteral("客户端标定  站位 %1/%2  已采 %3   ")
+    // ① 进度条
+    if (m_calibProgress) {
+        if (m_calibProgress->maximum() != s.total && s.total > 0)
+            m_calibProgress->setRange(0, s.total);
+        m_calibProgress->setValue(s.captured);
+    }
+    // ② 三根条
+    auto* viewContainer = m_3dView ? m_3dView->parentWidget() : nullptr;
+    auto* viewArea = viewContainer ? viewContainer->parentWidget() : nullptr;
+    auto setBar = [](ArrowSlider* sl, double dev, double fullScale) {
+        if (sl)
+            sl->setValue(static_cast<int>(std::lround(50.0 + std::clamp(dev / fullScale, -1.0, 1.0) * 50.0)));
+    };
+    if (s.gateOk) {
+        setBar(viewContainer ? viewContainer->findChild<ArrowSlider*>("rangeSlider") : nullptr,
+               s.dDistMm, 60.0);
+        auto* lr = viewArea ? viewArea->findChild<QWidget*>("calibLrBar") : nullptr;
+        setBar(lr ? lr->findChild<ArrowSlider*>() : nullptr, s.dYawDeg, 20.0);
+        auto* fb = viewContainer ? viewContainer->findChild<QWidget*>("calibFbBar") : nullptr;
+        setBar(fb ? fb->findChild<ArrowSlider*>() : nullptr, s.dPitchDeg, 20.0);
+    }
+    // ③ 右侧实时面板（标记帧深拷贝成 QImage——快照里的 Mat 离开作用域即释放）
+    if (m_calibBoard2D) {
+        QImage img;
+        if (!s.markerFrame.empty())
+            img = QImage(s.markerFrame.data, s.markerFrame.cols, s.markerFrame.rows,
+                         static_cast<qsizetype>(s.markerFrame.step),
+                         QImage::Format_Grayscale8).copy();
+        std::vector<QPointF> dots;
+        dots.reserve(s.dotCenters.size());
+        for (const auto& d : s.dotCenters) dots.emplace_back(d.x, d.y);
+        m_calibBoard2D->setLiveFrame(img, dots, s.dotAnchorIdx, s.gateOk);
+        const QString title = QStringLiteral("客户端标定   第 %1 / %2 个姿态（已采 %3）")
+                                  .arg(std::min(s.station, std::max(s.total, 1))).arg(s.total).arg(s.captured);
+        const QString target = s.targetZ > 0.0
+            ? QStringLiteral("目标：距离 %1mm · 倾斜 %2° · 方位 %3°  ——  %4")
+                  .arg(qRound(s.targetZ)).arg(qRound(s.targetTilt)).arg(qRound(s.targetAz))
+                  .arg(clientCalibPostureHint(s.targetZ, s.targetTilt, s.targetAz))
+            : QString();
+        auto devText = [](double v, const char* unit) {
+            return QStringLiteral("%1%2").arg(v, 0, 'f', 1).arg(QLatin1String(unit));
+        };
+        m_calibBoard2D->setLiveText(title, target, QString());
+        m_calibBoard2D->setLiveReadings(
+            s.gateOk ? QStringLiteral("距离 %1mm（差 %2）").arg(s.distMm, 0, 'f', 0)
+                                               .arg(devText(s.dDistMm, "mm")) : QString(),
+            std::abs(s.dDistMm) <= scal::kCaptureTolMm,
+            s.gateOk ? QStringLiteral("左右 %1").arg(devText(s.dYawDeg, "°")) : QString(),
+            std::abs(s.dYawDeg) <= scal::kCaptureTolDeg,
+            s.gateOk ? QStringLiteral("前后 %1").arg(devText(s.dPitchDeg, "°")) : QString(),
+            std::abs(s.dPitchDeg) <= scal::kCaptureTolDeg);
+    }
+    // 状态栏：三项动作引导（面板给数值，这里给"怎么做"）
+    QString msg = QStringLiteral("客户端标定  第 %1/%2 个姿态  已采 %3   ")
                      .arg(s.station).arg(s.total).arg(s.captured);
     if (s.gateOk) {
-        msg += (s.inTol ? QStringLiteral("✔ 保持不动——截获中…   ")
-                        : QString()) +
-               QStringLiteral("距离：%1  左右：%2  前后：%3")
+        msg += (s.inTol ? QStringLiteral("✔ 保持不动——截获中…   ") : QString()) +
+               QStringLiteral("调整：%1；%2；%3")
                    .arg(QString::fromStdString(s.distHint),
                         QString::fromStdString(s.yawHint),
                         QString::fromStdString(s.pitchHint));
@@ -1075,13 +1197,6 @@ void MainWindow::updateClientCalibUi() {
         msg += QStringLiteral("未识别到标定板——对准板心");
     }
     statusBar()->showMessage(msg);
-    auto* viewArea = m_3dView ? m_3dView->parentWidget()->parentWidget() : nullptr;
-    if (auto* lr = viewArea ? viewArea->findChild<QWidget*>("calibLrBar") : nullptr)
-        if (auto* sl = lr->findChild<ArrowSlider*>())
-            sl->setValue(static_cast<int>(std::lround(50.0 + std::clamp(s.dYawDeg, -20.0, 20.0) * 2.5)));
-    if (auto* fb = viewArea ? viewArea->findChild<QWidget*>("calibFbBar") : nullptr)
-        if (auto* sl = fb->findChild<ArrowSlider*>())
-            sl->setValue(static_cast<int>(std::lround(50.0 + std::clamp(s.dPitchDeg, -20.0, 20.0) * 2.5)));
 }
 
 // P0-3 编辑门禁唯一事实源：经 AppContext::canEnterEditSession()（SM==S2 或暂停
@@ -1113,6 +1228,7 @@ void MainWindow::onScanClicked()
     if (viewArea) {
         auto* lrBar = viewArea->findChild<QWidget*>("calibLrBar");
         if (lrBar) lrBar->hide();
+        if (auto* pg = viewArea->findChild<QProgressBar*>("calibProgress")) pg->hide();   // 261128
     }
     auto* viewContainer = m_3dView ? m_3dView->parentWidget() : nullptr;
     if (viewContainer) {
@@ -2493,6 +2609,10 @@ QWidget *MainWindow::createToolBar()
                 // 不启采——正式开扫由设备 M 键触发（captureToggle→N10 四管掩码）
                 if (m_appCtx->deviceManager())
                     m_appCtx->deviceManager()->setCalibCaptureArmed(false);   // 扫描会话撤标定布防
+                // 261128 客户端标定会话若在进行：启扫描前收口（停喂帧＋灯灭停采——否则
+                // M 键先停的是灯序，要按两次才开始扫描）
+                if (m_clientCalibTimer) m_clientCalibTimer->stop();
+                if (m_appCtx->clientCalibRunning()) m_appCtx->stopClientCalibration();
                 const auto r = m_appCtx->armScanSession(mode);
                 {
                     auto* pcbI = m_appCtx ? m_appCtx->pointCloudBuffer() : nullptr;
@@ -2789,6 +2909,7 @@ QWidget *MainWindow::createToolBar()
                 // 隐藏左右、前后彩条
                 auto* va = m_3dView ? m_3dView->parentWidget()->parentWidget() : nullptr;
                 if (va) { auto* b = va->findChild<QWidget*>("calibLrBar"); if (b) b->hide(); }
+                if (va) { auto* pg = va->findChild<QProgressBar*>("calibProgress"); if (pg) pg->hide(); }   // 261128
                 auto* vc = m_3dView ? m_3dView->parentWidget() : nullptr;
                 if (vc) { auto* b = vc->findChild<QWidget*>("calibFbBar"); if (b) b->hide(); }
                 if (m_3dView) {

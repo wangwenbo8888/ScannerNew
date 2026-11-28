@@ -27,3 +27,16 @@ if(NOT EXISTS "${DEST}/config/fc_testdata.json")
     file(COPY "${SRC}/config/fc_testdata.json" DESTINATION "${DEST}/config")
     message(STATUS "seed: fc_testdata.json -> ${DEST}/config/")
 endif()
+
+# 261128 客户端标定（校准设备按钮——AppContext 按相对路径 config/client_*.json 装载）：
+#   client_board.json / client_stations.json  产品定义（新标准板/站位表）——随仓库走，
+#                      copy_if_different 每次同步（定义变更须下发，非现场调参）
+#   client_intrinsics.json  本机内外参（源自本机 calibration.json 提取）——仅缺失时播种，
+#                      与 calibration.json 同为现场档，构建不得覆盖
+configure_file("${SRC}/config/client_board.json" "${DEST}/config/client_board.json" COPYONLY)      # 内容不同才覆盖
+configure_file("${SRC}/config/client_stations.json" "${DEST}/config/client_stations.json" COPYONLY)
+message(STATUS "seed: client_board.json / client_stations.json -> ${DEST}/config/ (同步)")
+if(NOT EXISTS "${DEST}/config/client_intrinsics.json")
+    file(COPY "${SRC}/config/client_intrinsics.json" DESTINATION "${DEST}/config")
+    message(STATUS "seed: client_intrinsics.json -> ${DEST}/config/")
+endif()

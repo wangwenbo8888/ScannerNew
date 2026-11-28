@@ -80,6 +80,13 @@ GateReading gateStation(const cv::Mat& markerGray, const scal::BoardSpec& spec,
         return g;
     }
     g.dotsUsed = (int)nr.dots.size();
+    // 261128 检测点回传（UI 实时显示用）：编号成功的全部点＋锚点下标
+    g.dotCenters.reserve(nr.dots.size());
+    g.dotAnchorIdx.reserve(nr.dots.size());
+    for (const auto& d : nr.dots) {
+        g.dotCenters.push_back(d.center);
+        g.dotAnchorIdx.push_back(d.anchorIdx);
+    }
 
     // ② 板面 mm ↔ 像面 px 配对（全部编号点）
     // 261128 统一入口 d.boardMm：网格点=dotAt、锚点=统一锚表（含网格外锚）——

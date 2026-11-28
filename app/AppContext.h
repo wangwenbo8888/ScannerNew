@@ -130,9 +130,15 @@ public:
         int total = 0;                    // 总站数
         int captured = 0;                 // 已落账站数（帧组已移交后台落盘）
         bool gateOk = false;              // 最近一帧门控是否识别成功
+        double distMm = 0.0;              // 实测距离（左相机到板心）
         double dDistMm = 0.0, dYawDeg = 0.0, dPitchDeg = 0.0;
         bool inTol = false;               // 单判据达标（±8°/±15mm）
         std::string distHint, yawHint, pitchHint;   // 中文动作引导
+        double targetZ = 0.0, targetTilt = 0.0, targetAz = 0.0;   // 当前站目标（距离/倾斜/方位）
+        // 实时画面（UI 线程取走即用；Mat 为 08 帧回调 clone 出的独占副本——引用计数共享）
+        cv::Mat markerFrame;                       // 最近标记帧（左相机；空＝尚无）
+        std::vector<cv::Point2f> dotCenters;       // 该帧编号成功的点（像素坐标）
+        std::vector<int> dotAnchorIdx;             // 锚点下标（-1＝网格小点）
         std::vector<std::string> logs;    // 自上次取走后的新日志行
         std::string outDir;               // 会话输出目录（capture.json＋station_XX/）
         uint64_t frames = 0;              // 帧流计数（判帧流是否已停）
@@ -143,8 +149,8 @@ public:
     Scanner::Result startClientCalibration();
     /// 停止客户端标定会话（停喂帧＋灯灭停采；已采帧组落盘保留，后台写完为止）
     Scanner::Result stopClientCalibration();
-    /// 会话是否正在进行
-    bool clientCalibRunning() const { return clientSession_ != nullptr; }
+    /// 会话是否正在进行（正在向采集会话喂帧）
+    bool clientCalibRunning() const { return clientCalibFeeding_.load(); }
     /// UI 线程轮询的状态快照（QTimer 驱动；logs 取走即清）
     ClientCalibSnapshot clientCalibSnapshot();
 

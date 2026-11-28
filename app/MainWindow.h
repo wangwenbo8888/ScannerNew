@@ -19,6 +19,8 @@
 #include "OSGWidget.h"
 #include "base/EventBus.h"   // SubscriberId（P1-2 UI 状态图标订阅句柄）
 
+class QProgressBar;
+
 class ArrowSlider : public QSlider
 {
     Q_OBJECT
@@ -199,6 +201,7 @@ void startPostProcessUi(const QString& path);    // 261121 后处理统一 UI �
     uint64_t m_clientCalibLastTick = 0;      // 上次轮询的帧流计数（判帧流是否已停）
     QElapsedTimer m_clientCalibTickAt;       // 计数最近一次变化的时刻
     bool m_clientCalibDoneHandled = false;   // 完成收口只做一次
+    QProgressBar *m_calibProgress = nullptr;   // 261128 标定姿态进度条（视图底部第四根条）
     LEADSCANSeries *m_series = nullptr;
 
     // 系统信息面板

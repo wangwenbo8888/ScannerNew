@@ -1321,9 +1321,22 @@ Scanner::Result AppContext::startClientCalibration() {
         s.station = session->stationIndex() + 1;
         s.captured = session->capturedCount();
         s.gateOk = g.ok;
+        s.distMm = g.distMm;
         s.dDistMm = g.dDistMm; s.dYawDeg = g.dYawDeg; s.dPitchDeg = g.dPitchDeg;
         s.inTol = g.inTol;
         s.distHint = g.distHint; s.yawHint = g.yawHint; s.pitchHint = g.pitchHint;
+        if (!session->allDone()) {                 // 当前站目标（UI 显示"标定到哪个姿态"）
+            const auto& st = session->currentStation();
+            s.targetZ = st.zMm; s.targetTilt = st.tiltDeg; s.targetAz = st.azimuthDeg;
+        }
+    };
+    // 261128 标记帧回调（UI 实时画面：帧＋编号成功的点）——帧 Mat 引用计数共享零拷贝
+    session->onMarker = [this](const Scanner::calibration::ClientCaptureFrame& f,
+                               const scal::GateReading& g) {
+        std::lock_guard<std::mutex> lock(clientCalibMtx_);
+        clientCalibSnap_.markerFrame = f.leftGray;
+        clientCalibSnap_.dotCenters = g.dotCenters;
+        clientCalibSnap_.dotAnchorIdx = g.dotAnchorIdx;
     };
     session->onLog = [this](const std::string& line) {
         {
@@ -1336,6 +1349,11 @@ Scanner::Result AppContext::startClientCalibration() {
         std::lock_guard<std::mutex> lock(clientCalibMtx_);
         clientCalibSnap_.captured = session->capturedCount();
         clientCalibSnap_.station = session->stationIndex() + 1;
+        if (!session->allDone()) {
+            const auto& st = session->currentStation();
+            clientCalibSnap_.targetZ = st.zMm; clientCalibSnap_.targetTilt = st.tiltDeg;
+            clientCalibSnap_.targetAz = st.azimuthDeg;
+        }
     };
     session->onSummary = [this](const std::string&) {
         std::lock_guard<std::mutex> lock(clientCalibMtx_);

@@ -158,6 +158,10 @@ struct GateReading {
     double dXMm = 0.0, dYMm = 0.0;
     bool inTol = false;                 // |dDist|≤kCaptureTolMm 且 |dYaw|,|dPitch|≤kCaptureTolDeg
     int dotsUsed = 0;
+    // 261128 检测点回传（UI 实时显示用）：编号成功的全部点（像素坐标，标记帧原系）
+    // ＋锚点下标（≥0＝统一锚表下标；-1＝网格小点）。编号失败为空。
+    std::vector<cv::Point2f> dotCenters;
+    std::vector<int> dotAnchorIdx;
     // 文字引导（中文动作指令，UI 直接显示；例 "再靠近 23mm"/"向左转 4.2°"/"已达标 ✓"）
     std::string distHint, yawHint, pitchHint;
 };
