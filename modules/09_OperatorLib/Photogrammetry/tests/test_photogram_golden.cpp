@@ -443,4 +443,22 @@ TEST(DenseGolden, G2G3G4_DensePipeline) {
     calib::GridStat g = calib::gridStatistics(r, 13.25, 10.0, 15.0, 0.02);
     EXPECT_GE(g.nPairs, 450) << "B 口径相邻对下限（标定 min=483）";
     EXPECT_LE(g.medianErr, 0.065) << "G2(B口径 p90=0.064mm)";
+
+    // 实测值报告（通过亦打印——门值之外的精度信息可见：中位/p95/最大/带内比
+    // ＋A/B/C 分级计数＋两标尺残差）
+    {
+        int nA = 0, nB = 0, nC = 0;
+        for (const auto& p : r.points) {
+            if (p.grade == calib::PointGrade::A) ++nA;
+            else if (p.grade == calib::PointGrade::B) ++nB;
+            else ++nC;
+        }
+        std::printf("[DenseGolden 实测] rms2d=%.4fpx nObs=%d rejected=%d | 点 A/B/C=%d/%d/%d | "
+                    "相邻对=%d 中位=%.4fmm p95=%.4fmm max=%.4fmm ≤0.02mm占比=%.1f%% | "
+                    "标尺残差 139-45=%+.4fmm 175-152=%+.4fmm | 139-45=%.4f 175-152=%.4f\n",
+                    r.rms2dPx, r.nObservations, r.nRejected, nA, nB, nC,
+                    g.nPairs, g.medianErr, g.p95Err, g.maxErr, 100.0 * g.ratioWithin,
+                    r.scaleBarResidual[0], r.scaleBarResidual[1],
+                    pointDist(r, 139, 45), pointDist(r, 175, 152));
+    }
 }
