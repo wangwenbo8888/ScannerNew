@@ -13,6 +13,8 @@
 //
 // 检测内核见同目录 ellipse_detector.h/.cpp（数学与沙盒逐位一致，口径见其文件头）。
 #include "../photogram_types.h"
+#include <functional>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -43,16 +45,27 @@ struct DetectRow {
     bool   overexposed = false;
 };
 
+/// 目录批处理进度回调（261129 Task 9）：done/total/当前文件名；
+/// 返回 false → 中止批处理（抛 PhotogramCancelled，调用方按取消处置）
+using DetectProgressCb = std::function<bool(int done, int total, const std::string& name)>;
+
+/// 用户中止（区别于目录/解码错误——适配层映射为"取消"而非"失败"）
+struct PhotogramCancelled : std::runtime_error {
+    explicit PhotogramCancelled(const std::string& what) : std::runtime_error(what) {}
+};
+
 /// 照片目录 → 标志点像点（编码 pointId>=0 按认证 ID 空间（msb，见文件头）；
 /// 未编码 pointId=-1）
 /// 图像格式：png/jpg/jpeg（大小写不敏感），按文件名排序处理。
 /// 解码与沙盒路径逐字节一致：8bit 灰度直通；16bit 灰度 v*255/65535 四舍五入（同款公式）。
 /// 目录不存在/无图像/解码失败 → 抛 std::runtime_error（快失败，由调用方处置）。
 /// rowsOut（可选）＝逐行全字段（含 rawCode/overexposed），供 G1 门复算 CSV。
+/// progress（可选）＝逐图进度；回调返回 false 抛 PhotogramCancelled（部分结果不落出参）。
 DetectSummary photogramDetectDirectory(const std::string& dir,
                                        const DetectParams& p,
                                        std::vector<ImageObservation>& codedOut,
                                        std::vector<ImageObservation>& uncodedOut,
-                                       std::vector<DetectRow>* rowsOut = nullptr);
+                                       std::vector<DetectRow>* rowsOut = nullptr,
+                                       const DetectProgressCb& progress = {});
 
 } // namespace calib

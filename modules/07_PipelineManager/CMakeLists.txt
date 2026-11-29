@@ -16,6 +16,8 @@ set(JMW_PM_PIPELINE_SRCS pipelines/PipelineEventSink.cpp
     pipelines/scan/ScanPipeline.cpp
     pipelines/scan/SimScanSource.cpp   # 调试件：app 级模拟源（五链模式忽略）
     pipelines/scan/fivechain/FiveChainAdapter.cpp)  # 五链适配层
+set(JMW_PM_PIPELINE_SRCS ${JMW_PM_PIPELINE_SRCS}
+    pipelines/photogram/PhotogrammetryAdapter.cpp)  # 摄影测量后台重建（261129 Task 9）
 if(BUILD_CUDA)
     list(APPEND JMW_PM_PIPELINE_SRCS pipelines/scan/fivechain/fc_executor.cpp
          pipelines/scan/fivechain/gpu_accum.cu

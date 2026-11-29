@@ -68,7 +68,8 @@ DetectSummary photogramDetectDirectory(const std::string& dir,
                                        const DetectParams& p,
                                        std::vector<ImageObservation>& codedOut,
                                        std::vector<ImageObservation>& uncodedOut,
-                                       std::vector<DetectRow>* rowsOut) {
+                                       std::vector<DetectRow>* rowsOut,
+                                       const DetectProgressCb& progress) {
     namespace fs = std::filesystem;
     fs::path d = fs::absolute(fs::path(dir));
     if (!fs::is_directory(d)) throw std::runtime_error("照片目录不存在: " + d.string());
@@ -133,6 +134,8 @@ DetectSummary photogramDetectDirectory(const std::string& dir,
             }
         }
         ++sum.nImages;
+        if (progress && !progress((int)sum.nImages, (int)files.size(), fn))
+            throw PhotogramCancelled("用户中止: " + fn);   // 部分结果不落出参（复用安全）
     }
     return sum;
 }

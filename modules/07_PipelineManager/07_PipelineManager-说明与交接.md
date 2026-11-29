@@ -25,6 +25,7 @@
 - 成簇根因定案 261103：达成｜五步排除法（定时器粒度/UI 绑核/pushAvg=2ms/相机到达 16.7ms 均匀/E 段探针）锁定 markerLanes=3 重排缓冲结构性 3 帧放行——21Hz 天花板由并行车道数决定（3 车道×48ms/帧簇＝62.5fps≈60fps 吞吐正常但显示端成簇）｜挂账：markerLanes=1 试验或独立推送线程
 - 全量 ctest 110/110（261026）：达成｜tests/ 21 件测试源（sched 7＋posture 3＋calib 3＋scan 3＋postprocess 2＋globaloptim/eventsink/fc_replay 各 1）双绿
 - 拆分匹配 80-85 优于整版 67-73：部分达成｜五链拆分版在库且 399/399 对拍全同；该组匹配率数值现状段无实测记录〔待核〕
+- 摄影测量后台重建（261129 Task 9 落地）：`pipelines/photogram/PhotogrammetryAdapter`——组合 09 摄影测量算子族（config→detect→reconstructDense）；会话/线程/进度/取消照抄 CalibComputePipeline（start=后台 run attach 的目录、stop=cancel+join）；事件码 1810 完成/1811 失败（1800/1801 为 B 标定占用）；核心（检测+重建）可测试注入（假核心走全编排链）；重建结果经 setResultSink 回调透出（Task 10/11 app 挂点）。单测 6 用例（生命周期/取消/事件/端到端最小目录）全过
 
 ## 3. 问题与方法
 
