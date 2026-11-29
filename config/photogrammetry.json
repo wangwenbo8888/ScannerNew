@@ -1,0 +1,23 @@
+{
+  "_comment": "摄影测量产品配置（261129 Task 8）——检测段=认证 params_coded_target.json（G1 逐字节门锚定的缺省）；重建段=认证 11 级 sigma 同伦阶梯（v3/v5b）；标尺=工业标定板双距离（网格设计值 24×13.25/20×13.25）。字段语义见 modules/09_OperatorLib/Photogrammetry/photogram_config.h",
+  "detect": {
+    "barcodeType": 1,
+    "minQuality": 1.5,
+    "minQualityBarcode": 3.0,
+    "minRadius": 2.5,
+    "minRadiusBarcode": 5.0,
+    "binarisationOffset": 30,
+    "barcodeRingFactors": [2.7, 1.5, 0.6, 5.6],
+    "barcodeOuterCheck": false,
+    "barcodeDarkSegmentIsOne": false
+  },
+  "reconstruct": {
+    "windowN": 190,
+    "sigmaLadder": [2.0, 1.0, 0.5, 0.2, 0.1, 0.05, 0.02, 0.01, 0.005, 0.002, 0.001],
+    "rejectRounds": 3
+  },
+  "scaleBars": [
+    { "idA": 139, "idB": 45, "distMm": 318.0 },
+    { "idA": 175, "idB": 152, "distMm": 265.0 }
+  ]
+}

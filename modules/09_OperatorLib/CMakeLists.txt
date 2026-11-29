@@ -54,8 +54,6 @@ list(REMOVE_DUPLICATES OP_INC_DIRS)
 # === BUILD_GLOBAL_OPTIM 关时剔除 GBA 源（依赖 Ceres）===
 if(NOT BUILD_GLOBAL_OPTIM)
     list(FILTER OP_SOURCES EXCLUDE REGEX "global_ba_cpu\\.cpp$")
-# [临时] 排除并行会话开发中的 client_compute（编译错误待其修复后移除）
-list(FILTER OP_SOURCES EXCLUDE REGEX "client_compute")
 endif()
 
 # ============================================================================
@@ -168,7 +166,9 @@ if(BUILD_TESTS)
         target_compile_definitions(${tname} PRIVATE
             SCR_SOURCE_DIR="${CMAKE_SOURCE_DIR}/sandbox/fullgpu_optimize"
             SCR_PCMP_SOURCE_DIR="${CMAKE_SOURCE_DIR}/sandbox/PointCloudMeshPostProcessing"
-            JMW_TESTDATA_SOURCE_DIR="${CMAKE_SOURCE_DIR}/test_data")
+            JMW_TESTDATA_SOURCE_DIR="${CMAKE_SOURCE_DIR}/test_data"
+            # 【261129 摄影 Task 8】实档 config/photogrammetry.json 权威源（入库交付）
+            JMW_CONFIG_SOURCE_DIR="${CMAKE_SOURCE_DIR}/config")
         # CUDA 测试开关（与 3DSCANNER 一致；无害于纯 CPU 测试）
         target_compile_definitions(${tname} PRIVATE WITH_CUDA_TESTS=$<BOOL:${BUILD_CUDA}>)
         # 261005 DLL 化补账：纯 cpp 测试直接调 cudaDeviceReset 等 cudart API
