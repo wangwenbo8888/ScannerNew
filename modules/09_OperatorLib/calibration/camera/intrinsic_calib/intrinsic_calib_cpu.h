@@ -109,6 +109,17 @@ public:
         const std::vector<std::vector<cv::Point2f>>& image_points,
         MonocularCalibResult& result);
 
+    // 客户端标定接口（261129）：逐帧二维圆心＋对应已知三维点坐标（各帧点数可不同）。
+    // 物点由调用方给出（非规则棋盘亦可：双间距/缺孔/网格外点），坐标系任意——平移只进 tvecs。
+    // 求解与规则棋盘接口同一段（calibrateCamera / calibrateCameraRO＋params.calib_flags）。
+    // 严格帧序：任一帧无效（帧数不符/点数不符/<4 点/非有限）即整体失败、不剔帧——
+    // rvecs/tvecs/per_view_errors 与输入帧序一一对应（调用方按序取各帧板位姿）。
+    // params 里只有 image_width/height、use_calibrateCameraRO、calib_flags 参与本接口。
+    bool Execute(
+        const std::vector<std::vector<cv::Point2f>>& image_points,
+        const std::vector<std::vector<cv::Point3f>>& object_points,
+        MonocularCalibResult& result);
+
     void Warmup() { }
 
     void Destroy();

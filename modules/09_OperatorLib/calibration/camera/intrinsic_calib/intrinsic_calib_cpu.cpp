@@ -184,6 +184,34 @@ public:
         return true;
     }
 
+    // 客户端标定接口（261129）：逐帧二维圆心＋对应已知三维点——严格帧序，任一帧无效整体失败
+    bool Execute(
+        const std::vector<std::vector<cv::Point2f>>& image_points,
+        const std::vector<std::vector<cv::Point3f>>& object_points,
+        MonocularCalibResult& result)
+    {
+        result.clear();
+        std::string err;
+        if (!validateClientFrames(image_points, object_points, err)) {
+            CALIB_LOG_ERROR(err);
+            result.success = false;
+            result.message = err;
+            return false;
+        }
+        try {
+            calibrateMonocular(object_points, image_points, result);
+        } catch (const cv::Exception& e) {
+            result.clear();
+            result.success = false;
+            result.message = std::string("calibrateCamera failed: ") + e.what();
+            CALIB_LOG_ERROR(result.message);
+            return false;
+        }
+        CALIB_LOG_INFO("Client calibration complete: " +
+                       std::to_string(image_points.size()) + " frames");
+        return true;
+    }
+
     void SetParams(const IntrinsicCalibParams& p) { params_ = p; }
     const IntrinsicCalibParams& GetParams() const noexcept { return params_; }
 

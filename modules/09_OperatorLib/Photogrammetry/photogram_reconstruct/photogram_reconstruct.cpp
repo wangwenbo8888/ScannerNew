@@ -74,7 +74,9 @@ constexpr double kW2 = kCamW / 2.0, kH2 = kCamH / 2.0;  // 去畸变帧中心
 constexpr int kImgMinObs = 3;             // 每张照片最少编码观测数
 constexpr int kPairCandidates = 10;       // 初始对候选数（按公共编码数排序取前 10）
 constexpr int kPairMinCommon = 5;           // 增量定向初始对门（认证=5）
-constexpr int kDensePairMinCommon = 10;     // 稠密匹配对门（≥10——排除弱重叠对）
+constexpr int kDenseMatchEarlyCams = 90;     // 稠密匹配限早期片
+constexpr int kDensePairMinCommon = 10;      // 稠密匹配对门（>=10 公共编码）     // 稠密匹配限早期片（前 90——平台
+                                             // 前定向的片单应质量好、密度高）
 constexpr double kRelOriMaxRms = 10.0;    // 初始对相对定向门
 constexpr double kResectionMaxRms = 20.0; // 逐片后方交会门
 constexpr int kResectionMinCommon = 3;    // 加入网络所需最少公共已定点
@@ -1287,11 +1289,24 @@ PhotogramResult photogramReconstructDense(const std::vector<ImageObservation>& c
             poses[i].C = st.Xc[i];
         }
 
-        // ---- 2a. 单应对匹配（≥6 公共编码；同款跳对规则）----
+        // ---- 2a. 单应对匹配（像对质量过滤——只在前 kDenseMatchEarlyCams 片
+        //      "早期定向"相机间匹配：它们的编码重叠强、单应拟合好、匹配密度
+        //      ~880/对；后期片（平台期加入）的单应弱 → 匹配密度 ~63/对 →
+        //      轨迹碎片化（对拍实证：全片匹配 3033 簇 avg33 链接 vs 前片
+        //      匹配的簇大 40×——碎片化是 G2 对数瓶颈的根源）----
+        std::set<std::string> earlyCams;
+        {
+            int nEarly = std::min((int)net.order.size(), kDenseMatchEarlyCams);
+            for (int i = 0; i < nEarly; ++i) earlyCams.insert(net.order[i]);
+            dlog("稠密: 像对过滤——早期片 " + std::to_string(nEarly) + "/" +
+                 std::to_string((int)net.order.size()) + " (匹配仅在此子集)");
+        }
         std::vector<std::tuple<int, int, int, int>> pairMatches;
         int nPairsTried = 0, nPairsOk = 0;
         for (int i = 0; i < st.nCams; ++i) {
+            if (!earlyCams.count(st.names[i])) continue;
             for (int j = i + 1; j < st.nCams; ++j) {
+                if (!earlyCams.count(st.names[j])) continue;
                 // 公共编码点（i 的观测序；B 侧按 pid 对齐）
                 std::set<int> pidsJ;
                 for (auto& o : imgs[j].obs) pidsJ.insert(o.pid);

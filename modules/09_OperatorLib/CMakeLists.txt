@@ -29,6 +29,8 @@ foreach(f ${OP_ALL_CPP} ${OP_ALL_CU})
         # 独立 exe，不入库
     elseif(f MATCHES "cmtt_regen\\.cpp$")
         # 独立 exe（CMTT 温表再生工具），不入库
+    elseif(f MATCHES "client_calib_offline\\.cpp$")
+        # 独立 exe（客户端标定计算链离线入口，261128），不入库
     else()
         list(APPEND OP_SOURCES ${f})
     endif()
@@ -52,6 +54,8 @@ list(REMOVE_DUPLICATES OP_INC_DIRS)
 # === BUILD_GLOBAL_OPTIM 关时剔除 GBA 源（依赖 Ceres）===
 if(NOT BUILD_GLOBAL_OPTIM)
     list(FILTER OP_SOURCES EXCLUDE REGEX "global_ba_cpu\\.cpp$")
+# [临时] 排除并行会话开发中的 client_compute（编译错误待其修复后移除）
+list(FILTER OP_SOURCES EXCLUDE REGEX "client_compute")
 endif()
 
 # ============================================================================
@@ -63,6 +67,7 @@ target_include_directories(OperatorLib PUBLIC
     ${CMAKE_SOURCE_DIR}                  # 工程根
     ${OP_INC_DIRS}                       # 各算子自目录（跨算子 include）
     ${CMAKE_CURRENT_SOURCE_DIR}/PostProcessing/mesh_hole_fill/mhf/include   # hole_filler_pro/* 移植库（261121 M2）
+    ${CMAKE_CURRENT_SOURCE_DIR}/calibration/client_compute   # 客户端标定计算链（camera/ laser/ pipeline/ loader/ 相对包含，261128）
 )
 # 261031 D1-lite 契约指纹：闭包＝自身＋base（exe→07→09 守护链的末梢）
 jmw_add_contract(OperatorLib op ${CMAKE_CURRENT_SOURCE_DIR}
@@ -133,6 +138,17 @@ if(MSVC)
     target_compile_options(cmtt_regen PRIVATE $<$<COMPILE_LANGUAGE:CXX>:/bigobj>)
 endif()
 jmw_deploy_crt(cmtt_regen)
+
+# === client_calib_offline exe（客户端标定计算链离线入口，261128）=====================
+# 不接设备：读采集会话 → 主程序同一份计算代码（runClientCalibCompute）→ 落盘＋精度摘要。
+# 算法迭代用已采会话离线验证（结果与主程序流程一致）；计算链本体编入 OperatorLib。
+add_executable(client_calib_offline
+    ${CMAKE_CURRENT_SOURCE_DIR}/calibration/client_compute/client_calib_offline.cpp)
+target_link_libraries(client_calib_offline PRIVATE OperatorLib)
+if(BUILD_CUDA)
+    target_link_libraries(client_calib_offline PRIVATE CUDA::cudart)   # 已封进 DLL，须显式链
+endif()
+jmw_deploy_crt(client_calib_offline)
 
 # ============================================================================
 # 算子单测：每文件一个 exe + 注册 ctest
