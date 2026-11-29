@@ -25,6 +25,11 @@ void PhotogrammetryAdapter::setResultSink(ResultCb cb) {
     resultSink_ = std::move(cb);
 }
 
+void PhotogrammetryAdapter::setProgressSink(ProgressSink sink) {
+    std::lock_guard<std::mutex> lk(mtx_);
+    progressSink_ = std::move(sink);
+}
+
 void PhotogrammetryAdapter::setTestCoreFn(CoreFn fn) {
     std::lock_guard<std::mutex> lk(mtx_);
     testCore_ = std::move(fn);
@@ -182,8 +187,15 @@ void PhotogrammetryAdapter::workerMain() {
         std::lock_guard<std::mutex> lk(mtx_);
         dir = photoDir_;
     }
-    // 进度空回调（产品态进度由 app 经事件/轮询面获取——Task 10 接线）
-    const ProgressCb cb;
+    // 后台进度出口：转发到装配期注册的 sink（worker 线程——UI 侧须 queued）
+    const ProgressCb cb = [this](int percent, const std::string& stage) {
+        ProgressSink sink;
+        {
+            std::lock_guard<std::mutex> lk(mtx_);
+            sink = progressSink_;
+        }
+        if (sink) sink(percent, stage);
+    };
     const auto res = run(dir, cb, cancel_);
     if (!res.success)
         JMW_LOG_WARN("photogram", "后台重建未成功: {}", res.message);

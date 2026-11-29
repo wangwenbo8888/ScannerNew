@@ -37,6 +37,8 @@ class PhotogrammetryAdapter : public IPipelineObject {
 public:
     /// 完成回调（结果只读透出；回调内不得再调本对象——同线程串行）
     using ResultCb = std::function<void(const calib::PhotogramResult&)>;
+    /// 进度出口（后台 start() 路径的进度回调；worker 线程调用——UI 侧须 queued）
+    using ProgressSink = std::function<void(int percent, const std::string& stage)>;
     /// 核心钩子（测试注入）：替换「检测+重建」计算体；编排（配置/进度映射/
     /// 事件上报/结果回调）保留在适配层——假核心也能走完 1810/回调链
     using CoreFn = std::function<calib::PhotogramResult(
@@ -57,6 +59,7 @@ public:
     // —— 装配期（start 前调用）——
     void attachPhotoDir(std::string dir);   // start() 异步 run 的输入
     void setResultSink(ResultCb cb);        // 完成回调（app 注册仓库/显示）
+    void setProgressSink(ProgressSink sink);  // 后台进度出口（worker 线程调用）
 
     // IPipelineObject：注入依赖（只接线不拥有）——eventBus（内建
     // EventBusEventSink：1810 完成/1811 失败上报）
@@ -94,6 +97,7 @@ private:
     std::mutex mtx_;                              // 装配期字段保护
     std::string photoDir_;
     ResultCb resultSink_;
+    ProgressSink progressSink_;                    // 后台进度出口（worker 调用）
     CoreFn testCore_;                             // 测试钩子（空 → 真核心）
     std::unique_ptr<PipelineEventSink> sink_;     // configure 接线；缺省直连 no-op
     calib::PhotogramResult last_;                 // 上次 run 结果（run 线程写）
