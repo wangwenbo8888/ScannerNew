@@ -57,14 +57,17 @@ std::optional<Eigen::Vector3d> triangulateTrack(
     const TrackViews& views, const std::vector<SimplePose>& poses,
     const TrackCam& cam);
 
-/// 轨迹批量三角化＋重投影过滤（<maxReprojPx；最坏视角剪枝×2，保≥3 视角）。
+/// 轨迹批量三角化（认证 v4 语义：全视角三角化、坏视角剪枝至多 2 轮、死刑仅
+/// 无解/|X|>1e5/后方/≤3 视角；重投影残差 maxReprojPx 仅作剪枝引导不作死刑；
+/// 输出视角封顶 12——v4 BBA 控规模）。
 std::vector<std::pair<Eigen::Vector3d, TrackViews>> triangulateTracks(
     std::vector<TrackViews> tracks, const std::vector<SimplePose>& poses,
     const TrackCam& cam, double maxReprojPx = 2.0);
 
 /// 模型化指派：modelPts 投影到各影像 → 半径内一对一贪心（距离升序）。
-/// 返回逐模型点的观测集（图下标→uv），仅保留 ≥minViews 者。
-std::vector<TrackViews> assignModelProjections(
+/// 返回 (模型点下标, 观测集)——仅保留 ≥minViews 者（v5 assign 语义：
+/// 观测集全量返回，点的位置由调用方决定，不做三角化过滤）。
+std::vector<std::pair<int, TrackViews>> assignModelProjections(
     const std::vector<Eigen::Vector3d>& modelPts,
     const std::vector<SimplePose>& poses,
     const std::vector<std::vector<std::pair<double, double>>>& uncodedPerImage,

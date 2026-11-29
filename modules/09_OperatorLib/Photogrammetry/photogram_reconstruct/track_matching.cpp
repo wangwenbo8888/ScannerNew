@@ -298,57 +298,72 @@ std::optional<Eigen::Vector3d> triangulateTrack(
 std::vector<std::pair<Eigen::Vector3d, TrackViews>> triangulateTracks(
     std::vector<TrackViews> tracks, const std::vector<SimplePose>& poses,
     const TrackCam& cam, double maxReprojPx) {
+    // 认证 v4 语义（optimize_v4.triangulate_tracks 对齐）：
+    //   - 全视角三角化（不预抽样）
+    //   - 坏视角剪枝至多 2 轮（剔最差，由 max<maxReprojPx 引导提前停）
+    //   - 死刑门仅：无解 / |X|>1e5 / 后方 / 剪后 ≤3 视角
+    //   - 重投影残差不作死刑（认证 92.5% 存活；曾用中位门 6px 杀 69%——种子
+    //     数 598 vs 认证 1885 的直接根因）
+    //   - 输出视角封顶 12（v4 BBA 控规模语义，均匀抽样）
     std::vector<std::pair<Eigen::Vector3d, TrackViews>> out;
     int nNoSol = 0, nBadRp = 0;
+    int nDbg = 0;
     for (auto& t0 : tracks) {
-        // 认证 v4 语义：>12 视角均匀抽样控规模
-        TrackViews t;
-        if ((int)t0.size() > 12) {
-            std::vector<int> keys;
-            for (auto& [img, _] : t0) keys.push_back(img);
-            for (int k : {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11}) {
-                int pos = (int)((double)k * ((double)t0.size() - 1.0) / 11.0 + 0.5);
-                t[keys[pos]] = t0[keys[pos]];
-            }
-        } else {
-            t = t0;
-        }
-        // RANSAC 式轨迹裁剪：迭代移除离群视角（至多移除 views-3 个），
-        // 中位残差门判"根本不一致"（中位也超 → 整条弃，非个别离群）
-        TrackViews cur = t;
+        TrackViews cur = t0;
         Eigen::Vector3d X;
-        bool ok = false;
-        while (cur.size() >= 3) {
+        // v4 语义：残差不杀——3 轮剪枝（剔最差×2）后仍超差也保留（X 非 None
+        // 即存活）；死刑仅无解/|X|>1e5/后方/≤3 视角
+        bool ok = true;
+        std::string deathWhy;
+        for (int attempt = 0; attempt < 3; ++attempt) {
             auto Xopt = triangulateTrack(cur, poses, cam);
-            if (!Xopt) { ok = false; break; }
+            if (!Xopt) { ok = false; deathWhy = "nosol/behind"; break; }
+            if (Xopt->norm() > 1e5) { ok = false; deathWhy = "norm"; break; }
             X = *Xopt;
-            // 逐视角重投影误差
+            // 逐视角重投影（任一后方 → 死：认证 bad→X=None 同义）
             std::vector<std::pair<int, double>> errs;   // (imgIdx, err)
-            bool anyBehind = false;
+            bool behind = false;
             int behindImg = -1;
             for (auto& [imgIdx, uv] : cur) {
                 auto pr = projectPoint(X, poses[imgIdx], cam);
-                if (!pr) { anyBehind = true; behindImg = imgIdx; break; }
-                double e = std::hypot(uv.first - pr->first, uv.second - pr->second);
-                errs.push_back({imgIdx, e});
+                if (!pr) { behind = true; behindImg = imgIdx; break; }
+                errs.push_back({imgIdx, std::hypot(uv.first - pr->first,
+                                                    uv.second - pr->second)});
             }
-            if (anyBehind) { cur.erase(behindImg); continue; }
-            std::sort(errs.begin(), errs.end(),
-                      [](auto& a, auto& b) { return a.second > b.second; });
-            if (errs.front().second < maxReprojPx) { ok = true; break; }
-            // 中位门：一半以上视角超差 → 轨迹根本错链（非个别离群）
-            {
-                std::vector<double> e2;
-                for (auto& [_, e] : errs) e2.push_back(e);
-                std::sort(e2.begin(), e2.end());
-                if (e2[e2.size() / 2] > maxReprojPx * 0.6) { ok = false; break; }
-            }
-            cur.erase(errs.front().first);   // 移除最差视角
+            if (behind) { ok = false; deathWhy = "behind2:" + std::to_string(behindImg); break; }
+            if (errs.empty()) { ok = false; deathWhy = "empty"; break; }
+            double maxE = 0.0;
+            for (auto& [_, e] : errs) maxE = std::max(maxE, e);
+            if (maxE < maxReprojPx) { ok = true; break; }
+            if ((int)cur.size() <= 3) { ok = false; deathWhy = "views<=3"; break; }
+            // 剔最差视角（认证 argmax 剪枝）
+            int worstImg = -1;
+            double worstE = -1.0;
+            for (auto& [im, e] : errs)
+                if (e > worstE) { worstE = e; worstImg = im; }
+            cur.erase(worstImg);
         }
-        if (ok && cur.size() >= 3) {
-            out.emplace_back(X, cur);
+        if (ok) {
+            // 输出视角封顶 12（按图下标均匀抽样——认证 v4 控规模同款）
+            TrackViews t;
+            if ((int)cur.size() > 12) {
+                std::vector<int> keys;
+                for (auto& [img, _] : cur) keys.push_back(img);
+                for (int k : {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11}) {
+                    int pos = (int)((double)k * ((double)cur.size() - 1.0) / 11.0 + 0.5);
+                    t[keys[pos]] = cur[keys[pos]];
+                }
+            } else {
+                t = cur;
+            }
+            out.emplace_back(X, t);
         } else {
-            if (triangulateTrack(t, poses, cam)) ++nBadRp;
+            if (std::getenv("JMW_TRI_DEBUG") && nDbg < 5) {
+                std::fprintf(stderr, "[tri-die2] nviews=%d why=%s\n",
+                             (int)t0.size(), deathWhy.c_str());
+                ++nDbg;
+            }
+            if (triangulateTrack(t0, poses, cam)) ++nBadRp;
             else ++nNoSol;
         }
     }
@@ -369,7 +384,7 @@ std::vector<std::pair<Eigen::Vector3d, TrackViews>> triangulateTracks(
     return out;
 }
 
-std::vector<TrackViews> assignModelProjections(
+std::vector<std::pair<int, TrackViews>> assignModelProjections(
     const std::vector<Eigen::Vector3d>& modelPts,
     const std::vector<SimplePose>& poses,
     const std::vector<std::vector<std::pair<double, double>>>& uncodedPerImage,
@@ -401,9 +416,10 @@ std::vector<TrackViews> assignModelProjections(
             acc[c.pt][(int)img] = uncodedPerImage[img][c.det];
         }
     }
-    std::vector<TrackViews> out;
-    for (auto& t : acc)
-        if ((int)t.size() >= minViews) out.push_back(t);
+    std::vector<std::pair<int, TrackViews>> out;
+    for (size_t k = 0; k < acc.size(); ++k)
+        if ((int)acc[k].size() >= minViews)
+            out.emplace_back((int)k, std::move(acc[k]));
     return out;
 }
 

@@ -22,6 +22,8 @@
 #include "photogram_reconstruct.h"
 
 #include <Eigen/Dense>
+#include <Eigen/Sparse>
+#include <Eigen/SparseLU>
 
 #include <algorithm>
 #include <cmath>
@@ -88,17 +90,24 @@ constexpr int kMiniBbaEvery = 5;             // 每定向 5 片做一次 mini-BB
 constexpr int kIncStarts = 3;           // 稠密多起点数（B 口径）
 constexpr int kMiniBbaMaxIter = 40;          // 加深（原20）：C++ LM 收敛慢于认证 numpy
 constexpr double kMiniBbaConverge = 1e-4;    // 早停：phi 相对改善 < 此值
-constexpr int kBbaMaxIter = 30;              // 大网 BBA 迭代（原50——CI 超时适配）
-constexpr int kBbaRejectIter = 30;        // 降权轮内 LM 轮数
+constexpr int kBbaMaxIter = 50;              // 大网 BBA 迭代（认证 stageA 同值；
+                                              // 曾因 PhotogramSolver 超时截短 30，
+                                              // Eigen 稀疏求解器后恢复）
+constexpr int kBbaRejectIter = 30;        // 降权轮内 LM 轮数（认证同值）
+constexpr int kDenseBbaIter = 12;             // 稠密大网 BBA 迭代（认证 big_bba
+                                              // run_lm(12) 同值——浅迭代+交叠剔除
+                                              // 的节奏；深收敛会被离群拖偏）
+constexpr int kDenseRejectRounds = 5;         // 稠密剔除轮（认证 big_bba
+                                              // reject_rounds=5 同值）
 constexpr double kRejectWeight = 1e-10;
 constexpr double kRejectFactor = 3.0;
 constexpr double kRejectFloor = 2.0;
 constexpr double kTriReprojPx = 3.0;       // 三角化重投影门（C++ 位姿噪声略高——B 口径放宽）      // 降权阈下限（px）
 constexpr double kEffWeightGate = 0.5;    // 有效观测权重门
 constexpr double kTargetMm = 0.02;        // 约束阶梯 PASS 门（mm）
-constexpr int kConstrainedMaxIter = 20;       // 稠密阶梯迭代（原40——C++ 求解器
-                                             // 收敛快于认证 numpy，20 轮足够且
-                                             // 避免 CI 超时）
+constexpr int kConstrainedMaxIter = 40;       // 稠密阶梯迭代（认证同值；曾因
+                                              // PhotogramSolver 填充爆炸截短 20，
+                                              // Eigen 稀疏求解器后恢复）
 constexpr double kLamConstrained0 = 1e-6; // 约束平差 λ 初值（scipy 路径同值）
 constexpr double kLamConstrainedDown = 0.3;
 constexpr double kLamConstrainedMin = 1e-12;
@@ -321,6 +330,9 @@ bool miniBbaCore(const std::vector<std::tuple<int, int, double, double>>& obsLis
 
         std::vector<double> delta;
         while (true) {
+            // miniBBA 用 PhotogramSolver（保留认证数值轨迹——Eigen 求解器的
+            // 微小数值差会改变增量定向路径，导致多起点选出质量差的网）；
+            // runBBA/constrainedBBA 用 Eigen 稀疏（速度关键处）
             pg::PhotogramSolver s(nunk);
             for (auto& r : rows) {
                 s.setRow(r.cols, r.vu, r.ru, 1.0);
@@ -729,15 +741,63 @@ std::vector<double> runBba(const BbaState& st, std::vector<Eigen::Vector3d>& wc,
         std::vector<double> delta;
         bool lamOver = false;
         while (true) {
-            pg::PhotogramSolver s(st.nunk);
-            for (auto& r : rows) {
-                double wu = std::max(r.w, kSolverWFloor);
-                s.setRow(r.cols, r.vu, r.ru, wu);
-                s.setRow(r.cols, r.vv, r.rv, wu);
-            }
-            if (s.solveLevenbergMarquardt(lam)) {
-                delta = s.getX();
-                break;
+            // Eigen 稀疏求解（与约束段同款——全链统一）
+            {
+                std::vector<Eigen::Triplet<double>> triplets;
+                const int nRows = (int)rows.size() * 2;
+                Eigen::VectorXd rhs(nRows);
+                int rr = 0;
+                for (auto& r : rows) {
+                    double wu = std::sqrt(std::max(r.w, kSolverWFloor));
+                    for (size_t k = 0; k < r.cols.size(); ++k) {
+                        triplets.emplace_back(rr, r.cols[k], r.vu[k] * wu);
+                        triplets.emplace_back(rr + 1, r.cols[k], r.vv[k] * wu);
+                    }
+                    rhs(rr) = r.ru * wu;
+                    rhs(rr + 1) = r.rv * wu;
+                    rr += 2;
+                }
+                Eigen::SparseMatrix<double> A(nRows, st.nunk);
+                A.setFromTriplets(triplets.begin(), triplets.end());
+                Eigen::SparseMatrix<double> N = (A.transpose() * A).pruned(1e-14);
+                Eigen::VectorXd c = A.transpose() * rhs;
+                // 孤儿变量冻结（结构级）：对角缺失或近零的未知量显式置单位刚度、
+                // 梯度清零 → dx=0。死点（全剔观测、或 |X| 曾被抛到 1e30 后 J≈0）
+                // 的对角经 pruned() 后结构缺失——迭代器式冻结看不见它们，LU 在
+                // 空方向给出 1e13~1e31 量级 dx → phi2 爆炸 → LM 全拒步（对拍实证
+                // 261129：同网 Python 收敛 0.10px 而 C++ 卡 3.5；约束阶梯同坑）
+                {
+                    double diagMax = 0.0;
+                    for (int i = 0; i < st.nunk; ++i)
+                        diagMax = std::max(diagMax, N.coeff(i, i));
+                    const double singFloor = std::max(diagMax * 1e-12, 1e-12);
+                    for (int i = 0; i < st.nunk; ++i)
+                        if (N.coeff(i, i) < singFloor) {
+                            N.coeffRef(i, i) = 1.0;
+                            c(i) = 0.0;
+                        }
+                }
+                for (int k = 0; k < N.outerSize(); ++k)
+                    for (Eigen::SparseMatrix<double>::InnerIterator it(N, k); it; ++it)
+                        if (it.row() == it.col())
+                            it.valueRef() *= (1.0 + lam);
+                Eigen::SparseLU<Eigen::SparseMatrix<double>> lu;
+                lu.compute(N);
+                if (lu.info() == Eigen::Success) {
+                    Eigen::VectorXd dxv = lu.solve(c);
+                    if (dxv.allFinite()) {
+                        if (debugLog() && iter == 0) {
+                            Eigen::VectorXd linRes = N * dxv - c;
+                            dlog("    [solve] nunk=" + std::to_string(st.nunk) +
+                                 " |c|=" + fmt(c.norm(), 4) + " |dx|=" +
+                                 fmt(dxv.norm(), 6) + " linRes=" +
+                                 fmt(linRes.norm() / std::max(c.norm(), 1e-30), 8));
+                        }
+                        delta.resize(st.nunk);
+                        for (int i = 0; i < st.nunk; ++i) delta[i] = dxv(i);
+                        break;
+                    }
+                }
             }
             lam *= pg::LAM_UP;
             if (lam > pg::LAM_MAX) {
@@ -764,6 +824,10 @@ std::vector<double> runBba(const BbaState& st, std::vector<Eigen::Vector3d>& wc,
             auto [pu, pv] = projectObs(ci, j, wc2, Xc2, Pt2);
             phi2 += weights[oi] * ((u - pu) * (u - pu) + (v - pv) * (v - pv));
         }
+        if (std::getenv("JMW_LM_TRACE") && iter < 15)
+            dlog("    [lm] it" + std::to_string(iter) + " phi=" + fmt(phi, 4) +
+                 " phi2=" + fmt(phi2, 4) + " lam=" + fmt(lam, 10) +
+                 (phi2 <= phi ? " ACC" : " REJ"));
         if (phi2 <= phi) {
             wc = wc2;
             Xc = Xc2;
@@ -902,6 +966,7 @@ ConstrainedResult constrainedBba(const BbaState& st, const std::vector<Eigen::Ve
     auto Xc = Xc0;
     Eigen::MatrixXd Pt = Pt0;
     double lam = kLamConstrained0;
+    int nAcc = 0, nRej = 0, nFail = 0;
     for (int it = 0; it < maxIt; ++it) {
         double phi = totalPhi(st, wc, Xc, Pt, constraints, wD);
         if (!std::isfinite(phi)) phi = 1e300;   // inf 门防护（点穿越相机面）：
@@ -947,22 +1012,90 @@ ConstrainedResult constrainedBba(const BbaState& st, const std::vector<Eigen::Ve
         std::vector<double> delta;
         bool solved = true;
         {
-            pg::PhotogramSolver s(st.nunk);
-            bool fail = false;
-            for (size_t r = 0; r < rowCols.size() && !fail; ++r) {
-                try {
-                    s.setRow(rowCols[r], rowVals[r], rowRhs[r], rowW[r]);
-                } catch (const std::exception&) {
-                    fail = true;   // 防御：非法行（不应出现）按解算失败处理
-                }
+            // Eigen 稀疏求解（AMD 排序 SparseLU——替代 PhotogramSolver 自然序
+            // Cholesky；~1600 未知数下自然序填充爆炸致每次求解秒级，Eigen
+            // 排序后毫秒级——对拍验证数学等价：同一法方程 N·dx=c）
+            std::vector<Eigen::Triplet<double>> triplets;
+            const int nRows = (int)rowCols.size();
+            Eigen::VectorXd rhs(nRows);
+            for (int r = 0; r < nRows; ++r) {
+                double sw = std::sqrt(std::max(rowW[r], 1e-12));
+                for (size_t k = 0; k < rowCols[r].size(); ++k)
+                    triplets.emplace_back(r, rowCols[r][k], rowVals[r][k] * sw);
+                rhs(r) = rowRhs[r] * sw;
             }
-            if (!fail && s.solveLevenbergMarquardt(lam)) {
-                delta = s.getX();
+            Eigen::SparseMatrix<double> A(nRows, st.nunk);
+            A.setFromTriplets(triplets.begin(), triplets.end());
+            Eigen::SparseMatrix<double> N = (A.transpose() * A).pruned(1e-14);
+            Eigen::VectorXd c = A.transpose() * rhs;
+            // 孤儿变量冻结（结构级，同 runBba）：对角缺失/近零 → 显式单位刚度＋
+            // 梯度清零。死点 |X| 爆炸后 J≈0，零值项被 pruned() 删除成结构缺失，
+            // 迭代器式冻结看不见——LU 给 1e31 量级 dx、阶梯全拒步的直接根因
+            {
+                double diagMax = 0.0;
+                for (int i = 0; i < st.nunk; ++i)
+                    diagMax = std::max(diagMax, N.coeff(i, i));
+                const double singFloor = std::max(diagMax * 1e-12, 1e-12);
+                for (int i = 0; i < st.nunk; ++i)
+                    if (N.coeff(i, i) < singFloor) {
+                        N.coeffRef(i, i) = 1.0;
+                        c(i) = 0.0;
+                    }
+            }
+            // LM 阻尼：N_ii × (1+λ)
+            for (int k = 0; k < N.outerSize(); ++k)
+                for (Eigen::SparseMatrix<double>::InnerIterator it(N, k); it; ++it)
+                    if (it.row() == it.col())
+                        it.valueRef() *= (1.0 + lam);
+            Eigen::SparseLU<Eigen::SparseMatrix<double>> lu;
+            lu.compute(N);
+            if (lu.info() == Eigen::Success) {
+                Eigen::VectorXd dxv = lu.solve(c);
+                if (dxv.allFinite()) {
+                    if (debugLog() && it == 0) {
+                        Eigen::VectorXd linRes = N * dxv - c;
+                        Eigen::Index mx = 0;
+                        dxv.cwiseAbs().maxCoeff(&mx);
+                        int nMissingDiag = 0;
+                        std::string missIdx;
+                        for (int i = 0; i < st.nunk; ++i)
+                            if (N.coeff(i, i) == 0.0) {
+                                ++nMissingDiag;
+                                if (missIdx.size() < 80) missIdx += " " + std::to_string(i);
+                            }
+                        // 缺失点的 pid/观测计数（定位无行点来源）
+                        std::string missInfo;
+                        for (int i = 0; i < st.nunk && missInfo.size() < 120; ++i) {
+                            if (N.coeff(i, i) != 0.0 || i < st.basePt) continue;
+                            int pt = (i - st.basePt) / 3;
+                            if (i != st.basePt + 3 * pt) continue;   // 只看每点首坐标
+                            int pid = st.pids[pt], nobsPt = 0;
+                            for (auto& [ci, j, u, v] : st.obsArr)
+                                if (j == pt) ++nobsPt;
+                            missInfo += " pid" + std::to_string(pid) + ":" +
+                                        std::to_string(nobsPt) + "obs";
+                        }
+                        dlog("    [csolve] sigma=" + fmt(sigmaD, 4) +
+                             " |c|=" + fmt(c.norm(), 4) + " |dx|=" +
+                             fmt(dxv.norm(), 6) + " linRes=" +
+                             fmt(linRes.norm() / std::max(c.norm(), 1e-30), 8) +
+                             " maxComp[" + std::to_string(mx) + "]=" +
+                             fmt(dxv(mx), 3) + " N[" + std::to_string(mx) + "," +
+                             std::to_string(mx) + "]=" + fmt(N.coeff(mx, mx), 10) +
+                             " missingDiag=" + std::to_string(nMissingDiag) +
+                             " [" + missIdx + "]" + missInfo);
+                    }
+                    delta.resize(st.nunk);
+                    for (int i = 0; i < st.nunk; ++i) delta[i] = dxv(i);
+                } else {
+                    solved = false;
+                }
             } else {
                 solved = false;
             }
         }
         if (!solved) {
+            ++nFail;
             lam *= 10.0;
             if (lam > kLamConstrainedMax) break;
             continue;
@@ -981,16 +1114,28 @@ ConstrainedResult constrainedBba(const BbaState& st, const std::vector<Eigen::Ve
         for (int i = 0; i < st.npid; ++i)
             for (int k = 0; k < 3; ++k) Pt2(i, k) = Pt(i, k) + delta[st.basePt + 3 * i + k];
         double phi2 = totalPhi(st, wc2, Xc2, Pt2, constraints, wD);
+        if (std::getenv("JMW_LM_TRACE"))
+            dlog("    [clm] it" + std::to_string(it) + " phi=" + fmt(phi, 4) +
+                 " phi2=" + fmt(phi2, 4) + " lam=" + fmt(lam, 10) +
+                 " |dx|=" + fmt(std::sqrt([&] {
+                     double s = 0;
+                     for (double d : delta) s += d * d;
+                     return s;
+                 }()), 4) +
+                 (std::isfinite(phi2) && phi2 <= phi ? " ACC" : " REJ"));
         if (std::isfinite(phi2) && phi2 <= phi) {
+            ++nAcc;
             wc = wc2;
             Xc = Xc2;
             Pt = Pt2;
             lam = std::max(lam * kLamConstrainedDown, kLamConstrainedMin);
         } else {
+            ++nRej;
             lam = std::min(lam * 10.0, kLamConstrainedMax);
             if (lam >= kLamConstrainedMax) break;
         }
     }
+    (void)nAcc; (void)nRej; (void)nFail;
     ConstrainedResult out;
     out.wc = wc;
     out.Xc = Xc;
@@ -1020,7 +1165,9 @@ ConstrainedResult constrainedBba(const BbaState& st, const std::vector<Eigen::Ve
              " nEff=" + std::to_string((int)std::count_if(
                  st.weights.begin(), st.weights.end(),
                  [](double w) { return w > 0.5; })) +
-             " nObs=" + std::to_string(st.nobs));
+             " nObs=" + std::to_string(st.nobs) +
+             " LM(acc/rej/fail)=" + std::to_string(nAcc) + "/" +
+             std::to_string(nRej) + "/" + std::to_string(nFail));
     }
     return out;
 }
@@ -1203,8 +1350,9 @@ static void appendTracks(BbaState& st,
     st.nobs = (int)st.obsArr.size();
 }
 
-// 剔除轮（认证 stageA 同款：thr=max(3×中位数,2px)、权重 1e-10、重平差）
-static void rejectLoop(BbaState& st, int rounds) {
+// 剔除轮（认证 stageA 同款：thr=max(3×中位数,2px)、权重 1e-10、重平差）；
+// iterPerRound 指剔除后重平差的 LM 轮数（稠密走认证 big_bba 的 12 轮节奏）
+static void rejectLoop(BbaState& st, int rounds, int iterPerRound = kBbaRejectIter) {
     for (int rnd = 0; rnd < rounds; ++rnd) {
         std::vector<double> eff;
         for (size_t i = 0; i < st.res.size(); ++i)
@@ -1221,7 +1369,7 @@ static void rejectLoop(BbaState& st, int rounds) {
         dlog("  稠密剔除轮" + std::to_string(rnd + 1) + ": " + std::to_string(nOut) +
              "条, med=" + fmt(med, 3));
         if (nOut == 0) break;
-        st.res = runBba(st, st.wc, st.Xc, st.Pt, st.weights, kBbaMaxIter);
+        st.res = runBba(st, st.wc, st.Xc, st.Pt, st.weights, iterPerRound);
     }
     st.effRms = effRmsOf(st.res, st.weights);
 }
@@ -1301,19 +1449,29 @@ PhotogramResult photogramReconstructDense(const std::vector<ImageObservation>& c
             dlog("稠密: 像对过滤——早期片 " + std::to_string(nEarly) + "/" +
                  std::to_string((int)net.order.size()) + " (匹配仅在此子集)");
         }
+        // imgs 子集对齐（定向网会跳片——imgs 下标与 st.names 下标不对应，
+        // 曾在此混用两套索引：H 从 A'↔B'（imgs 真实图像）拟合、却应用到
+        // A↔B（st.names 图像）的未编码点——投影全飞、cands=0、匹配密度
+        // 仅认证 1/5.5、种子 598 vs 认证 1885（对拍实证 261129）
+        std::vector<const ObsImage*> imgOf(st.nCams, nullptr);
+        {
+            std::map<std::string, int> imgIdx;
+            for (int k = 0; k < (int)imgs.size(); ++k) imgIdx[imgs[k].name] = k;
+            for (int k = 0; k < st.nCams; ++k) imgOf[k] = &imgs[imgIdx.at(st.names[k])];
+        }
         std::vector<std::tuple<int, int, int, int>> pairMatches;
         int nPairsTried = 0, nPairsOk = 0;
         for (int i = 0; i < st.nCams; ++i) {
             if (!earlyCams.count(st.names[i])) continue;
             for (int j = i + 1; j < st.nCams; ++j) {
                 if (!earlyCams.count(st.names[j])) continue;
-                // 公共编码点（i 的观测序；B 侧按 pid 对齐）
+                // 公共编码点（i 的观测序；B 侧按 pid 对齐——均取 st.names 的真实图像）
                 std::set<int> pidsJ;
-                for (auto& o : imgs[j].obs) pidsJ.insert(o.pid);
+                for (auto& o : imgOf[j]->obs) pidsJ.insert(o.pid);
                 std::map<int, std::pair<double, double>> mapJ;
-                for (auto& o : imgs[j].obs) mapJ[o.pid] = {o.u, o.v};
+                for (auto& o : imgOf[j]->obs) mapJ[o.pid] = {o.u, o.v};
                 std::vector<std::pair<double, double>> cA, cB;
-                for (auto& o : imgs[i].obs)
+                for (auto& o : imgOf[i]->obs)
                     if (pidsJ.count(o.pid)) {
                         cA.push_back({o.u, o.v});
                         cB.push_back(mapJ[o.pid]);
@@ -1330,21 +1488,87 @@ PhotogramResult photogramReconstructDense(const std::vector<ImageObservation>& c
              ", 匹配 " + std::to_string(pairMatches.size()) + " 对");
 
         // ---- 2b. 轨迹 + 三角化（种子）----
-        // 种子门放宽（10px）：种子的角色只是给指派提供投影位置——精确过滤由
-        // 指派的一对一匹配（5px/3px）做；紧门在此丢弃了大量可用种子（对拍
-        // 认证：种子数是最终轨迹数的瓶颈）
+        // 种子门：认证 v4 用 2px 作剪枝引导（max<2px 停剪）；死刑门仅
+        // 无解/后方/≤3 视角——残差不杀（认证 92.5% 存活）
         std::vector<Eigen::Vector3d> seedPts;
         {
             auto tracks = buildTracks(pairMatches, uncPerImg, 3);
             dlog("稠密: 轨迹 " + std::to_string(tracks.size()) + " 条(≥3视角)");
-            auto seeds = triangulateTracks(std::move(tracks), poses, tcam, 10.0);
-            dlog("稠密: 种子 " + std::to_string(seeds.size()) + " 个(种子门10px)");
-            for (auto& [X, _] : seeds) seedPts.push_back(X);
+            auto seeds = triangulateTracks(std::move(tracks), poses, tcam, 2.0);
+            dlog("稠密: 种子 " + std::to_string(seeds.size()) + " 个(v4语义)");
+
+            // ---- 2b'. 种子网 BBA（认证 v4 缺失段）：12 视角封顶观测入网，
+            // 5 轮剔除把种子模型精化到 ~0.4px——v5 指派须从精化模型出发
+            // （乱种子直接指派会让残差落入 2px 地板下方污染整体，rms 卡 0.8）
+            if (std::getenv("JMW_DUMP_SEED")) {
+                // 对拍转储：种子网状态 → Python big_bba 复算（定位 BBA 收敛差）
+                std::string fn = std::getenv("JMW_DUMP_SEED");
+                FILE* df = std::fopen(fn.c_str(), "w");
+                if (df) {
+                    std::fprintf(df, "nCams %d\n", st.nCams);
+                    for (int i = 0; i < st.nCams; ++i)
+                        std::fprintf(df, "cam %s %.12f %.12f %.12f %.12f %.12f %.12f\n",
+                                     st.names[i].c_str(), st.wc[i][0], st.wc[i][1],
+                                     st.wc[i][2], st.Xc[i][0], st.Xc[i][1], st.Xc[i][2]);
+                    std::fprintf(df, "nCoded %d\n", st.npid);
+                    for (int i = 0; i < st.npid; ++i)
+                        std::fprintf(df, "coded %d %.12f %.12f %.12f\n", st.pids[i],
+                                     st.Pt(i, 0), st.Pt(i, 1), st.Pt(i, 2));
+                    std::fprintf(df, "nObs %d\n", (int)st.obsArr.size());
+                    for (size_t oi = 0; oi < st.obsArr.size(); ++oi) {
+                        auto& [ci, j, u, v] = st.obsArr[oi];
+                        std::fprintf(df, "obs %d %d %.9f %.9f %.9g\n", ci, j, u, v,
+                                     st.weights[oi]);
+                    }
+                    std::fprintf(df, "nSeed %d\n", (int)seeds.size());
+                    for (size_t k = 0; k < seeds.size(); ++k) {
+                        auto& [X, views] = seeds[k];
+                        std::fprintf(df, "seed %.12f %.12f %.12f %d\n",
+                                     X[0], X[1], X[2], (int)views.size());
+                        for (auto& [imgIdx, uv] : views)
+                            std::fprintf(df, "sview %d %.9f %.9f\n", imgIdx,
+                                         uv.first, uv.second);
+                    }
+                    std::fclose(df);
+                    dlog("稠密: 种子网转储 → " + fn);
+                }
+            }
+            if (!seeds.empty()) {
+                BbaState stS = st;
+                appendTracks(stS, seeds);
+                stS.res = runBba(stS, stS.wc, stS.Xc, stS.Pt, stS.weights,
+                                kDenseBbaIter);
+                stS.effRms = effRmsOf(stS.res, stS.weights);
+                dlog("稠密: 种子网BBA rms2d=" + fmt(stS.effRms, 4) +
+                     "px (观测 " + std::to_string(stS.nobs) + ", 点 " +
+                     std::to_string(stS.npid) + ")");
+                rejectLoop(stS, kDenseRejectRounds, kDenseBbaIter);
+                // 回写：相机吸收改进；种子＝存活列（死点 |P|>normGate 剔除）
+                for (int i = 0; i < st.nCams; ++i) {
+                    st.wc[i] = stS.wc[i];
+                    st.Xc[i] = stS.Xc[i];
+                }
+                for (int i = 0; i < st.npid; ++i) st.Pt.row(i) = stS.Pt.row(i);
+                st.effRms = stS.effRms;
+                for (int i = 0; i < st.nCams; ++i) {
+                    poses[i].R = pg::rodrigues(st.wc[i]);
+                    poses[i].C = st.Xc[i];
+                }
+                seedPts.clear();
+                for (int k = 0; k < (int)seeds.size(); ++k) {
+                    int col = stS.pidCol[kUncodedPidBase + k];
+                    if (stS.Pt.row(col).norm() < normGate)
+                        seedPts.push_back(stS.Pt.row(col).transpose());
+                }
+                dlog("稠密: 精化种子 " + std::to_string(seedPts.size()));
+            }
         }
 
         // ---- 2c. 模型化指派两轮（5px 粗 → 3px 精，轮间大网 BBA）----
         // 认证 v5 语义：每轮从编码态重建 + 只挂当轮轨迹（模型改进经由相机/
-        // 编码点吸收，不累积旧轨迹列——避免重复点膨胀系统）
+        // 编码点吸收，不累积旧轨迹列——避免重复点膨胀系统）。
+        // 轨迹点 X = 种子位姿（v5 assign 不重新三角化——大网 BBA 精化、
+        // 交叠剔除清离群：big_bba n_iter=12×reject_rounds=5 节奏）
         BbaState stDense;                       // 末轮大网态（成果基）
         for (double radius : {5.0, 3.0}) {
             if (seedPts.empty()) break;
@@ -1352,18 +1576,20 @@ PhotogramResult photogramReconstructDense(const std::vector<ImageObservation>& c
                                                   radius, minTrackViews);
             dlog("稠密: 指派@" + fmt(radius, 1) + "px → 轨迹 " +
                  std::to_string(tracksA.size()) + " 条(≥" + std::to_string(minTrackViews) + "视角)");
-            auto fresh = triangulateTracks(std::move(tracksA), poses, tcam, 2.0);
-            dlog("稠密: 三角化 " + std::to_string(fresh.size()) + " 个");
+            // v5 语义：fresh = (种子位姿, 指派观测集全量)
+            std::vector<std::pair<Eigen::Vector3d, TrackViews>> fresh;
+            for (auto& [mi, tv] : tracksA)
+                fresh.emplace_back(seedPts[mi], std::move(tv));
             if (fresh.empty()) break;
 
             // 大网状态：编码（带阶段A权重）+ 当轮新轨迹（单位权）
             BbaState stD = st;
             appendTracks(stD, fresh);
-            stD.res = runBba(stD, stD.wc, stD.Xc, stD.Pt, stD.weights, kBbaMaxIter);
+            stD.res = runBba(stD, stD.wc, stD.Xc, stD.Pt, stD.weights, kDenseBbaIter);
             stD.effRms = effRmsOf(stD.res, stD.weights);
             dlog("稠密: BBA rms2d=" + fmt(stD.effRms, 4) + "px (观测 " +
                  std::to_string(stD.nobs) + ", 点 " + std::to_string(stD.npid) + ")");
-            rejectLoop(stD, 4);
+            rejectLoop(stD, kDenseRejectRounds, kDenseBbaIter);
             stDense = stD;                      // 末轮态（深拷贝）
 
             // 回写：相机/编码点吸收改进；种子＝本轮存活轨迹点（死点 |P|>normGate 剔除）

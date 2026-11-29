@@ -22,7 +22,10 @@ namespace calib {
 
 struct ReconstructParams {
     int    windowN = 190;         // 选片窗口
-    double sigmaLadder[4] = {0.5, 0.1, 0.05, 0.01};   // 稠密阶梯（截短——CI 超时适配）
+    // sigma 阶梯（认证 v3/v5b 同款 11 级同伦：弱约束起步、逐级收紧——末三级
+    // 才真正强制距离；原截短 {0.5,0.1,0.05,0.01} 缺失强制尾段，收敛网不动）
+    double sigmaLadder[11] = {2.0, 1.0, 0.5, 0.2, 0.1, 0.05, 0.02,
+                              0.01, 0.005, 0.002, 0.001};
     int    rejectRounds = 3;
 };
 
