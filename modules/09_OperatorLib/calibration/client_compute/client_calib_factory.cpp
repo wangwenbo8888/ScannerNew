@@ -30,6 +30,19 @@ json matToArray(const cv::Mat& m) {
 
 json vec3(const cv::Vec3d& v) { return json::array({v(0), v(1), v(2)}); }
 
+// 畸变系数 → 一行二维数组 [[k1,k2,p1,p2,k3]]（厂家口径；D 不论 1×n 还是 n×1 都按元素排成一行）。
+// 261129 事故：曾写成 json::array({matToArray(D)}) → 三层嵌套，DataManager matFromJson 读第三层时
+// get<double>() 抛 type_error，扫描启动线程无保护 → abort。消费端（CalibrationRepository）只认二维。
+json distToArray(const cv::Mat& D) {
+    json row = json::array();
+    if (!D.empty()) {
+        CV_Assert(D.type() == CV_64F && D.dims == 2);
+        for (int r = 0; r < D.rows; ++r)
+            for (int c = 0; c < D.cols; ++c) row.push_back(D.at<double>(r, c));
+    }
+    return json::array({std::move(row)});
+}
+
 // 温表网格反推：相对参考温的最低/最高温＋档距（结果不存参数，从表读）
 void tempGrid(const std::vector<double>& temps, double refTemp, double& tMin, double& tMax, double& step) {
     tMin = tMax = step = 0.0;
@@ -82,7 +95,7 @@ std::string buildFactoryCameraJson(const scal::CameraChainOutput& c, int totalVi
                     const std::vector<cv::Mat>& tvecs) {
         json s;
         s["camera_matrix"] = matToArray(K);
-        s["dist_coeffs"] = json::array({matToArray(D)});
+        s["dist_coeffs"] = distToArray(D);
         s["rms_error"] = rms;
         s["valid_frame_count"] = used;
         json rv = json::array(), tv = json::array();
@@ -109,8 +122,8 @@ std::string buildFactoryCameraJson(const scal::CameraChainOutput& c, int totalVi
         e["T"] = matToArray(c.T);
         e["camera_matrix_l"] = matToArray(c.KL);
         e["camera_matrix_r"] = matToArray(c.KR);
-        e["dist_coeffs_l"] = json::array({matToArray(c.DL)});
-        e["dist_coeffs_r"] = json::array({matToArray(c.DR)});
+        e["dist_coeffs_l"] = distToArray(c.DL);
+        e["dist_coeffs_r"] = distToArray(c.DR);
         e["success"] = c.success;
         e["stereoReprojError"] = c.rmsStereo;
         e["epipolarErrorMean"] = c.epipolarMean;
@@ -161,6 +174,15 @@ std::string buildFactoryCameraJson(const scal::CameraChainOutput& c, int totalVi
     if (c.tempIntrinsicR.success) j["intrinsicTempTableR"] = c.tempIntrinsicR.toJson();
     if (c.tempExtrinsic.success) j["extrinsicTempTable"] = c.tempExtrinsic.toJson();
     if (c.tempRectify.success) j["stereoRectifyTempTable"] = c.tempRectify.toJson();
+    if (c.boardRefined) {   // 261129 板点修正摘要（私有键，装载端忽略）：slots=[槽位, dx, dy, dz, 观测数]…
+        nlohmann::json slots = nlohmann::json::array();
+        for (size_t i = 0; i < c.boardDelta.size(); ++i)
+            if (c.boardObsCount[i] > 0)
+                slots.push_back({i, c.boardDelta[i][0], c.boardDelta[i][1], c.boardDelta[i][2], c.boardObsCount[i]});
+        j["_boardRefinement"] = {{"rmsBefore", c.rmsBeforeRefine}, {"rmsAfter", c.rmsAfterRefine},
+                                 {"deltaMedianMm", c.boardDeltaMedianMm},
+                                 {"rejectedByMono", c.rejectedByMono}, {"slots", std::move(slots)}};
+    }
 
     return dump(j);
 }
@@ -208,12 +230,13 @@ std::string buildFactoryLaserJson(const calib::laser::LaserGroupResult& g,
         pjc["lineCount"] = p.lineCount;
         pjc["poseCount"] = p.poseCount;
         pjc["totalPointCount"] = p.totalPointCount;
-        // F8 右目残差项诊断：取结果实际值（本链 enableRightTerm 恒 false——09 算子纪律，启用须人工批准）
+        // F8 右目残差项诊断：取结果实际值（261129 人工批准启用，cfg.pjcRightTerm；算子默认仍 false）
         pjc["rightTermUsed"] = p.rightTermUsed;
         pjc["urBiasPreRms"] = p.urBiasPreRms;
         pjc["urBiasPostRms"] = p.urBiasPostRms;
         pjc["urGateCount"] = p.urGateCount;
         pjc["urRowCount"] = p.urRowCount;
+        pjc["urCrossAngleMedianDeg"] = p.urCrossAngleMedianDeg;
         {
             json perLine = json::array();
             for (const auto& ld : p.perLine)

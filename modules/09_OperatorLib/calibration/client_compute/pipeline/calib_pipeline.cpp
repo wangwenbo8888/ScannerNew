@@ -80,12 +80,14 @@ GateReport evaluateGate(const PipelineOutput& out, const GateThresholds& th) {
         mkItem("cmttSize", static_cast<double>(bytes), 1000, bytes > 1000);
     }
     // 11~12. 主激光组 / 相机链成功；13. 各激光组（有线段者）全部拟合成功
+    //        （261129：单线激光组——绑定线数 <2——一条线定不了光心，本就无法联合标定，不计失败）
     mkItem("laserSuccess", out.laser.success ? 1 : 0, 1, out.laser.success);
     mkItem("cameraSuccess", c.success ? 1 : 0, 1, c.success);
     {
         int failed = 0, present = 0;
         for (const auto& g : out.laser.groups) {
             if (g.segments <= 0) continue;       // 无激光数据的组不计（如深孔 C 帧太暗）
+            if (!g.success && g.bind.lines < 2) continue;   // 单线组（如 C）：不可联合标定，不计
             ++present;
             if (!g.success) ++failed;
         }
@@ -215,6 +217,26 @@ nlohmann::json serializeCalib(const PipelineOutput& out) {
         }
         j["cmtt"] = std::move(arr);
     }
+    {   // 261129 板点修正（逐槽位名义坐标＋修正量＋观测数）
+        nlohmann::json slots = nlohmann::json::array();
+        for (size_t i = 0; i < c.boardDelta.size(); ++i)
+            slots.push_back({{"slot", i},
+                             {"nominal", {c.boardNominal[i].x, c.boardNominal[i].y, c.boardNominal[i].z}},
+                             {"delta", {c.boardDelta[i][0], c.boardDelta[i][1], c.boardDelta[i][2]}},
+                             {"obs", c.boardObsCount[i]}});
+        {   // 261129 内参择优账目
+            const auto& sel = out.intrinsicSelect;
+            j["intrinsicSelect"] = {{"compared", sel.compared}, {"adoptedNew", sel.adoptedNew},
+                                    {"rmsNewL", sel.rmsNewL}, {"rmsNewR", sel.rmsNewR},
+                                    {"rmsOldL", sel.rmsOldL}, {"rmsOldR", sel.rmsOldR},
+                                    {"usedNew", sel.usedNew}, {"usedOld", sel.usedOld}, {"note", sel.note}};
+        }
+        j["boardRefinement"] = {
+            {"applied", c.boardRefined}, {"iterations", c.boardRefineItersDone},
+            {"rmsBefore", c.rmsBeforeRefine}, {"rmsAfter", c.rmsAfterRefine},
+            {"deltaMedianMm", c.boardDeltaMedianMm}, {"rejectedByMono", c.rejectedByMono},
+            {"viewRmsL", c.viewRmsL}, {"viewRmsR", c.viewRmsR}, {"slots", std::move(slots)}};
+    }
     j["planeMap"] = {
         {"totalPairs", (double)out.laser.planeMap.totalPairs},
         {"cmttSize", out.cmtt.empty() ? 0.0 : (double)out.cmtt[0].sidecarBytes.size()},
@@ -257,6 +279,24 @@ bool writeCalibArtifacts(const PipelineOutput& out, const std::string& dir) {
             for (double v : out.camera.viewRms) jr.push_back(v);
             std::ofstream f(dir + "/per_view_rms.json");
             f << jr.dump(2) << "\n";
+        }
+        if (out.camera.boardRefined) {   // 261129 板点修正结果（随会话保存；追溯/复用）
+            nlohmann::json jb;
+            jb["_note"] = "标定板圆点三维修正（mm，板系）：refined = nominal + delta；obs=左右合计观测数（0=未观测）";
+            jb["rmsBefore"] = out.camera.rmsBeforeRefine;
+            jb["rmsAfter"] = out.camera.rmsAfterRefine;
+            jb["deltaMedianMm"] = out.camera.boardDeltaMedianMm;
+            jb["iterations"] = out.camera.boardRefineItersDone;
+            jb["rejectedByMono"] = out.camera.rejectedByMono;
+            nlohmann::json slots = nlohmann::json::array();
+            for (size_t i = 0; i < out.camera.boardDelta.size(); ++i)
+                slots.push_back({{"slot", i},
+                    {"nominal", {out.camera.boardNominal[i].x, out.camera.boardNominal[i].y, out.camera.boardNominal[i].z}},
+                    {"delta", {out.camera.boardDelta[i][0], out.camera.boardDelta[i][1], out.camera.boardDelta[i][2]}},
+                    {"obs", out.camera.boardObsCount[i]}});
+            jb["slots"] = std::move(slots);
+            std::ofstream fb(dir + "/board_refined.json");
+            fb << jb.dump(2) << "\n";
         }
         std::filesystem::create_directories(dir + "/verify");
         {
@@ -321,6 +361,68 @@ PipelineOutput runCalibPipeline(
         out.gate = evaluateGate(out, cfg.gateCfg);
         return out;
     }
+    // 261129 内参择优：A（全参数解，上面已得）vs B（内参固定为现役，只解位姿/外参）。规则（人工定）：新解须在
+    // 左右两侧都比现役好 ≥ intrinsicAdoptMargin（默认 25%）才采用新解，否则沿用现役 K/D——设备相对出厂只有
+    // 小变化，重解内参的收益抵不过把噪声拟进内参的风险。仅在未外部指定相机参数（cfg.xKL 空）且有现役内参时做。
+    if (cfg.intrinsicSelect && !cfg.priorKL.empty() && cfg.xKL.empty()) {
+        if (onProgress) onProgress("相机标定", 0.25, "内参择优：现役内参下重解位姿与外参");
+        auto& sel = out.intrinsicSelect;
+        sel.rmsNewL = out.camera.rmsL;          // 先记 A 臂全体存活站的 rms（下方有公共站集时覆盖）
+        sel.rmsNewR = out.camera.rmsR;
+        sel.usedNew = static_cast<int>(out.camera.usedViews.size());
+        try {
+            // B 臂：内参锁现役（fixIntrinsics＋fixK/D），其余同 A
+            scal::CameraChainConfig cfgB = cfg.cameraCfg;
+            cfgB.fixIntrinsics = true;
+            cfgB.fixKL = cfg.priorKL; cfgB.fixDL = cfg.priorDL;
+            cfgB.fixKR = cfg.priorKR; cfgB.fixDR = cfg.priorDR;
+            auto camB = runCameraChain(views, board, K0L, D0L, K0R, D0R, cfgB);
+            if (camB.success) {
+                sel.compared = true;
+                // 公平比较：两臂剔除的站可能不同，取公共存活视图集，各按自己的 K/D 在同一批站上算均方根
+                std::vector<int> common;
+                for (int v : out.camera.usedViews)
+                    if (std::find(camB.usedViews.begin(), camB.usedViews.end(), v) != camB.usedViews.end())
+                        common.push_back(v);
+                // rmsOn：在子集 sub 上，按 used→perView 的下标对应关系汇总逐站 rms（站数 <4 不改用全体 rms）
+                auto rmsOn = [](const std::vector<int>& used, const std::vector<double>& perView,
+                                const std::vector<int>& sub, double* outRms) {
+                    double s2 = 0.0;
+                    size_t n = 0;
+                    for (int v : sub) {
+                        const auto it = std::find(used.begin(), used.end(), v);
+                        if (it == used.end() || perView.size() != used.size()) continue;
+                        const double r = perView[static_cast<size_t>(it - used.begin())];
+                        s2 += r * r;
+                        ++n;
+                    }
+                    *outRms = n ? std::sqrt(s2 / static_cast<double>(n)) : 0.0;
+                };
+                double aL = out.camera.rmsL, aR = out.camera.rmsR, bL = camB.rmsL, bR = camB.rmsR;
+                if (common.size() >= 4) {
+                    rmsOn(out.camera.usedViews, out.camera.viewRmsL, common, &aL);
+                    rmsOn(out.camera.usedViews, out.camera.viewRmsR, common, &aR);
+                    rmsOn(camB.usedViews, camB.viewRmsL, common, &bL);
+                    rmsOn(camB.usedViews, camB.viewRmsR, common, &bR);
+                }
+                sel.rmsNewL = aL;
+                sel.rmsNewR = aR;
+                sel.rmsOldL = bL;
+                sel.rmsOldR = bR;
+                sel.usedOld = static_cast<int>(common.size());
+                const double m = 1.0 - cfg.intrinsicAdoptMargin;     // 现役能拟合同样好（差不到余量）→ 沿用现役
+                sel.adoptedNew = aL <= m * bL && aR <= m * bR;
+                if (!sel.adoptedNew) out.camera = std::move(camB);    // 沿用现役内参
+                out.usedViews = static_cast<int>(out.camera.usedViews.size());
+                out.perViewRms = out.camera.viewRms;
+            } else {
+                sel.note = "现役内参臂失败：" + camB.message;
+            }
+        } catch (const std::exception& e) {
+            sel.note = std::string("现役内参臂异常：") + e.what();
+        }
+    }
+
     // 诊断：相机专用模式（跳过激光/温表）
     if (cfg.cameraOnly) {
         out.success = true;
@@ -329,13 +431,30 @@ PipelineOutput runCalibPipeline(
         return out;
     }
 
+    if (!cfg.xKL.empty()) {   // 261129 诊断：激光链用给定相机参数（位姿保留——板系位姿与矫正系无关）
+        auto& c = out.camera;
+        c.KL = cfg.xKL.clone(); c.DL = cfg.xDL.clone();
+        c.KR = cfg.xKR.clone(); c.DR = cfg.xDR.clone();
+        c.R = cfg.xR.clone(); c.T = cfg.xT.clone();
+        c.R1 = cfg.xR1.clone(); c.R2 = cfg.xR2.clone();
+        c.P1 = cfg.xP1.clone(); c.P2 = cfg.xP2.clone(); c.Q = cfg.xQ.clone();
+        c.roiL = cv::Rect(0, 0, cfg.imageSize.width, cfg.imageSize.height);
+        c.roiR = c.roiL;
+    }
+
     // 激光链（实机帧：逐姿态提取配对重建 → 逐组绑定 → PJC → 外参温表）
     if (onProgress) onProgress("激光标定", 0.50, "激光线提取·跨姿态绑定·平面拟合");
     try {
         const scal::CameraIntrinsics k0l = toRenderK(K0L, D0L);
         const scal::CameraIntrinsics k0r = toRenderK(K0R, D0R);
+        int laserStages = 0;   // 261129 逐组阶段文字：进度 0.50→0.78 随阶段数推进
         out.laser = calib::laser::RunLaserChainFromPoses(
-            poseTable, out.camera, board, cfg.laserCfg, &views, &k0l, &k0r);
+            poseTable, out.camera, board, cfg.laserCfg, &views, &k0l, &k0r,
+            [&](const std::string& s) {
+                if (!onProgress) return;
+                const double f = std::min(0.78, 0.50 + 0.02 * static_cast<double>(laserStages++));
+                onProgress("激光标定", f, s);
+            });
     } catch (const std::exception& e) {
         out.laser.success = false;
         out.laser.message = std::string("laser chain exception: ") + e.what();
@@ -347,7 +466,8 @@ PipelineOutput runCalibPipeline(
     }
 
     // 激光温度表（CMTT）：逐组；厂家现役口径——10 档 × 4℃（下 2 上 7）、深度窗
-    // [200,500]、rowStep 随激光链（与扫描链同栅格）。CUDA 引擎失败回落 CPU。
+    // [100,1000]（261129 对齐厂家部署件表头，见 CalibPipelineConfig 注）、rowStep 随激光链（与扫描链同栅格）。
+    // CUDA 引擎失败回落 CPU。
     if (onProgress) onProgress("温度补偿表", 0.85, "激光温度表（CMTT）");
     out.cmtt.resize(out.laser.groups.size());
     for (size_t gi = 0; gi < out.laser.groups.size(); ++gi) {

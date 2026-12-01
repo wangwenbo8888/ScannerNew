@@ -50,7 +50,8 @@ public:
     LaserFrontend& operator=(const LaserFrontend&) = delete;
 
     // side: 0=左 / 1=右（各持独立算子实例组；gray 为 CV_8UC1 host 帧）
-    LaserFramePoints Extract(const cv::Mat& gray, int side);
+    // exclude（可选，CV_8U，非零＝从激光掩膜扣除——圆点盘）；仅 ScanThreshold/ScanChain 口径消费
+    LaserFramePoints Extract(const cv::Mat& gray, int side, const cv::Mat& exclude = cv::Mat());
 
     void Destroy();
 

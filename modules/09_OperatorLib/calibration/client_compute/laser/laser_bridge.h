@@ -12,6 +12,9 @@
 #include "laser/pjc_wrapper.h"
 #include "camera/camera_chain.h"
 #include "calibration/client/client_calib_types.h"
+
+#include <functional>
+#include <string>
 #include <opencv2/core/cuda.hpp>
 
 namespace calib {
@@ -46,6 +49,7 @@ struct LaserGroupResult {
     // 逐物理线的各姿态点集（矫正左相机系；与 posesPerLine 同序）——离线工具导出对拍用
     std::vector<std::vector<PosePointSet>> linePoints;
     std::vector<std::vector<int>> linePoseIds;
+    std::vector<int> rejectedPoses;       // 261129 离群站剔除：按 PJC 残差剔除的站号（热漂移/错段）
 
     // —— PJC＋外参温表 ——
     LaserPJCResult pjc;
@@ -74,7 +78,10 @@ LaserChainResult RunLaserChainFromPoses(
     const LaserChainConfig& cfg,
     const std::vector<scal::CameraViewData>* views,
     const scal::CameraIntrinsics* K0L = nullptr,
-    const scal::CameraIntrinsics* K0R = nullptr);
+    const scal::CameraIntrinsics* K0R = nullptr,
+    const std::function<void(const std::string&)>& onStage = nullptr);
+// onStage（261129）：阶段文字回调（逐激光组"提取/绑定/拟合"进度；空＝不上报）——整组求解可达
+// 数十秒，UI 需要可见的推进而不是停在 50%
 
 }  // namespace laser
 }  // namespace calib

@@ -19,8 +19,10 @@
 
 #include <cmath>
 #include <cstdint>
+#include <map>
 #include <stdexcept>
 #include <string>
+#include <vector>
 
 namespace calib {
 namespace laser {
@@ -101,6 +103,16 @@ struct BindParams {
     int sampleCount = 40;           // 每线段中段等距重采样点数（RANSAC 用）
     double midFraction = 0.5;       // 只取线段中段（T/V 为大半径圆弧，中段可近似直线）
     int minPoses = 4;               // 一个物理面至少覆盖的姿态数
+    double clusterGapPx = 10.0;     // 261129 两阶段②：按现役曲线距离聚类的间隙阈（px；相邻线 ~31px）
+    // 261130 迹线聚类（clusterSegmentsByTrace）：光面是曲面（各线在虚拟像面的切线角随 v 变 ~7°），直线先验
+    // 只能覆盖线的中段；剩余段按"相对邻近已绑线的局部横向偏移"定位。
+    double clusterNearPx = 3.0;     // 离某参考线迹线 ≤ 此值的剩余段回收进该线（同线端段，px）
+    double clusterMinNewPx = 15.0;  // 离两侧参考线都 < 此值的段＝同线偏差段（非新线），作废
+    double clusterMergePx = 3.0;    // v 覆盖窄的参考线若整体落在新线迹线 ≤ 此值内 → 同一物理线，并入新线
+    // 261129 离群站剔除：站残差（各段到本线拟合曲线 |Sampson| 中位 → 站内中位）>
+    // max(rejectPoseFactor×全体中位, rejectPoseFloorPx) 的站剔除后重解（最多 2 轮；须残差改善）
+    double rejectPoseFactor = 2.0;
+    double rejectPoseFloorPx = 0.08;
     int ransacIters = 3000;         // 每个平面的采样次数
     double inlierRmsMm = 0.8;       // 线段内点判据：点到平面距离 RMS
     double inlierMaxMm = 3.0;       // 线段内点判据：最大（容忍弧端个别坏点）
@@ -112,6 +124,12 @@ struct BindParams {
 
 struct BindReport {
     int segmentsIn = 0, lines = 0, unassigned = 0, rejected = 0;
+    // 261129 先验引导绑定账目
+    int priorAssigned = 0;           // 归属到现役曲线的线段数
+    int priorLines = 0;              // 由现役曲线成线的物理线数
+    int newLines = 0;                // 剩余段 RANSAC 新增的物理线数
+    int traceRecycled = 0;           // 261130 迹线聚类：回收进参考线的剩余段数（同线端段）
+    int traceDissolved = 0;          // 261130 迹线聚类：被解散（可疑窄覆盖/并入新线）的参考线数
     double fanStepDeg = 0.0;        // 相邻物理线法向夹角中位数（规则扇形；0＝可靠线不足）
 };
 
@@ -140,6 +158,49 @@ struct LaserChainConfig {
     //   导数核不除 w_sum），本字段替代原 useOperatorSteger。
     enum class StegerEngine { Fast, Local, Old };
     StegerEngine stegerEngine = StegerEngine::Fast;
+    // 261129 前端口径：ScanChain＝扫描链现役（fivechain）同款——LaserMarkingSeparationCUDA 宽度域
+    // 分离（激光细 4~7px／标记点 ~35px，阈值 150）→ 激光掩膜连通域标签（不做扫描列过滤）→
+    // StegerExtractorFast σ=4——与扫描时同一中心定义（标定/扫描口径不一致会直接带偏重建）。
+    // Legacy＝沙盒合成帧口径（mask 80/60＋腐蚀 3＋σ=1.5＋laser_label 扫描列过滤）：标定帧斜向
+    // 扇形不穿过扫描列的段被整个丢弃（实测 25 线只出 12 段），仅留作对照臂。
+    // 261129 实测：分离算子（扫描口径）在标定帧（0.4ms 曝光）右图上每隔一条掩膜碎裂/丢失（内部
+    // top-hat/差分对这种条纹形态失效，与 laserKillSize 无关）。故默认改为 ScanThreshold：
+    //   阈值 sepThreshold 取条纹核心（饱和；圆点 60~160 多数在下）→ 圆点盘扣除（标记相位圆心＋
+    //   标记帧饱和圆斑半径＋dotExcludePadPx）→ Steger 扫描口径（σ/低阈/线宽/去重同 fivechain）。
+    //   中心定义与扫描链一致；只换「哪些像素算激光」的规则，且透明可查。ScanChain＝分离算子（对照）。
+    enum class Frontend { ScanThreshold, ScanChain, Legacy };
+    Frontend frontend = Frontend::ScanThreshold;
+    int dotExcludePadPx = 4;         // 圆点盘扣除边距（px）
+    // ScanChain 参数来源：scanOperatorsJson（扫描链算子配置，如 config/fivechain_operators.json 的
+    // operators.mask_separation / operators.steger_fast 节）可读则用之，否则用下列快照（261129 现役值）
+    std::string scanOperatorsJson;
+    bool scanParamsFromJson = true;   // false＝不读配置，沿用/覆盖下列字段（诊断覆盖用）
+    int sepThreshold = 150, sepNoiseErodeSize = 3, sepLaserKillSize = 9, sepMarkerKillSize = 37;
+    int sepLaserEdgeDilateSize = 9, sepMarkingEdgeDilateSize = 7, sepKernelShape = 1;
+    int sepThresholdSide[2] = {150, 80};   // 261129 按侧阈值（0=左 1=右；<0＝沿用 sepThreshold）。右相机看激光线明显
+    // 偏暗：远站 V 帧 ≥150 像素右 0.14% vs 左 0.88%，但 ≥60 的右 1.95% vs 左 2.50%——线在、只是没到 150。
+    // 左右共用 150 会切掉右图外缘线（厂家 V#25 右图全站 0 点→无左右配对→该线丢失）和远站线（站 22~24
+    // 右图仅 42~1964 点 vs 左 8600~9300）。定值 261129（会话 153431 实测）：左 150（饱和核心，与扫描链
+    // 同）/ 右 80——右 80 时远站右图点数与左图持平（站 24 V 9243 vs 8643），V 组由 24 线恢复为 25 线
+    //（厂家 #25 全对上），T/V/D 残差不变。环境变量 CALIB_SEP_THRESHOLD_SIDE="左,右" 可临时覆盖。
+    // ⚠ 扫描链（fivechain mask_separation）仍是左右共用 150：远距/右图暗线在扫描时可能同样丢，待查。
+    int sepLaserKillSizeSide[2] = {-1, -1};   // 诊断：按侧覆盖 laserKillSize（<0＝用 sepLaserKillSize；0＝左 1＝右）
+    float stegerSigmaScan = 4.0f, stegerLowThresholdScan = 0.5f, stegerMaxLineWidth = 16.0f;
+    int stegerDedupMode = 1;
+    // 261129 先验引导绑定：现役激光档（T=laser_calib.json，V=laser_calib_right_skew.json；空＝无先验，
+    // 纯 RANSAC）。段的 3D 点经 toPrior＝R1_现役·R1_本链ᵀ 变到现役矫正左相机系后与现役曲线比对，
+    // 最近曲线距离中位 ≤ priorTolPx 且与次近相差 ≥ priorAmbigPx 才归属；其余段走 RANSAC。
+    std::string priorLaserJson[4];
+    cv::Mat priorR1;                 // 现役相机档 rectify.R1（3×3 CV_64F；空＝与本链同系）
+    double priorTolPx = 6.0;          // 现役曲线 31px 外才是别的线；3~6px 多为同线段的姿态偏差
+    double priorAmbigPx = 1.5;
+    // 261129 预期线数约束（按组名；0/缺省＝不约束）：无先验走 RANSAC 的组会混入杂线——实测 D 组
+    // 12 线＝7 强线（4.5k~10k 点）＋同线被切成的第二段（相距 0.7px）＋离强线 ~7px 的弱杂线
+    //（点数仅强线 8%）＋最左一对倾斜杂线。处理：各线点投影到虚拟像面做 TLS 直线，按点数降序，
+    // 离更强线距离中位 ≤ lineMergeTolPx 者并入，否则自成一线；保留最强 N 条，其余丢弃（杂线
+    // 不并入以免带偏）。T/V 不约束（线数由先验/聚类决定；缺线须从采集端补）。
+    std::map<std::string, int> expectedLines = {{"D", 7}, {"C", 1}};
+    double lineMergeTolPx = 2.0;
     // ---- L2 后段（4-5..4-8）----
     // 极线栅格行距：0.67＝扫描链现役口径（config/fivechain_operators.json 的
     // epipolar_row_step=0.67，现役 CMTT 表头同值）——标定链与扫描链须同栅格，温表才对得上。
@@ -178,6 +239,14 @@ struct LaserChainConfig {
     Source source = Source::Synthetic;
     // 261123 PJC 每线最少姿势数（实机 x 序绑定碎片化时放宽；算子下限 3）
     int pjcMinPoses = 5;
+    // 261129 F8 右目残差项（算子 Phase B）：人工批准启用——厂家现役 T/V 两档 rightTermUsed=true
+    // 同口径，且可约束扇形公共轴（弱轴）方向的光心。算子默认（enableRightTerm=false）不动，仅本链
+    // 包装层按此开关置位；仅 baseline>0 时生效（projector_joint_calib AGENTS 禁令）。
+    bool pjcRightTerm = true;
+    // 261130 发射曲线模型：false（默认）＝各线曲线为"沿 TLS 主方向的抛物线"（光心取 PJC；见 laser_bridge
+    // refitParabolic 注释）；true＝旧的"曲线取直"（过光心平面），仅作对照。实测光面是曲面且左图射线掠射，
+    // 取直后温表与厂家表同 (xL,row,lid) 的 uR 差中位 35px（T）/27px（V）——取直表不可用于匹配。
+    bool straightenCurves = false;
     // ---- 4-4b 板范围门控（v2.5 流程；默认关——env CALIB_BOARD_GATE=1 开）----
     // 门控对象是激光帧 steger 出点 ⇒ 真值捷径臂无帧可裁：boardGate=true 时
     // 强制走图像级全链（RunLaserChainFromPoses 内生效）。

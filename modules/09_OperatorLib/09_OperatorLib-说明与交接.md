@@ -26,6 +26,7 @@
 - global_optim 不入三元组为独立组件：达成｜global_ba_cpu 为准三元组（无 Warmup）；gba_dataset_runner 独立 exe 不入库（BUILD_GLOBAL_OPTIM 门控）
 
 - calibration/client 客户端标定算法（非算子目录，261123 落地；261128 沙盒同步）：达成｜board_numbering（四锚泛化：格位锚＋网格外锚、双间距、缺孔）＋board_config（client_board.json 装载器，逐字段校验）＋station_gate（PnP IPPE 双解时间锚点消歧、单判据 ±8°/±15mm、视界检查、JSON 站位表）＋client_calib_adapter（配置装载＋门控确认＋配置快照 config()）＋**client_capture_session**（采集编排核心：门控→3/5 滑窗截获→帧组零拷贝移交后台落盘＋manifest；帧形状 ClientCaptureFrame 由 app 转填）——与沙盒算法逐字一致，仅 include/命名空间适配
+- calibration/client_compute 客户端标定计算链（非算子目录，261128 自沙盒 sandbox_client_calib 并入，261129~261130 定版）：达成｜相机链 `camera/`（camera_chain＋dot_detector＋dot_grid_mapper/grid_mapper＋eccentric/eccentricity_compensate＋intrinsic_solver）＋激光链 `laser/`（laser_bridge＝逐组 T/V/D/C：绑定→PJC 光心→发射曲线→温表；line_binding＝左右配对/先验绑定/迹线聚类 `clusterSegmentsByTrace`；laser_chain＝扫描链同款前端 mask_separation＋Steger σ=4，按侧阈值 L150/R80；laser_temp_table；pjc_wrapper；board_gate；distortion）＋`pipeline/calib_pipeline`（23 项门禁＋CMTT 温表生成）＋`client_calib_factory`（厂家格式全套输出）＋`client_calib_compute`（编排入口，app 调用）＋`client_calib_offline`（离线工具）＋`loader/session_loader`（会话装载/报告）；会话 capture_20261129_153431 离线实测：相机 rmsL 0.166/rmsR 0.177/极线 0.077 px（21/25 站）、激光 T 25 线 0.091/V 25 线 0.154/D 7 线 0.125/C 1 线 0.065 px、门禁 23/23、四张温表各 10 档；真机未验
 
 ## 3. 问题与方法
 
@@ -33,9 +34,17 @@
 - 〔待定〕问题：v3 参数无产线出口（urBiasModel 等无源，现走算子默认参）｜方法：接通产线参数源并对拍评估精度｜提出 261102｜解决 —
 - 〔已解决〕问题：A 模式 `mask_separation` 无激光工况未实测｜方法：真机实测（见 `docs/流水线/客户端扫描流水线.md` §3.4）——261102 在线调参已实测：laserKillSize=9/minArea=200/maxLongAxis=40 对齐在线口径｜提出 261102｜解决 261102
 - 〔待定〕问题：闲置算子 9 个去留未裁定｜方法：endpoint/pose_optimize/virtual_camera/epipolar_intersect/edge_match/point_reconstruct/normal_cuda/epipolar_pair/laser_match_scan v1 逐个裁定｜提出 261102｜解决 —
+- 〔待定〕问题：客户端标定计算链真机验证未做（标定→确认保存→面片/精细/深孔扫描）｜方法：人工真机跑一轮，看激光点是否出全、远处是否偏少、深孔是否出点｜提出 261130｜解决 —
+- 〔待定〕问题：标定链与扫描链右图阈值口径不一（标定按侧 L150/R80；扫描链 `config/fivechain_operators.json` 共用 150——《激光标定与扫描链纪律》B5 要求同参）｜方法：真机确认右图远处/暗线是否丢，再定是否改扫描链配置（生产 config 改动须人工批准）｜提出 261130｜解决 —
+- 〔待定〕问题：温表观测区外全靠外推（板只采 300~420 mm，表覆盖 100~1000 mm；与厂家表同一 3D 点比，沿射线深度差中位 T 6.8 mm／V 29 mm，远离观测区更大）｜方法：采集加深度档（如 150/500 mm）｜提出 261130｜解决 —
+- 〔待定〕问题：D 组首轮（config 无 D 先验）走平面 RANSAC，绑定随 GPU 浮点抖动变化——两次运行温表同键 uR 差中位 0.67 px／p95 3.4 px｜方法：首次保存后有先验即稳定（离线已验证）；如需首轮也确定，给 D 组布 initialT 起点｜提出 261130｜解决 —
+- 〔待定〕问题：`calibration/client_compute` 无两件套（非算子目录，进度暂记本说明）｜方法：是否单建说明由人定｜提出 261130｜解决 —
+- 〔待定〕问题：中竖激光器（第 5 管）未装机，标定链与扫描链均只定义 4 管（T/V/C/D）｜方法：装机后扩链——灯序加一态、扫描链管号 4、温表命名、标定相位｜提出 261130｜解决 —
 
 ## 4. 日志
 
+- 261130｜客户端标定计算链·激光定版：①发射曲线改「沿 TLS 主方向的抛物线」（光心取 PJC；残差 T 0.091／V 0.154／D 0.125／C 0.065 px）替代 261129 取直——实测光面是曲面（单站整条线 3D 共线 rms 1.0 mm），取直表与厂家表同 (xL,row,lid) 的 uR 差中位 35 px；②线序空间重编号（左图中心行 z=300 mm 处光面 x 升序，#1 最外侧；T 找回厂家丢弃的原 8/9/10/17/18/25）；③两阶段②改曲率感知迹线聚类 `clusterSegmentsByTrace`（T 853/854 段归属，原 8 号线由底部 7 段补成全线）；④光心弱轴钉定（先验／initialT 谷底，残差 ≤105% 才采用；T/V 温表逐位可复现）；⑤门禁 pjcRmsMax 0.15→0.30（finalSampsonRms 改记真像素垂距，取直时代为归一化口径）；⑥D/C 也读先验；⑦预期线数加平面残差质量门；⑧单线模式 C 档补 f/主点（先验原 0 匹配）｜验证：离线会话 153431 门禁 23/23、四表各 10 档；标注工具目视 T/V/D 经人工确认；真机未验｜人工触发·AI 实施｜规范 §2.3
+- 261129｜客户端标定计算链并入后定版：相机链模式 A（全量重解＋内参 A/B 择优：新解两侧都优 ≥25% 才采用，否则沿用现役 K/D）＋板点三维修正；激光链换扫描链同款前端（mask_separation＋Steger σ=4，按侧阈值 L150/R80）＋先验引导绑定（`bindSegmentsWithPrior`／`clusterSegmentsByPrior`）＋预期线数约束（D=7／C=1）＋温表光心坐标系修正（矫正左系）＋深度窗 [100,1000] 对齐厂家＋单线模式（C）；相机算子 extrinsic/intrinsic 增客户端接口（见各算子说明）｜验证：离线＋真机标定一轮（261129 15:56 保存，门禁过）；当轮扫描用未取直的圆锥曲线表→深度弥散（16:00 复现），随后取直（261130 又被抛物线取代）；真机复扫未做｜人工触发·AI 实施｜规范 §2.3
 - 261128｜客户端标定会话接入「校准设备」按钮（沙盒验证链同步主仓）（09 侧）：calibration/client 七文件同步沙盒真机验证版（新标准板/PnP 消歧/单判据容差），client_calib_types.h 换新 BoardSpec（双间距/bigDotMm/anchorsMm）＋GateReading 引导字段；公共头变更→契约指纹变（依赖方须成套重编）｜验证：全量构建绿（14:49 OperatorLib/DeviceManager/PipelineManager/LeadScannerK2 全部重链接，产物含新符号）＋09 `test_integration` 通过（旧板合成帧；**新增**新标准板段：`client_board.json` 装载→6×7＠35/45、4 锚、3 缺孔→合成帧编号成功）；全量 ctest 未跑（build 目录与摄影测量工作流共用——合入前建议人工跑一次全量回归）；真机未验（AI 纪律）｜人工指令·AI 实施｜规范 §2.3
 - 261128｜GateReading 检测点回传（09 侧；主仓 UI 实时画面/棋盘用）：dotCenters/dotAnchorIdx（ae72241）之后增 dotCol/dotRow 网格位（与 dotCenters 同序，网格外锚＝-1）——沙盒 station_gate.h/.cpp 源头改、sync_09_client.py 同步（station_gate.cpp 逐字一致；类型在 client_calib_types.h 手工同步）；公共头变更→契约指纹变（15:47 全量重编）｜验证：全量构建绿；09 测试用例未跑（用户指令后置）｜人工指令·AI 实施｜规范 §2.3
 

@@ -9,8 +9,12 @@
 // 逐温缩放（laser_extrinsic_compensate，F#19）：仅 T 缩放、R 不变
 //   T(T)=T₀·(1+cte·ΔT)——CTE 假设支架形变沿 T 方向（F-LAS-03 模型近似注记）。
 //
-// 坐标系口径：PJC 输出 projectorT 在【矫正左相机系】；本表与 plane_map 消费链
-// 同口径用【原始左系】——用 ProjectorTToLeftFrame（X_left=R1ᵀ·X_rect）先变换。
+// 坐标系口径（261129 修正）：PJC 输出 projectorT 在【矫正左相机系】；本表按算子库约定同用矫正左系、
+// 不作变换——TempParamInterpolator（CMTT 生成）把 v2l.T 直取为 virtualT，与 P1/P2 的 f/主点/基线
+// 同系；黄金测试与 07 旧链 LaserChain 均为 pjc.projectorT 直灌，厂家文件首档 T≈projectorT 可证。
+// 历史教训：沙盒期曾先转到原始左系再建表，致 CMTT 生成器光心偏 ~4.7mm（表相对 PJC 直线偏移
+// 0.07~1.5px）——勿再引入任何坐标系转换。
+// （原"同口径用原始左系、先 ProjectorTToLeftFrame 变换"的做法已撤销。）
 // =============================================================================
 #pragma once
 
@@ -22,18 +26,17 @@
 namespace calib {
 namespace laser {
 
-// 矫正左系 → 原始左系（矫正左相机与原左相机同光心，仅差 R1 旋转）
-cv::Vec3d ProjectorTToLeftFrame(const cv::Vec3d& projectorTRect, const cv::Mat& R1);
+// （261129 删除）原 ProjectorTToLeftFrame（矫正左系→原始左系）：使 CMTT 光心偏 4.7mm，勿再引入。
 
 struct LaserExtrinsicTable {
     LaserExtrinsicCompensateCPUResult result;  // v2l/v2r 双表（101 档）
-    cv::Vec3d v2lT;                            // 参考档 = projectorTLeft
-    cv::Vec3d v2rT;                            // 参考档 = R·projectorTLeft + T
+    cv::Vec3d v2lT;                            // 参考档 = projectorTRect
+    cv::Vec3d v2rT;                            // 参考档 = R·projectorTRect + T（与 07 旧链同式）
 };
 
-// L4（5-3）：projectorTLeft 为原始左系表达；档数=spec.tierCount()（默认 101，
+// L4（5-3）：projectorTRect 为矫正左系表达（= pjc.projectorT，不转换）；档数=spec.tierCount()（默认 101，
 // 相机链同源口径；≠101 由上层记 Degraded）。R/T 取 LaserStereoParams 的立体外参。
-LaserExtrinsicTable BuildLaserExtrinsicTempTable(const cv::Vec3d& projectorTLeft,
+LaserExtrinsicTable BuildLaserExtrinsicTempTable(const cv::Vec3d& projectorTRect,
                                                  const LaserStereoParams& sp,
                                                  const LaserTempSpec& spec);
 

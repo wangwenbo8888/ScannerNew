@@ -8,7 +8,7 @@
 // 算子参数＝R4A L3 口径＝ProjectorJointCalibParams 结构体默认：
 //   minPoses=5 / minPointsPerPose=50 / maxIterations=100 / convergence=1e-8 /
 //   planeFitInlierThresh=0.6 / curveDegree=3 / robustEnabled=true /
-//   useBlockJtJ=true / enableRightTerm=false（F8 默认关，AGENTS 禁令）/
+//   useBlockJtJ=true / enableRightTerm←cfg.pjcRightTerm（261129 人工批准启用；算子默认 false）/
 //   anomalyRmsThreshold=0.15px（像素域 Sampson，A-09）。
 // 编排断言：|fx′−fy′|/fx′<5e-4（G13/F-LAS-02，超限 Warning——根治须改公共头）。
 // =============================================================================
@@ -36,7 +36,7 @@ struct LaserPJCResult {
     PJCWrapperDiagnostics diag;
 };
 
-// L3：多线联合求解（enableRightTerm 强制 false）。opParams 缺省=算子默认=R4A 口径。
+// L3：多线联合求解（enableRightTerm←cfg.pjcRightTerm，仅 baseline>0）。opParams 缺省=算子默认=R4A 口径。
 LaserPJCResult RunProjectorJointCalib(
     const std::vector<std::vector<PosePointSet>>& lines,
     const LaserStereoParams& sp, const LaserChainConfig& cfg,

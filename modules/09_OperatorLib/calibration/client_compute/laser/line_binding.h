@@ -18,6 +18,7 @@
 
 #include <opencv2/core.hpp>
 
+#include <array>
 #include <cstddef>
 #include <vector>
 
@@ -71,6 +72,58 @@ struct BoundLine {
     int fanIndex = 0;                  // 规范序下标（绕扇形公共轴方位角升序）
     std::vector<int> segPoseIds;       // 诊断：成员线段所属姿态（与 poses 同序）
 };
+
+// 现役激光模型（先验）：光心/虚拟像面/发射曲线均在现役矫正左相机系
+struct PriorModel {
+    bool ok = false;
+    cv::Vec3d C{0, 0, 0};
+    double f = 0.0;
+    cv::Point2d pp{0.0, 0.0};
+    std::vector<std::array<double, 6>> curves;   // Au²+Buv+Cv²+Du+Ev+F（像素）
+    cv::Matx33d toPrior = cv::Matx33d::eye();    // 本链矫正左相机系 → 现役矫正左相机系
+};
+
+// 先验引导绑定（261129）：段按现役曲线归属成线（顺序＝现役线序）。rest 非空＝未归属段交出（两阶段，
+// 见 clusterSegmentsByPrior）；空＝未归属段走平面 RANSAC 追加。
+std::vector<BoundLine> bindSegmentsWithPrior(const std::vector<TaggedSegment>& segs,
+                                             const BindParams& p, const PriorModel& prior,
+                                             double tolPx, double ambigPx, BindReport* rep = nullptr,
+                                             std::vector<TaggedSegment>* rest = nullptr);
+
+// 两阶段②：先验里没有的线——按（最近现役曲线, 带符号 Sampson 距离）聚类：同一物理线的段距离相近
+// （相邻线相距 ~31px），gapPx 内归一簇；姿态数 < minPoses 的簇作废；离最近现役曲线 < minNewDistPx
+// 的段视为同线偏差较大的段（非新线）直接作废。
+std::vector<BoundLine> clusterSegmentsByPrior(const std::vector<TaggedSegment>& rest,
+                                              const PriorModel& prior, const BindParams& p,
+                                              double gapPx, int fanIndexBase, BindReport* rep = nullptr,
+                                              double minNewDistPx = 15.0);
+
+// 虚拟像面投影框架（本链矫正左相机系；虚拟相机与矫正左相机同向 R≡I，光心 C）
+struct VirtualFrame {
+    cv::Vec3d C{0, 0, 0};
+    double f = 0.0;
+    cv::Point2d pp{0.0, 0.0};
+};
+
+// 曲率感知的两阶段②（261130）：光面是曲面——同一条线在虚拟像面的切线角随 v 变化 ~7°（T/V 实测），
+// 直线先验/直线参考只能覆盖线的中段，端段成"剩余段"；按"到最近曲线的带符号距离"聚类又会把离两侧
+// 邻线等距的新线劈成两半、且距离随 v 漂移 ±15px。本函数改用局部迹线：
+//   ① 参考线（refLines，含各姿态 3D 点）从 frame.C 投到虚拟像面，各拟合 u=a+b·v+c·v² 迹线，有效范围＝
+//      该线点的 v 范围外扩 max(50px, 10% 跨度)；
+//   ② 每个剩余段：各点到各有效迹线的横向偏移 u_i−u_k(v_i) 取段内中位 h_k → 左邻 a（h>0 中最小）、右邻 b
+//      （h<0 中最小）。离 a 或 b ≤ clusterNearPx → 回收进该线（同线端段）；两侧都 < clusterMinNewPx → 作废；
+//      否则标签 (a, b, h_a)；
+//   ③ 按 (a,b) 分组、h_a 排序、间隙 > gapPx 切簇；姿态数 ≥ minPoses 的簇成新线（fanIndex 自 fanIndexBase）；
+//   ④ v 覆盖窄（< 新线 60%）的参考线若整体落在新线迹线 ≤ clusterMergePx 内 → 同一物理线，并入新线
+//      （该参考线 poseCount 置 −1，调用方移除）。
+// refLines 原地更新：回收段并入后重算平面统计。rep 计 newLines/unassigned。
+std::vector<BoundLine> clusterSegmentsByTrace(const std::vector<TaggedSegment>& rest,
+                                              std::vector<BoundLine>& refLines,
+                                              const VirtualFrame& frame, const BindParams& p,
+                                              double gapPx, int fanIndexBase, BindReport* rep = nullptr);
+
+// 各段到模型曲线的 |Sampson| 中位（px；以模型光心为投影中心）——离群站诊断/剔除用
+std::vector<double> segmentResiduals(const std::vector<TaggedSegment>& segs, const PriorModel& model);
 
 // 平面 RANSAC 绑定：返回按规范序排列的物理线（fanIndex＝0..n-1）。
 std::vector<BoundLine> bindSegments(const std::vector<TaggedSegment>& segs,

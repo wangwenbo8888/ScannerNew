@@ -4,7 +4,6 @@
 #include "dot_detector.h"
 
 #include <opencv2/core/cuda.hpp>
-#include <opencv2/imgproc.hpp>   // 261123 refineDotCenters：threshold/findContours/fitEllipse
 #include "mask_extract_cuda.h"
 #include "region_analyze_cuda.h"
 #include "image_split_cpu.h"
@@ -93,58 +92,3 @@ scal::DotDetectResult scal::detectDots(const cv::Mat& gray8u, const DotDetectPar
     return res;
 }
 
-// ---------------------------------------------------------------------------
-// 261123 亚像素中心细化（工厂 ZernikeEdge＋EllipseFit 的轻量替代）
-// ---------------------------------------------------------------------------
-std::vector<cv::Point2f> scal::refineDotCenters(const cv::Mat& gray,
-                                          const std::vector<cv::Point2f>& centers,
-                                          double radiusPx) {
-    std::vector<cv::Point2f> refined = centers;   // 缺省＝原值（失败保底）
-    if (gray.empty() || centers.empty() || radiusPx < 3.0) return refined;
-
-    const int roiR = std::max(8, (int)std::ceil(radiusPx * 2.0));
-    const double minContourArea = 3.14159 * radiusPx * radiusPx * 0.3;   // ≥30% 预计面积
-
-    for (size_t i = 0; i < centers.size(); ++i) {
-        const int x0 = std::max(0, (int)centers[i].x - roiR);
-        const int y0 = std::max(0, (int)centers[i].y - roiR);
-        const int x1 = std::min(gray.cols, (int)centers[i].x + roiR);
-        const int y1 = std::min(gray.rows, (int)centers[i].y + roiR);
-        if (x1 - x0 < 8 || y1 - y0 < 8) continue;   // ROI 太小（贴边点）
-
-        const cv::Mat roi = gray(cv::Rect(x0, y0, x1 - x0, y1 - y0));
-
-        // 局部 Otsu 二值化（亮/暗自适应）
-        cv::Mat bin;
-        cv::threshold(roi, bin, 0, 255, cv::THRESH_BINARY | cv::THRESH_OTSU);
-
-        // 轮廓检测
-        std::vector<std::vector<cv::Point>> contours;
-        cv::findContours(bin, contours, cv::RETR_EXTERNAL, cv::CHAIN_APPROX_NONE);
-        if (contours.empty()) continue;
-
-        // 取面积≥30% 预计且离中心最近的轮廓
-        int best = -1;
-        double bestDist = 1e300;
-        for (size_t c = 0; c < contours.size(); ++c) {
-            const double area = cv::contourArea(contours[c]);
-            if (area < minContourArea) continue;
-            const cv::Moments m = cv::moments(contours[c]);
-            if (m.m00 < 1) continue;
-            const double cx = m.m10 / m.m00;
-            const double cy = m.m01 / m.m00;
-            const double dx = cx - (centers[i].x - x0);
-            const double dy = cy - (centers[i].y - y0);
-            const double dist = std::sqrt(dx * dx + dy * dy);
-            if (dist < bestDist) { bestDist = dist; best = (int)c; }
-        }
-        if (best < 0) continue;
-
-        // 椭圆拟合（cv::fitEllipse ≥5 点）
-        if (contours[best].size() < 5) continue;
-        const cv::RotatedRect ell = cv::fitEllipse(contours[best]);
-        refined[i] = cv::Point2f(
-            (float)(x0 + ell.center.x), (float)(y0 + ell.center.y));
-    }
-    return refined;
-}

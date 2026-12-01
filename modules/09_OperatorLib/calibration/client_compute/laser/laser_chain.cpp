@@ -17,6 +17,7 @@
 
 #include "epipolar_interp_dual_cuda.h"  // R6批3: factory v3 主链 4-6（Labeled）
 #include "laser_label_cuda.h"
+#include "laser_markingpoint_mask_separation_cuda.h"  // 261129 扫描链同款前端口径（宽度域分离）
 #include "laser_match_cuda.h"
 #include "laser_reconstruct_cuda.h"
 #include "mask_extract_cuda.h"
@@ -27,9 +28,14 @@
 
 #include <opencv2/core/cuda.hpp>
 #include <opencv2/imgproc.hpp>
+#include <opencv2/imgcodecs.hpp>
+
+#include <nlohmann/json.hpp>
 
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
+#include <fstream>
 #include <set>
 
 namespace calib {
@@ -37,6 +43,46 @@ namespace laser {
 
 // R6批3: LaserChainConfig 嵌套引擎枚举的本文件别名（免全程限定）
 using StegerEngine = LaserChainConfig::StegerEngine;
+using Frontend = LaserChainConfig::Frontend;
+
+// 261129 扫描链算子配置接入：operators.mask_separation / operators.steger_fast 节可读则覆盖快照值
+// （标定提取与扫描提取须同一口径；文件缺省/异常沿用 LaserChainConfig 内的现役快照）
+void applyScanOperatorJson(LaserChainConfig& cfg) {
+    if (cfg.scanOperatorsJson.empty() || !cfg.scanParamsFromJson) return;
+    std::ifstream f(cfg.scanOperatorsJson);
+    if (!f) return;
+    try {
+        nlohmann::json j;
+        f >> j;
+        const auto it = j.find("operators");
+        if (it == j.end()) return;
+        if (it->contains("mask_separation")) {
+            const auto p = LaserMarkingSeparationParams::fromJson(it->at("mask_separation"));
+            cfg.sepThreshold = p.threshold; cfg.sepNoiseErodeSize = p.noiseErodeSize;
+            cfg.sepLaserKillSize = p.laserKillSize; cfg.sepMarkerKillSize = p.markerKillSize;
+            cfg.sepLaserEdgeDilateSize = p.laserEdgeDilateSize;
+            cfg.sepMarkingEdgeDilateSize = p.markingEdgeDilateSize; cfg.sepKernelShape = p.kernelShape;
+        }
+        if (it->contains("steger_fast")) {
+            const auto s = StegerParams::fromJson(it->at("steger_fast"));
+            cfg.stegerSigmaScan = s.sigma; cfg.stegerLowThresholdScan = s.lowThreshold;
+            cfg.stegerMaxLineWidth = s.maxLineWidth; cfg.stegerDedupMode = s.dedupMode;
+        }
+        if (const char* e = std::getenv("CALIB_SEP_THRESHOLD_SIDE"); e && *e) {   // 261129 诊断：按侧阈值临时覆盖
+            int tl = -1, tr = -1;
+            if (std::sscanf(e, "%d,%d", &tl, &tr) == 2) {
+                cfg.sepThresholdSide[0] = tl; cfg.sepThresholdSide[1] = tr;
+                std::printf("[laser] 按侧阈值临时覆盖 CALIB_SEP_THRESHOLD_SIDE：左 %d 右 %d（缺省共用 %d）\n", tl, tr, cfg.sepThreshold);
+            }
+        }
+        std::printf("[laser] 扫描链算子配置 %s：分离 阈%d 腐蚀%d/%d/%d 膨胀%d/%d 核%d；Steger σ%.2f 低%.2f 线宽上限%.1f 去重%d\n",
+                    cfg.scanOperatorsJson.c_str(), cfg.sepThreshold, cfg.sepNoiseErodeSize, cfg.sepLaserKillSize,
+                    cfg.sepMarkerKillSize, cfg.sepLaserEdgeDilateSize, cfg.sepMarkingEdgeDilateSize, cfg.sepKernelShape,
+                    cfg.stegerSigmaScan, cfg.stegerLowThresholdScan, cfg.stegerMaxLineWidth, cfg.stegerDedupMode);
+    } catch (const std::exception&) {
+        std::printf("[laser] 扫描链算子配置 %s 解析异常，沿用链内快照值\n", cfg.scanOperatorsJson.c_str());
+    }
+}
 
 // ===========================================================================
 // 4-4 本地等价实现（拷贝算子 #12 steger 缺陷代位，同数学双精度版）
@@ -221,6 +267,9 @@ struct LaserFrontend::Impl {
     // R6批3: 4-4 引擎三臂（Fast 默认 / Old 回退 / Local 无算子走 stegerLocal）
     std::unique_ptr<StegerExtractorFast> stgFast[2];
     std::unique_ptr<StegerExtractorCUDA> stgOld[2];
+    // 261129 ScanChain 前端：分离算子＋扫描口径 Steger（与 Legacy 实例并存，按 cfg.frontend 选用）
+    std::unique_ptr<LaserMarkingSeparationCUDA> sep[2];
+    std::unique_ptr<StegerExtractorFast> stgScan[2];
     cv::cuda::Stream stream;
 
     explicit Impl(const LaserChainConfig& c) : cfg(c) {
@@ -248,12 +297,97 @@ struct LaserFrontend::Impl {
                 stgOld[s] = std::make_unique<StegerExtractorCUDA>(sp);
             // Local: 无算子实例（stegerLocal CPU 路径）
         }
+        if (cfg.frontend == Frontend::ScanChain || cfg.frontend == Frontend::ScanThreshold) {
+            applyScanOperatorJson(cfg);
+            LaserMarkingSeparationParams lp;
+            lp.threshold = cfg.sepThreshold; lp.noiseErodeSize = cfg.sepNoiseErodeSize;
+            lp.laserKillSize = cfg.sepLaserKillSize; lp.markerKillSize = cfg.sepMarkerKillSize;
+            lp.laserEdgeDilateSize = cfg.sepLaserEdgeDilateSize;
+            lp.markingEdgeDilateSize = cfg.sepMarkingEdgeDilateSize; lp.kernelShape = cfg.sepKernelShape;
+            StegerParams ss;
+            ss.sigma = cfg.stegerSigmaScan; ss.lowThreshold = cfg.stegerLowThresholdScan;
+            ss.maxLineWidth = cfg.stegerMaxLineWidth; ss.dedupMode = cfg.stegerDedupMode;
+            ss.maxLabels = cfg.maxLabels;
+            for (int s = 0; s < 2; ++s) {
+                if (cfg.sepLaserKillSizeSide[s] > 0) lp.laserKillSize = cfg.sepLaserKillSizeSide[s];
+                if (cfg.frontend == Frontend::ScanChain)               // 分离算子仅对照口径需要
+                    sep[s] = std::make_unique<LaserMarkingSeparationCUDA>(lp);
+                stgScan[s] = std::make_unique<StegerExtractorFast>(ss);
+            }
+        }
+    }
+
+    // 261129 ScanChain 前端：① 宽度域分离（扫描链口径，标志点按粗细剔除）→ ② 激光掩膜连通域标签
+    // （不做 laser_label 扫描列过滤——标定帧斜向扇形须全量出段）→ ③ Steger（扫描口径，按标签分组）
+    LaserFramePoints extractScan(const cv::Mat& gray, int side, const cv::Mat& exclude) {
+        LaserFramePoints out;
+        const cv::Size sz(gray.cols, gray.rows);
+        if (warmed[side] != sz) {
+            if (sep[side]) sep[side]->Warmup(gray.rows, gray.cols);
+            stgScan[side]->Warmup(gray.rows, gray.cols);
+            warmed[side] = sz;
+        }
+        out.ok = true;
+        // ① 激光掩膜：ScanThreshold＝阈值取条纹核心（透明）｜ScanChain＝分离算子（扫描链现役，对照）
+        cv::Mat hMask;
+        if (cfg.frontend == Frontend::ScanChain) {
+            auto sp = sep[side]->Execute(gray, stream);
+            if (!sp.success || !sp.d_laserMask) { out.message = "sep: " + sp.message; return out; }
+            sp.d_laserMask->download(hMask, stream);
+            stream.waitForCompletion();
+        } else {
+            const int thr = cfg.sepThresholdSide[side] > 0 ? cfg.sepThresholdSide[side] : cfg.sepThreshold;
+            hMask = (gray >= thr);                   // CV_8U 0/255（按侧阈值：右图偏暗，见 LaserChainConfig 注）
+        }
+        if (!exclude.empty() && exclude.size() == hMask.size()) hMask.setTo(0, exclude > 0);   // ② 圆点盘扣除
+        cv::cuda::GpuMat dGray, dMask;
+        dGray.upload(gray, stream);
+        dMask.upload(hMask, stream);
+        // ③ Steger Flat（与扫描链逐字同口径：无号；CCL 原始标签非紧凑编号，不能直接喂 ByLabel）
+        auto st = stgScan[side]->Execute(dGray, dMask, stream, GroupMode::Flat);
+        if (!st.success) { out.ok = false; out.message = "steger(scan): " + st.message; return out; }
+        if (!st.d_centerPoints || st.d_centerPoints->empty() || st.totalPointCount == 0) {
+            out.message = "no ridge points"; return out;
+        }
+        cv::Mat hpts;
+        st.d_centerPoints->download(hpts, stream);
+        stream.waitForCompletion();
+        if (const char* feDir = std::getenv("CALIB_FE_DUMP"); feDir && *feDir && hMask.empty() == false) {
+            static int frameNo = 0;                                   // 诊断：逐帧掩膜（序号＝Extract 调用序）
+            std::filesystem::create_directories(feDir);
+            cv::imwrite(std::string(feDir) + "/mask_" + std::to_string(frameNo++) + "_" + std::to_string(side) + ".png", hMask * 255);
+        }
+        if (hpts.empty()) { out.message = "no downloaded points"; return out; }
+        // ④ 段号＝激光掩膜连通域（host CCL；面积门限同 ccl 配置 minArea/maxArea）——配对按段进行
+        cv::Mat labels, stats, cent;
+        const int ncomp = cv::connectedComponentsWithStats(hMask, labels, stats, cent, 8, CV_32S);
+        std::vector<char> keep(static_cast<size_t>(ncomp), 0);
+        for (int c = 1; c < ncomp; ++c) {
+            const int a = stats.at<int>(c, cv::CC_STAT_AREA);
+            keep[(size_t)c] = (a >= cfg.minArea && a <= cfg.maxArea) ? 1 : 0;
+        }
+        out.componentCount = ncomp - 1;
+        const auto* pts = hpts.ptr<cv::Point2f>();
+        const int npts = static_cast<int>(hpts.total());
+        out.points.reserve(static_cast<size_t>(npts));
+        out.labels.reserve(static_cast<size_t>(npts));
+        for (int i = 0; i < npts; ++i) {
+            const int x = static_cast<int>(std::lround(pts[i].x)), y = static_cast<int>(std::lround(pts[i].y));
+            if (x < 0 || y < 0 || x >= gray.cols || y >= gray.rows) continue;
+            const int lab = labels.at<int>(y, x);
+            if (lab <= 0 || !keep[(size_t)lab]) continue;
+            out.points.push_back(pts[i]);
+            out.labels.push_back(lab);
+        }
+        return out;
     }
 
     void destroy() {
         for (int s = 0; s < 2; ++s) {
             if (stgFast[s]) { stgFast[s]->Destroy(); stgFast[s].reset(); }
             if (stgOld[s]) { stgOld[s]->Destroy(); stgOld[s].reset(); }
+            if (stgScan[s]) { stgScan[s]->Destroy(); stgScan[s].reset(); }
+            if (sep[s]) { sep[s]->Destroy(); sep[s].reset(); }
             if (lab[s]) { lab[s]->Destroy(); lab[s].reset(); }
             if (ccl[s]) { ccl[s]->Destroy(); ccl[s].reset(); }
             if (mask[s]) { mask[s]->Destroy(); mask[s].reset(); }
@@ -268,7 +402,7 @@ LaserFrontend::~LaserFrontend() = default;
 
 void LaserFrontend::Destroy() { pImpl_->destroy(); }
 
-LaserFramePoints LaserFrontend::Extract(const cv::Mat& gray, int side) {
+LaserFramePoints LaserFrontend::Extract(const cv::Mat& gray, int side, const cv::Mat& exclude) {
     LaserFramePoints out;
     if (side != 0 && side != 1) {
         out.message = "side must be 0(left) or 1(right)";
@@ -279,6 +413,8 @@ LaserFramePoints LaserFrontend::Extract(const cv::Mat& gray, int side) {
         return out;
     }
     Impl& im = *pImpl_;
+    if (im.cfg.frontend == Frontend::ScanChain || im.cfg.frontend == Frontend::ScanThreshold)
+        return im.extractScan(gray, side, exclude);
     const cv::Size sz(gray.cols, gray.rows);
     if (im.warmed[side] != sz) {  // 首帧/尺寸变更预热（避免 Execute 内分配）
         im.mask[side]->Warmup(gray.rows, gray.cols);

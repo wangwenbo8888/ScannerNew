@@ -449,6 +449,18 @@ nlohmann::json serializeVerifyReport(const LoadedSession& s, const SessionPipeli
         jc["eccIters"] = c.eccIters;
         jc["eccFallback"] = c.eccFallback;
         jc["validRoiL"] = c.roiL.area();
+        // 261129 内参择优与板点修正账目（报告对照用）：intrinsicsFixed＝true 表示沿用现役内参只重解外参与激光；
+        // boardRefined/boardRefineIters/boardDeltaMedianMm/rmsBefore→After＝板点三维修正（圆点偏心）；
+        // rejectedByMono＝按单目残差剔除的站；viewRmsL/R＝逐站重投影 rms
+        jc["intrinsicsFixed"] = c.intrinsicsFixed;
+        jc["boardRefined"] = c.boardRefined;
+        jc["boardRefineIters"] = c.boardRefineItersDone;
+        jc["boardDeltaMedianMm"] = c.boardDeltaMedianMm;
+        jc["rmsBeforeRefine"] = c.rmsBeforeRefine;
+        jc["rmsAfterRefine"] = c.rmsAfterRefine;
+        jc["rejectedByMono"] = c.rejectedByMono;
+        jc["viewRmsL"] = c.viewRmsL;
+        jc["viewRmsR"] = c.viewRmsR;
         jc["validRoiR"] = c.roiR.area();
         jc["anchorId"] = {{"views", c.anchorIdViews},
                           {"rejectViews", c.anchorIdRejectViews},
@@ -456,6 +468,13 @@ nlohmann::json serializeVerifyReport(const LoadedSession& s, const SessionPipeli
                           {"matchPx", c.anchorIdMatchPx}};
         if (!c.success) jc["message"] = c.message;
         j["camera"] = jc;
+        {   // 261129 内参择优账目
+            const auto& sel = out.intrinsicSelect;
+            j["intrinsicSelect"] = {{"compared", sel.compared}, {"adoptedNew", sel.adoptedNew},
+                                    {"rmsNewL", sel.rmsNewL}, {"rmsNewR", sel.rmsNewR},
+                                    {"rmsOldL", sel.rmsOldL}, {"rmsOldR", sel.rmsOldR},
+                                    {"usedNew", sel.usedNew}, {"usedOld", sel.usedOld}, {"note", sel.note}};
+        }
     }
     {   // laser（逐组：前段账目＋绑定＋PJC＋门控）
         const auto& l = out.laser;
@@ -479,8 +498,12 @@ nlohmann::json serializeVerifyReport(const LoadedSession& s, const SessionPipeli
                           {"seenTotal", (double)g.gateSeenTotal}}},
                 {"bind", {{"segmentsIn", g.bind.segmentsIn}, {"lines", g.bind.lines},
                           {"unassigned", g.bind.unassigned}, {"rejected", g.bind.rejected},
-                          {"fanStepDeg", g.bind.fanStepDeg}}},
+                          {"fanStepDeg", g.bind.fanStepDeg},
+                          {"priorAssigned", g.bind.priorAssigned},   // 261129 先验引导绑定：归属到现役曲线的段数
+                          {"priorLines", g.bind.priorLines},         //   由现役曲线成线的物理线数
+                          {"newLines", g.bind.newLines}}},           //   剩余段聚类新增的物理线数
                 {"posesPerLine", g.posesPerLine}, {"pointsPerLine", g.pointsPerLine},
+                {"rejectedPoses", g.rejectedPoses},                  // 261129 离群站剔除：被剔站号
                 {"lineRmsMm", g.lineRmsMm},
                 {"pjc", {{"projectorT", {p.projectorT[0], p.projectorT[1], p.projectorT[2]}},
                          {"initialSampsonRms", p.initialSampsonRms},
@@ -488,6 +511,11 @@ nlohmann::json serializeVerifyReport(const LoadedSession& s, const SessionPipeli
                          {"improvementRatio", p.improvementRatio},
                          {"conditionNumber", p.jacobianConditionNumber},
                          {"lineCount", p.lineCount}, {"poseCount", p.poseCount},
+                         // 261129 F8 右目残差项诊断（Phase B）：是否启用、前后 uR 偏差 rms、迭代数、A 段光心
+                         {"rightTermUsed", p.rightTermUsed},
+                         {"urBiasPreRms", p.urBiasPreRms}, {"urBiasPostRms", p.urBiasPostRms},
+                         {"phaseBIters", p.phaseBIters},
+                         {"phaseAT", {p.phaseAT[0], p.phaseAT[1], p.phaseAT[2]}},
                          {"success", p.success}}},
                 {"tempTableOk", g.tempTable.result.success},
             });

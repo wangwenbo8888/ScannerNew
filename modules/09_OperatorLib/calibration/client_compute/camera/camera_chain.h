@@ -44,6 +44,24 @@ struct CameraChainConfig {
     // 矫正缩放 α：1.0＝厂家口径（261128 实证——用厂家内外参 α=1 重做矫正，P1/R1 与厂家
     // rectify 逐位一致；沙盒原 0.0 使矫正焦距 2.6 倍于现役，扫描链温表/匹配表全部对不上）
     double rectAlpha = 1.0;
+    // —— 261129 板点修正（对齐厂家精度的主杠杆）——
+    // 实测：客户端标定板圆点实际位置与 CAD 名义坐标差 ~0.08mm（四个独立会话各自修正，面内修正量
+    // 相关 +0.89~+0.98——板的固有属性；逐点偏移跨帧稳定、左右相机强相关 0.74）。162744 会话：
+    // 内参残差 0.433/0.394 → 板点修正 0.219/0.164 → 再剔除 4 个离群站 0.124/0.137；主点 cx
+    // 855→850（厂家 844）。标定仍由 09 算子完成，板点修正只是环绕算子的迭代（每轮按算子解出的
+    // 内参与位姿，对逐圆点三维偏移解一个线性最小二乘）。
+    bool boardRefine = true;             // 逐圆点三维修正（面内＋离面），带相似变换规范（焦距相对名义板距）
+    int boardRefineIters = 4;            // 修正迭代轮数（首轮；剔除后重修用 2 轮）
+    int boardRefineRejectRounds = 2;     // 修正后按逐帧重投影均方根剔除离群站的最大轮数
+    double rejectFactorMono = 2.5;       // 剔除阈＝max(rejectFactorMono×中位, rejectFloorMonoPx)（逐帧 L/R 取大者）
+    double rejectFloorMonoPx = 0.25;
+    // 诊断：保留进标定的匹配点（物点/原始圆心/偏心补偿后圆心，与 usedViews 同序）——离线残差分析用；
+    // 产品流程不开（多点集拷贝）
+    bool keepDiagnostics = false;
+    // 261129 内参择优·固定内参臂：true＝内参固定为 fixK*/fixD*（现役档），本链 calibMono 只解
+    // 逐帧位姿（ExtrinsicCalibCpu::ExecuteMono，内参原样不动）；板点修正/离群站剔除/外参照常
+    bool fixIntrinsics = false;
+    cv::Mat fixKL, fixDL, fixKR, fixDR;
 };
 
 struct CameraViewData {
@@ -83,6 +101,22 @@ struct CameraChainOutput {
     calib::ExtrinsicCompensateCPUResult tempExtrinsic;
     calib::StereoRectifyTempTableResult tempRectify;
     std::vector<cv::Mat> rvecsL, tvecsL, rvecsR, tvecsR;  // 存活视图（供 conic/PJC 复用）
+    // —— 261129 板点修正（cfg.boardRefine=true 时填充）——
+    bool boardRefined = false;
+    bool intrinsicsFixed = false;      // 261129 内参固定臂（沿用现役内参，只解位姿/外参）
+    int boardRefineItersDone = 0;                 // 实际修正轮数（含剔除后重修）
+    std::vector<cv::Point3f> boardNominal;        // 槽位名义坐标（与 boardDelta/boardObsCount 同序）
+    std::vector<cv::Vec3d> boardDelta;            // 逐槽位修正量（mm；未观测槽位为 0）
+    std::vector<int> boardObsCount;               // 逐槽位观测数（左右合计）
+    double boardDeltaMedianMm = 0.0;              // 已观测槽位 |面内修正| 的中位（mm）
+    double rmsBeforeRefine = 0.0;                 // 板点修正前的内参 rms（左右均值）
+    double rmsAfterRefine = 0.0;                  // 板点修正后（剔除前）的内参 rms
+    std::vector<int> rejectedByMono;              // 修正后按逐帧残差剔除的视图（viewIdx）
+    std::vector<double> viewRmsL, viewRmsR;       // 最终存活视图逐帧重投影均方根（px）
+    // —— 诊断（cfg.keepDiagnostics=true 时填充；与 usedViews 同序）——
+    std::vector<std::vector<cv::Point3f>> diagObj;              // 物点（板系）
+    std::vector<std::vector<cv::Point2f>> diagRawL, diagRawR;   // 原始观测圆心（算子链输出）
+    std::vector<std::vector<cv::Point2f>> diagUseL, diagUseR;   // 实际进标定的圆心（偏心补偿后）
 };
 
 CameraChainOutput runCameraChain(const std::vector<CameraViewData>& views,

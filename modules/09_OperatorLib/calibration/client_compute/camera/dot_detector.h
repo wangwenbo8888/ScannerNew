@@ -37,18 +37,7 @@ struct DotDetectResult {
 
 DotDetectResult detectDots(const cv::Mat& gray8u, const DotDetectParams& p = {});
 
-// ---------------------------------------------------------------------------
-// 261123 亚像素中心细化：blob 质心 → 局部 Otsu＋轮廓＋椭圆拟合（~0.1px 精度）。
-// 工厂 ZernikeEdge＋EllipseFit 链的轻量替代——numberBoard 已解决"找点"，
-// 此处只做"提精度"。对每个近似中心取局部 ROI、二值化、取最近轮廓、拟合椭圆。
-// 失败的点保留原质心（不剔除——校准链容忍少量次优点）。
-//   gray: 原始灰度图（CV_8UC1）
-//   centers: numberBoard 输出的 blob 质心（近似中心）
-//   radiusPx: 圆点在该帧的预计半径（像素；spec.dotRadiusMm × fx / distMm）
-// 返回：细化后的中心（与输入一一对应；失败的点＝原值）
-// ---------------------------------------------------------------------------
-std::vector<cv::Point2f> refineDotCenters(const cv::Mat& gray,
-                                          const std::vector<cv::Point2f>& centers,
-                                          double radiusPx);
+// 261123 的自研亚像素细化 refineDotCenters（局部 Otsu＋轮廓＋cv::fitEllipse）已于 261129 删除：
+// 标定用圆心＝本链（算子库 ZernikeEdge＋EllipseFit）的原生输出，不再二次拟合。
 
 }  // namespace scal

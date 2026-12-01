@@ -31,7 +31,9 @@ LaserPJCResult RunProjectorJointCalib(
     in.principalPoint = out.diag.principal;
     in.initialT = cfg.initialT;            // 默认 {80,3,3}mm（可配；扰动实验 M4/Q3）
     in.baseline = out.diag.baselineMm;     // |P2(0,3)|/fx
-    in.enableRightTerm = false;            // F8 默认关（AGENTS 禁令）——强制不启用
+    // F8 右目残差（261129 人工批准启用；算子默认仍 false）：仅 baseline>0 时生效（AGENTS 禁令），
+    // baseline 恒由 P1/P2 派生。权重取算子默认（1px uR ≡ 1px Sampson）。
+    in.enableRightTerm = cfg.pjcRightTerm && out.diag.baselineMm > 0.0;
 
     // opParams 缺省=ProjectorJointCalibParams 结构体默认=R4A L3 口径
     // （minPoses=5/minPointsPerPose=50/maxIter=100/conv=1e-8/planeFit=0.6/
