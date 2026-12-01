@@ -15,6 +15,7 @@
 #include "PostProcessWorkflow.h" // 04（后处理进度回调——P1-1 UI 入口）
 #include "pipelines/scan/ScanTypes.h"           // IMarkerFuse（261027 自 FuseConsumer.h 迁入）
 #include "pipelines/scan/FrameObsAccumulator.h" // 07 obs（excludeMarkerObs 契约）
+#include "pipelines/photogram/PhotogrammetryAdapter.h"   // 261129 摄影测量后台重建（07）
 #include "file_io.h"
 #include "UiTokens.h"
 #include "PerfMonitor.h"   // A-T17：updateInfoSection 内 perfMonitor()->poll() 需完整类型
@@ -26,6 +27,7 @@
 #include "modules/08_DeviceManager/ParamStore.h"      // ParamEntry::Source
 #include "modules/08_DeviceManager/HardwareMonitor.h" // 261018 相机预览 GPU 行（snapshot 完整类型）
 #include "modules/08_DeviceManager/DeviceManager.h"   // setParam 三路联动（完整类型）
+#include "calibration/client_compute/client_calib_compute.h"   // 261128 标定结果类型（精度弹窗逐项展示）
 
 #include <algorithm>
 #include <chrono>
@@ -46,6 +48,7 @@
 #include <QResizeEvent>
 #include <QMoveEvent>     // 261017 表盘跟随主窗口移动/最小化
 #include <QTimer>
+#include <QDateTime>   // 261129 键盘态同步：手势到达时刻（拒因红闪只认紧跟的手势）
 #include <QScrollArea>
 #include <QButtonGroup>
 #include <QCursor>
@@ -57,6 +60,12 @@
 #include <QStatusBar>
 #include <QProgressDialog>
 #include <QProgressBar>   // 261128 客户端标定姿态进度条（视图底部）
+#include <QDialog>        // 261128 客户端标定精度弹窗
+#include <QDialogButtonBox>
+#include <QLabel>
+#include <QColor>
+#include <QBrush>
+#include <QTableWidget>
 #include <QGridLayout>     // 虚拟按键表盘（261002 临时测试机）
 #include <cstdio>
 #include <cstring>   // 261017 STL 三角面计数（二进制头 uint32 读取）
@@ -226,6 +235,17 @@ MainWindow::MainWindow(AppContext* appCtx, QWidget *parent) : QMainWindow(parent
                     }, Qt::QueuedConnection);
                 }
             }, Qt::QueuedConnection);
+        });
+        // 261128 客户端标定计算流程：进度/完成回调在计算线程触发 → queued 切 UI
+        m_appCtx->setClientCalibProgressCallback(
+            [this](const std::string& stage, double fraction, const std::string& detail) {
+            QMetaObject::invokeMethod(this, [this, stage, fraction, detail]() {
+                onClientCalibProgress(QString::fromStdString(stage),
+                                      static_cast<int>(fraction * 100.0), QString::fromStdString(detail));
+            }, Qt::QueuedConnection);
+        });
+        m_appCtx->setClientCalibDoneCallback([this]() {
+            QMetaObject::invokeMethod(this, [this]() { onClientCalibComputeDone(); }, Qt::QueuedConnection);
         });
         // 261017 后处理完成 → 「三角面 001」计数刷新（用户口径：点云三角化在后
         // 处理——计数随 STL 产物刷新，导入网格仅外部来源）。回调在 postThread_
@@ -495,7 +515,7 @@ MainWindow::MainWindow(AppContext* appCtx, QWidget *parent) : QMainWindow(parent
                     const int64_t newState = ev.param2;
                     QMetaObject::invokeMethod(this, [this, newState]() {
                         updateStateIndicator(static_cast<Scanner::service::SystemState>(newState));
-                        updateVirtualKeypadStates();      // P-键盘态同步：灰化/恢复表盘
+                        updateVirtualKeypadStates();      // 表盘状态标签（灰化已由 08 掩码事件 119 驱动）
                         updateParamPanelStates();         // 261004 P3：参数面板滑条置灰同步
                     }, Qt::QueuedConnection);
                 });
@@ -621,18 +641,27 @@ MainWindow::MainWindow(AppContext* appCtx, QWidget *parent) : QMainWindow(parent
                                 p2 == 1 ? QStringLiteral("精细扫描")
                               : p2 == 2 ? QStringLiteral("深孔扫描")
                                         : QStringLiteral("面片扫描")));
+                            onDeviceModeSwitched(static_cast<int>(p2));   // 261129：模式键红框迁移
+                        } else if (p1 == 118) {     // 261129 手势到达（实体帧/虚拟注入同源）
+                            onVkeyGesture(static_cast<int>(p2) / 10, static_cast<int>(p2) % 10);
+                        } else if (p1 == 119) {     // 261129 键盘可用掩码（08 单一事实源）
+                            m_keypadMask = static_cast<quint16>(p2);
+                            applyVkeyMask();
                         } else if (p1 == 120) {     // 执行结果/拒因（P-3：红底横幅）
                             // p2 拒因码：1=已急停 2=标点会话隔离 3=会话中改密度防呆
                             // 4=换档失败已回弹 5=未就绪（261004 S2 按键族拒）
                             // 6=已扫描·分辨率锁定（261004 §3.3.3 ①补充——开扫前才可设）
-                            if (m_menuDlg) m_menuDlg->hide();   // 急停/拒因关菜单弹窗
+                            // 7=门禁拦/预留手势（261129 键盘态同步——实体键被拦可见）
+                            //（120,7 不关菜单弹窗：08 菜单态未变，如「菜单内双击」被丢）
+                            if (m_menuDlg && p2 != 7) m_menuDlg->hide();
+                            onVkeyRejected();                          // 261129：被拒键红闪
                             showBanner(p2 == 1 ? QStringLiteral("已急停")
                                              : p2 == 2 ? QStringLiteral("标点会话·模式锁定")
                                              : p2 == 3 ? QStringLiteral("会话中·密度锁定")
                                              : p2 == 4 ? QStringLiteral("换档失败已回弹")
                                              : p2 == 5 ? QStringLiteral("待机不可调——先就绪（菜单②或模式键）")
                                              : p2 == 6 ? QStringLiteral("已扫描·分辨率锁定（⑤重置后可调）")
-                                                       : QStringLiteral("操作被拒"),
+                                                       : p2 == 7 ? QStringLiteral("当前状态不可用此键") : QStringLiteral("操作被拒"),
                                          true);
                         }
                     }, Qt::QueuedConnection);
@@ -767,6 +796,121 @@ void MainWindow::onReloadPointCloud()
     // 扫描单工件点量级远低于此，全量加载浪费时间）
     m_3dView->loadTestDataFromPLY("D:/pointcloud_100M.ply", 30000000);
 }
+
+// ===== 261129 摄影测量（Task 10）：导航按钮 → 目录选择 → 后台重建 → 摘要 =====
+void MainWindow::onPhotogramClicked()
+{
+    auto* adapter = m_appCtx ? m_appCtx->photogramAdapter() : nullptr;
+    if (!adapter) {
+        QMessageBox::warning(this, QStringLiteral("摄影测量"), QStringLiteral("适配器未装配"));
+        return;
+    }
+    if (adapter->isRunning()) {
+        QMessageBox::information(this, QStringLiteral("摄影测量"),
+                                 QStringLiteral("重建已在进行中，请等待完成"));
+        return;
+    }
+    const QString dir = QFileDialog::getExistingDirectory(
+        this, QStringLiteral("选择照片目录（png/jpg，190 张级批次）"), QString());
+    if (dir.isEmpty()) return;
+
+    // 进度弹窗（客户端标定同款模式；取消按钮=stop 的 cancel+join）
+    if (m_photogramDlg) { m_photogramDlg->deleteLater(); m_photogramDlg = nullptr; }
+    m_photogramDlg = new QProgressDialog(
+        QStringLiteral("摄影测量重建中…"), QStringLiteral("取消"), 0, 100, this);
+    m_photogramDlg->setWindowModality(Qt::WindowModal);
+    m_photogramDlg->setMinimumDuration(0);
+    m_photogramDlg->setAutoClose(false);
+    m_photogramDlg->setAutoReset(false);
+    m_photogramDlg->setValue(0);
+    m_photogramDlg->show();
+    connect(m_photogramDlg, &QProgressDialog::canceled, this, [this, adapter]() {
+        adapter->stop();   // cancel+join（重建阶段级取消；结果不弹摘要）
+        if (m_photogramDlg) { m_photogramDlg->deleteLater(); m_photogramDlg = nullptr; }
+    });
+
+    // 进度出口（worker 线程 → queued 进 UI 槽）
+    adapter->setProgressSink([this](int percent, const std::string& stage) {
+        QMetaObject::invokeMethod(
+            this, [this, percent, stage]() { onPhotogramProgress(percent, QString::fromStdString(stage)); },
+            Qt::QueuedConnection);
+    });
+    // 终局出口（AppContext 合账后转发；worker 线程 → queued 进 UI 槽）
+    m_appCtx->setPhotogramFinishedCallback([this](bool ok, const calib::PhotogramResult&) {
+        QMetaObject::invokeMethod(this, [this, ok]() { onPhotogramFinished(ok); },
+                                  Qt::QueuedConnection);
+    });
+
+    adapter->attachPhotoDir(dir.toStdString());
+    const auto res = adapter->start();
+    if (!res.success) {
+        if (m_photogramDlg) { m_photogramDlg->deleteLater(); m_photogramDlg = nullptr; }
+        QMessageBox::warning(this, QStringLiteral("摄影测量"),
+                             QString::fromStdString(res.message));
+    }
+}
+
+void MainWindow::onPhotogramProgress(int percent, const QString& stage)
+{
+    if (!m_photogramDlg) return;
+    m_photogramDlg->setValue(percent);
+    m_photogramDlg->setLabelText(stage.isEmpty() ? QStringLiteral("摄影测量重建中…")
+                                                 : stage);
+}
+
+void MainWindow::onPhotogramFinished(bool ok)
+{
+    if (m_photogramDlg) { m_photogramDlg->deleteLater(); m_photogramDlg = nullptr; }
+    const auto* r = m_appCtx ? m_appCtx->photogramAdapter() : nullptr;
+    if (!r) return;
+    const auto& res = r->lastResult();
+    // —— 261129 Task 11：A/B 级点场 → 3D 标志点显示（03 loadMarkerPoints 空法线
+    // 重载＋相机最优取景——扫描标志点同款显示路径复用）——
+    if (res.converged) {
+        std::vector<osg::Vec3> pts;
+        pts.reserve(res.points.size());
+        for (const auto& p : res.points)
+            if (p.grade == calib::PointGrade::A || p.grade == calib::PointGrade::B)
+                pts.emplace_back((float)p.X, (float)p.Y, (float)p.Z);
+        if (!pts.empty()) {
+            m_3dView->loadMarkerPoints(pts, std::vector<osg::Vec3>());
+            m_3dView->fitCloudOptimal(pts);
+            if (m_cloudItem001)
+                m_cloudItem001->setText(0, QStringLiteral("点云数据 001 (%1)")
+                                                    .arg(pts.size()));
+        }
+    }
+    if (!ok || !res.converged) {
+        QMessageBox::warning(
+            this, QStringLiteral("摄影测量"),
+            QStringLiteral("重建未收敛（照片不足/不成网/标尺点缺失）。\n相机 %1 / 点 %2")
+                .arg(res.poses.size())
+                .arg(res.points.size()));
+        return;
+    }
+    // A/B 分级计数（终门 F 口径的展示面）
+    int nA = 0, nB = 0;
+    for (const auto& p : res.points) {
+        if (p.grade == calib::PointGrade::A) ++nA;
+        else if (p.grade == calib::PointGrade::B) ++nB;
+    }
+    QString bars;
+    for (int i = 0; i < 2; ++i)
+        bars += QStringLiteral("标尺 %1: 残差 %2 mm\n")
+                    .arg(i + 1)
+                    .arg(std::abs(res.scaleBarResidual[i]), 0, 'f', 4);
+    QMessageBox::information(
+        this, QStringLiteral("摄影测量完成"),
+        QStringLiteral("相机 %1 台\n测量点 %2（A 级 %3 / B 级 %4）\n"
+                        "拟合 rms %5 px\n%6")
+            .arg(res.poses.size())
+            .arg(res.points.size())
+            .arg(nA)
+            .arg(nB)
+            .arg(res.rms2dPx, 0, 'f', 4)
+            .arg(bars));
+}
+
 
 // 261128 换位提示文案（沙盒 gui_capture.cpp postureHint 同款）：按站位目标的倾斜/方位给出
 // 持机动作——az0=俯视（抬高）/az180=仰视（放低）/az90=右移+左转/az270=左移+右转
@@ -1148,6 +1292,24 @@ void MainWindow::updateClientCalibUi() {
             QStringLiteral("✔ 客户端标定采集完成：%1 站 → %2")
                 .arg(s.total).arg(QString::fromStdString(s.outDir)), 20000);
         if (m_clientCalibTimer) m_clientCalibTimer->stop();
+        // 261128 流程：全部站采完 → 自动标定（工作线程＋进度框）→ 精度弹窗
+        //（onClientCalibComputeDone）→ 确认保存后更新标定参数
+        if (s.total > 0 && s.captured >= s.total && !m_appCtx->clientCalibComputing()) {
+            const auto cr = m_appCtx->startClientCalibCompute();
+            if (cr.success) {
+                if (m_clientCalibProgDlg) { m_clientCalibProgDlg->deleteLater(); m_clientCalibProgDlg = nullptr; }
+                m_clientCalibProgDlg = new QProgressDialog(QStringLiteral("客户端标定中……"), QString(),
+                                                           0, 100, this);
+                m_clientCalibProgDlg->setWindowModality(Qt::WindowModal);
+                m_clientCalibProgDlg->setMinimumDuration(0);
+                m_clientCalibProgDlg->setAutoClose(false);
+                m_clientCalibProgDlg->setAutoReset(false);
+                m_clientCalibProgDlg->show();
+            } else {
+                statusBar()->showMessage(
+                    QStringLiteral("标定计算无法启动：%1").arg(QString::fromStdString(cr.message)), 10000);
+            }
+        }
         return;
     }
     if (s.frames != m_clientCalibLastTick) {            // 帧流停：3s 无新帧 → 提示并收口
@@ -1233,6 +1395,184 @@ void MainWindow::updateClientCalibUi() {
         msg += QStringLiteral("未识别到标定板——对准板心");
     }
     statusBar()->showMessage(msg);
+}
+
+// 261128 标定计算进度框（计算线程回调经 queued 到此）
+void MainWindow::onClientCalibProgress(const QString& stage, int percent, const QString& detail) {
+    if (!m_clientCalibProgDlg) return;
+    m_clientCalibProgDlg->setValue(std::clamp(percent, 0, 100));
+    m_clientCalibProgDlg->setLabelText(QStringLiteral(
+        "<div style='color:#8B1A2B; font-weight:bold; font-size:15px;'>客户端标定</div>"
+        "<div style='color:#444; font-size:14px; padding-top:6px;'>%1（%2%）</div>"
+        "<div style='color:#888; font-size:12px;'>%3</div>")
+        .arg(stage).arg(percent).arg(detail));
+}
+
+// 261128 标定计算完成 → 精度弹窗：逐项对照厂家标定（验收线），确认后保存更新参数
+// 261128 客户端标定计算完成 → 「标定精度」弹窗：结论行（通过/降级/未通过）＋逐项表格（本次结果｜厂家标定｜
+// 验收线｜结论）＋相机/激光摘要＋内参择优结论 → 用户选「保存并更新标定参数」或「放弃」。
+// 保存规则（261129 人工定）：激光相关项未过＝禁止保存；相机相关项未过＝可保存但有橙色提示。
+void MainWindow::onClientCalibComputeDone() {
+    if (m_clientCalibProgDlg) { m_clientCalibProgDlg->close(); m_clientCalibProgDlg->deleteLater(); m_clientCalibProgDlg = nullptr; }
+    if (!m_appCtx) return;
+    Scanner::calibration::ClientCalibComputeResult r;
+    if (!m_appCtx->clientCalibComputeResult(r)) {
+        QMessageBox::warning(this, QStringLiteral("标定精度"), QStringLiteral("没有标定结果——请重新采集"));
+        return;
+    }
+    const bool normal = r.overall == "Normal";
+    const bool degraded = r.overall == "Degraded";
+    // 261129 人工定：激光相关项（pjc*/laser*/cmtt*）未过＝激光组质量不达标，禁止保存——保存会把比现役
+    // 差的激光表写进去；相机相关项未过仍可保存（下方有提示）
+    QStringList laserFails;
+    for (const auto& m : r.metrics) {
+        const QString n = QString::fromStdString(m.name);
+        if (m.pass) continue;
+        if (n.startsWith("pjc") || n.startsWith("laser") || n.startsWith("cmtt")) laserFails << n;
+    }
+    const bool laserDegraded = !laserFails.isEmpty();
+    const bool canSave = r.success && r.overall != "Fault" && !laserDegraded;
+
+    // —— 弹窗骨架：结论行 ——
+    QDialog dlg(this);
+    dlg.setWindowTitle(QStringLiteral("标定精度"));
+    dlg.setMinimumWidth(620);
+    auto* lay = new QVBoxLayout(&dlg);
+    auto* verdict = new QLabel(normal ? QStringLiteral("✔ 标定通过：各项达到验收线")
+                                      : degraded ? QStringLiteral("⚠ 标定降级：有未达验收线的项，建议重新采集")
+                                                 : QStringLiteral("✘ 标定未通过：%1").arg(QString::fromStdString(r.message)));
+    verdict->setStyleSheet(normal ? "color:#2d8a2d; font-size:18px; font-weight:bold;"
+                                  : degraded ? "color:#b8641a; font-size:18px; font-weight:bold;"
+                                             : "color:#c0392b; font-size:18px; font-weight:bold;");
+    verdict->setWordWrap(true);
+    lay->addWidget(verdict);
+
+    // —— 表格三件：门禁项中文名 / 「厂家标定」参照值 / 数值格式化（过大过小用科学计数并附定点）——
+    auto titleOf = [](const std::string& n) -> QString {
+        if (n == "intrinsicRmsL") return QStringLiteral("内参重投影误差（左相机）");
+        if (n == "intrinsicRmsR") return QStringLiteral("内参重投影误差（右相机）");
+        if (n == "stereoReproj")  return QStringLiteral("立体重投影误差");
+        if (n == "epipolarMean")  return QStringLiteral("极线误差");
+        if (n == "pjcRms")        return QStringLiteral("激光线平面拟合残差");
+        if (n == "pjcCondition")  return QStringLiteral("激光拟合条件数");
+        if (n == "tempTableEntries") return QStringLiteral("温度表档数");
+        if (n == "cmttSize")      return QStringLiteral("激光温度表");
+        if (n == "mapFailViews")  return QStringLiteral("映射失败视图数");
+        if (n == "rejectedRatio") return QStringLiteral("剔除视图比例");
+        if (n == "validRoiL")     return QStringLiteral("矫正有效区域（左）");
+        return QString::fromStdString(n);
+    };
+    auto factoryRef = [](const std::string& n) -> QString {
+        if (n == "intrinsicRmsL" || n == "intrinsicRmsR") return QStringLiteral("0.042 px");
+        if (n == "stereoReproj")  return QStringLiteral("0.070 px");
+        if (n == "epipolarMean")  return QStringLiteral("0.279 px");
+        if (n == "pjcRms")        return QStringLiteral("T 组 0.541 / V 组 0.082");
+        if (n == "tempTableEntries") return QStringLiteral("61 档");
+        return QStringLiteral("—");
+    };
+    auto fmt = [](double v, const std::string& unit) {
+        const QString u = QString::fromStdString(unit);
+        if (std::abs(v) >= 1e5 || (v != 0.0 && std::abs(v) < 1e-3))
+            return QStringLiteral("%1%3（%2）").arg(v, 0, 'g', 4).arg(v, 0, 'f', 4).arg(u);
+        return QStringLiteral("%1%2").arg(v, 0, 'f', 4).arg(u);
+    };
+    // —— 逐项表格：项目｜本次结果｜厂家标定｜验收线｜结论（通过绿/未过红）——
+    auto* table = new QTableWidget(static_cast<int>(r.metrics.size()), 5, &dlg);
+    table->setHorizontalHeaderLabels({QStringLiteral("项目"), QStringLiteral("本次结果"),
+                                     QStringLiteral("厂家标定"), QStringLiteral("验收线"), QStringLiteral("结论")});
+    table->verticalHeader()->setVisible(false);
+    table->horizontalHeader()->setStretchLastSection(true);
+    table->setEditTriggers(QAbstractItemView::NoEditTriggers);
+    table->setSelectionMode(QAbstractItemView::NoSelection);
+    for (int i = 0; i < static_cast<int>(r.metrics.size()); ++i) {
+        const auto& m = r.metrics[static_cast<size_t>(i)];
+        auto mk = [](const QString& t) { auto* it = new QTableWidgetItem(t); return it; };
+        table->setItem(i, 0, mk(titleOf(m.name)));
+        table->setItem(i, 1, mk(fmt(m.value, m.unit)));
+        table->setItem(i, 2, mk(factoryRef(m.name)));
+        table->setItem(i, 3, mk(fmt(m.threshold, m.unit)));
+        auto* res = mk(m.pass ? QStringLiteral("通过") : QStringLiteral("未过"));
+        res->setForeground(m.pass ? QBrush(QColor(0x2d, 0x8a, 0x2d)) : QBrush(QColor(0xc0, 0x39, 0x2b)));
+        table->setItem(i, 4, res);
+    }
+    table->resizeColumnsToContents();
+    lay->addWidget(table);
+    // —— 摘要行：相机（视图/内参/极线）＋激光（成败/线数/残差）＋温度表 ——
+    auto* info = new QLabel(
+        QStringLiteral("相机：有效视图 %1/%2　fx(左)=%3　cx(左)=%4　cy(左)=%5　极线=%6 px<br>"
+                       "激光：%7　PJC 线数=%8　残差=%9<br>温度表：%10")
+            .arg(r.viewsUsed).arg(r.viewsTotal)
+            .arg(r.fxL, 0, 'f', 2).arg(r.cxL, 0, 'f', 2).arg(r.cyL, 0, 'f', 2)
+            .arg(r.epipolarMean, 0, 'f', 3)
+            .arg(r.laserOk ? QStringLiteral("成功") : QStringLiteral("失败"))
+            .arg(r.lineCount).arg(r.pjcRms, 0, 'g', 4)
+            .arg(r.cmttOk ? QStringLiteral("已生成") : QString::fromStdString(r.cmttMessage)));
+    info->setStyleSheet("color:#666; font-size:13px;");
+    info->setWordWrap(true);
+    lay->addWidget(info);
+    // —— 内参择优结论行（新解 vs 现役内参，同一批观测比较；261129）——
+    if (r.intrinsicCompared) {   // 261129 内参择优结论（现役内参 vs 新解，同一批观测比较）
+        auto* isel = new QLabel(
+            QStringLiteral("内参择优：新解 %1 / %2 px　现役内参 %3 / %4 px　→　%5")
+                .arg(r.rmsNewL, 0, 'f', 4).arg(r.rmsNewR, 0, 'f', 4)
+                .arg(r.rmsOldL, 0, 'f', 4).arg(r.rmsOldR, 0, 'f', 4)
+                .arg(r.intrinsicAdoptedNew ? QStringLiteral("采用新解内参")
+                                           : QStringLiteral("沿用现役内参（外参与激光已在其下重解）")));
+        isel->setStyleSheet("color:#666; font-size:13px;");
+        isel->setWordWrap(true);
+        lay->addWidget(isel);
+    } else if (!r.intrinsicNote.empty()) {
+        auto* isel = new QLabel(QStringLiteral("内参择优：%1").arg(QString::fromStdString(r.intrinsicNote)));
+        isel->setStyleSheet("color:#666; font-size:13px;");
+        isel->setWordWrap(true);
+        lay->addWidget(isel);
+    }
+    if (degraded && canSave) {
+        auto* warn = new QLabel(QStringLiteral("注意：有未达验收线的项。保存将用本次结果替换现役标定参数"
+                                               "（现役参数会先自动备份）。建议放弃并重新采集。"));
+        warn->setStyleSheet("color:#b8641a; font-size:13px;");
+        warn->setWordWrap(true);
+        lay->addWidget(warn);
+    }
+    // —— 按钮：放弃 / 保存并更新标定参数（降级时文案明示"仍然保存"）；不可保存时灰化并给出原因 ——
+    // 保存规则见函数头：激光项未过 → 禁止保存（红字说明）；相机项未过 → 可保存（橙字提醒）
+    auto* buttons = new QDialogButtonBox(QDialogButtonBox::Cancel, &dlg);
+    auto* saveBtn = buttons->addButton(degraded ? QStringLiteral("仍然保存并更新标定参数")
+                                                : QStringLiteral("保存并更新标定参数"),
+                                       QDialogButtonBox::AcceptRole);
+    saveBtn->setEnabled(canSave);
+    if (laserDegraded) {
+        auto* lw = new QLabel(QStringLiteral(
+            "✘ 激光标定未达验收线（%1），不能保存：保存会用比现役更差的激光参数替换现役标定。"
+            "建议检查标定板摆放与激光预热后重新采集。").arg(laserFails.join(QStringLiteral("、"))));
+        lw->setStyleSheet("color:#c0392b; font-size:13px;");
+        lw->setWordWrap(true);
+        lay->addWidget(lw);
+    }
+    if (!canSave)
+        saveBtn->setToolTip(laserDegraded ? QStringLiteral("激光标定未达验收线，不能保存")
+                                           : QStringLiteral("标定未通过，不能保存"));
+    buttons->button(QDialogButtonBox::Cancel)->setText(QStringLiteral("放弃"));
+    lay->addWidget(buttons);
+    QObject::connect(buttons, &QDialogButtonBox::accepted, &dlg, &QDialog::accept);
+    QObject::connect(buttons, &QDialogButtonBox::rejected, &dlg, &QDialog::reject);
+
+    if (dlg.exec() != QDialog::Accepted) {
+        statusBar()->showMessage(QStringLiteral("已放弃本次标定结果——现役标定参数未改动"), 8000);
+        return;
+    }
+    std::string backup;
+    const auto ar = m_appCtx->applyClientCalibration(&backup);
+    if (ar.success) {
+        QMessageBox::information(
+            this, QStringLiteral("标定精度"),
+            QStringLiteral("标定参数已更新。\n旧参数备份于：%1\n新的标定参数从下一次扫描开始生效。")
+                .arg(QString::fromStdString(backup)));
+        statusBar()->showMessage(QStringLiteral("✔ 标定参数已更新（旧档备份 %1）").arg(QString::fromStdString(backup)), 15000);
+    } else {
+        QMessageBox::warning(this, QStringLiteral("标定精度"),
+            QStringLiteral("标定参数保存失败：%1\n现役标定参数未改动。").arg(QString::fromStdString(ar.message)));
+    }
 }
 
 // P0-3 编辑门禁唯一事实源：经 AppContext::canEnterEditSession()（SM==S2 或暂停
@@ -1667,11 +2007,13 @@ void MainWindow::showScanReadyPrompt(const QString& modeTitle, int btnIdx) {
 // 路径完全同链（文本行→手势环→KeySemantics→动作）——表盘点按即等价真机按键；
 // 下键（第五键）260831 协议 G01 键位白名单无此键（McuFrame.cpp parseG01Payload
 // 仅 U/L/M/R）——置灰标注，待协议方补充后启用。
-// P-键盘态同步（§3.2.5 七态矩阵）：StateChanged 事件驱动灰化/恢复——
-// S1/S3/S6/S7 全拦态＝除逃生类（M 长按/U 长按）外全灰；S2/S4/S5＝恢复可用
-// （功能口拒〔未就绪/标点隔离/防呆〕的键仍可按——拒因经横幅 p1=120 可见，
-// 「拒＝可按但有反馈」与「拦＝无效直接灰」区分，设计 §3.2.5 定版口径）
-void MainWindow::showVirtualKeypad() {
+// P-键盘态同步（261129 改版）：灰化依据＝08 的 15 位可用掩码（事件 119）；按压高亮＝事件
+// 118；原界面自判的七态矩阵（「拦＝灰、拒＝亮」）已删——人裁定「拒＝灰」，与实体键受理一致
+// 261129 可隐藏：用户点 ✕ 后（m_vkeyHidden）本函数的自动调用（启动/就绪窗/标定回退）
+// 直接返回不再弹出；工具栏「⌨ 按键」传 force=true 显式打开并清标记
+void MainWindow::showVirtualKeypad(bool force) {
+    if (force) m_vkeyHidden = false;
+    else if (m_vkeyHidden) return;                 // 自动弹出尊重「用户已隐藏」
     if (!m_vkeyPad) {
         m_vkeyPad = new QDialog(this);   // 261017 用户口径：挂主窗——跟随移动/最小化同隐/不再压其它软件
         // 260705 卡片化（与菜单/全局优化弹窗/悬浮工具栏同风）：白底圆角无边框浮层
@@ -1700,12 +2042,7 @@ void MainWindow::showVirtualKeypad() {
         padClose->setStyleSheet(
             "QPushButton { border: none; color: #999; font-size: 13px; }"
             "QPushButton:hover { color: #c0392b; }");
-        connect(padClose, &QPushButton::clicked, this, [this]() {
-            if (!m_vkeyPad) return;
-            m_vkeyPad->hide();
-            m_vkeyPad->deleteLater();   // 表盘可随时收掉——不再常驻挡屏
-            m_vkeyPad = nullptr;
-        });
+        connect(padClose, &QPushButton::clicked, this, &MainWindow::hideVirtualKeypad);
         lay->addWidget(padClose, 0, 3, Qt::AlignRight | Qt::AlignTop);
         const QStringList gestures{
             QStringLiteral("单击"), QStringLiteral("双击"), QStringLiteral("长按")};
@@ -1779,7 +2116,8 @@ void MainWindow::showVirtualKeypad() {
         }
         auto* note = new QLabel(
             QStringLiteral("261002 临时测试机：经 G01 注入测试缝下发，与真机按键同链路\n"
-                           "蓝框＝可按 · 灰框＝当前态不可用（拦）或协议预留"),
+                           "蓝框＝可按 · 灰框＝当前不可用（门禁拦/功能口拒/协议预留）· 亮起＝实体键按下\n"
+                           "✕＝隐藏（不再自动弹出）；工具栏「⌨ 按键」重新打开"),
             m_vkeyPad);
         note->setStyleSheet("color:#888; font-size: 11px; padding: 2px;");
         note->setAlignment(Qt::AlignCenter);
@@ -1797,7 +2135,8 @@ void MainWindow::showVirtualKeypad() {
         });
         padTimer->start(500);
 
-        updateVirtualKeypadStates();                  // 首建即对齐当前态
+        applyVkeyMask();                           // 261129：按最近掩码渲染（未知＝全灰，等首个 119）
+        updateVirtualKeypadStates();               // 状态标签
         // 261017 用户口径：贴主窗口左缘垂直居中（repositionVkeyPad 跟随移动/缩放）
         m_vkeyPad->adjustSize();
         repositionVkeyPad();
@@ -1837,7 +2176,7 @@ void MainWindow::updateParamPanelStates() {
 }
 
 void MainWindow::updateVirtualKeypadStates() {
-    if (!m_vkeyPad) return;
+    if (!m_vkeyPad || !m_vkeyStateLbl) return;
     using S = Scanner::service::SystemState;
     auto* dm = m_appCtx ? m_appCtx->deviceManager() : nullptr;
     const auto s = (m_appCtx && m_appCtx->stateMachine())
@@ -1865,7 +2204,7 @@ void MainWindow::updateVirtualKeypadStates() {
             stateText += QStringLiteral(" · 校准采集中");
             hintText = QStringLiteral("（M 短按停止标定 或 跑完自动停）");
         } else if (blocking) {
-            hintText = QStringLiteral("（全灰——急停/回主界面已停用 261004）");
+            hintText = QStringLiteral("（全灰——当前态按键被拦）");
         } else {
             hintText = QStringLiteral("（可用）");
         }
@@ -1876,55 +2215,147 @@ void MainWindow::updateVirtualKeypadStates() {
             : "color: #27AE60; font-weight: bold; padding: 2px;");
     }
 
-    for (int r = 0; r < 5; ++r) {
-        for (int g = 0; g < 3; ++g) {
-            auto* btn = m_vkeyBtns[r][g];
-            if (!btn) continue;
-            // 261004 用户指令：急停（M长按）/回主界面（U长按）暂时停用——按钮
-            // 永久置灰（08 侧手势同弃，见 KeySemantics 逃生类停用注释）。
-            // ⚠ 两处配合缺一不可：①escape 并入 enabled 短路式须为 false（否则
-            // 常规分支 escape||… 恒真）；②停用按钮并入 reserved（否则非全拦态可用）
-            const bool isEscapeBtn = (r == 4 && g == 2) || (r == 0 && g == 2);
-            const bool escapeEnabled = false;
-            const bool escape = isEscapeBtn && escapeEnabled;
-            const bool reserved = (r == 1) || (r == 2 && g == 2) ||
-                                  (r == 3 && g >= 1) || (isEscapeBtn && !escapeEnabled);
-            bool enabled;
-            if (inCalib && !capturing) {
-                // 校准布防态：M 短按（开拍）可用；菜单/调节/切模式灰
-                enabled = (r == 4 && g == 0) || escape;
-            } else if (inCalib && capturing) {
-                // 261004 用户口径（急停停用后修订）：校准采集中 M 短按＝停止标定
-                // （captureToggle→stopCaptureOnLogic：N11 H0 收口＋灯序退出）。
-                // 原 261003「采集中 M 灰不可中断」口径作废——急停已停用，无停法不行
-                enabled = (r == 4 && g == 0);
-            } else {
-                enabled = escape || (!reserved && !blocking);
-            }
-            btn->setEnabled(enabled);
-            // 显式样式：可用＝蓝底白字（校准主操作）或白底蓝框（常规）；
-            // 不可用＝灰底半透明。isCalibMain 绿高亮＝布防待开拍（采集开始后
-            // M 转蓝＝可停，绿留给「开始」语义）
-            const bool isCalibMain = enabled && inCalib && !capturing && (r == 4 && g == 0);
-            btn->setStyleSheet(isCalibMain
-                ? QStringLiteral(
-                    "QPushButton { background-color: #27AE60; color: white;"
-                    " border: 2px solid #1E8449; border-radius: 6px;"
-                    " font-size: 15px; font-weight: bold; padding: 8px 12px; }"
-                    "QPushButton:hover { background-color: #2ECC71; }")
-                : enabled
-                ? QStringLiteral(
-                    "QPushButton { background-color: #E8F0FE; color: #1A5276;"
-                    " border: 1px solid #2980B9; border-radius: 6px;"
-                    " font-size: 14px; font-weight: bold; padding: 8px 12px; }"
-                    "QPushButton:hover { background-color: #D4E6F1; }"
-                    "QPushButton:pressed { background-color: #AED6F1; }")
-                : QStringLiteral(
-                    "QPushButton { background-color: #E8E8E8; color: #B0B0B0;"
-                    " border: 1px solid #D0D0D0; border-radius: 6px;"
-                    " font-size: 14px; padding: 8px 12px; }"));
-        }
+}
+// ============================================================================
+// 261129 键盘态同步（08 单一事实源 → 界面只渲染）
+// 行序 [0]=U [1]=D [2]=L [3]=R [4]=M；列序 [0]=单击 [1]=双击 [2]=长按
+// 灰/亮依据＝08 的 15 位可用掩码（事件 119，仅变化时发；m_keypadMask 持有最近值）
+// 掩码 0＝未知（表盘建成早于首个 119）→ 全灰，宁可先灰不先亮
+// ============================================================================
+// 表盘按钮三态样式＋两种闪烁（可用蓝/不可用灰/校准主操作绿；按压琥珀/被拒红）
+static QString vkeyStyleOn() {
+    return QStringLiteral(
+        "QPushButton { background-color: #E8F0FE; color: #1A5276;"
+        " border: 1px solid #2980B9; border-radius: 6px;"
+        " font-size: 14px; font-weight: bold; padding: 8px 12px; }"
+        "QPushButton:hover { background-color: #D4E6F1; }"
+        "QPushButton:pressed { background-color: #AED6F1; }");
+}
+static QString vkeyStyleOff() {
+    return QStringLiteral(
+        "QPushButton { background-color: #E8E8E8; color: #B0B0B0;"
+        " border: 1px solid #D0D0D0; border-radius: 6px;"
+        " font-size: 14px; padding: 8px 12px; }");
+}
+static QString vkeyStyleCalibMain() {
+    return QStringLiteral(
+        "QPushButton { background-color: #27AE60; color: white;"
+        " border: 2px solid #1E8449; border-radius: 6px;"
+        " font-size: 15px; font-weight: bold; padding: 8px 12px; }"
+        "QPushButton:hover { background-color: #2ECC71; }");
+}
+static QString vkeyStylePressed() {
+    return QStringLiteral(
+        "QPushButton { background-color: #F39C12; color: white;"
+        " border: 2px solid #D68910; border-radius: 6px;"
+        " font-size: 14px; font-weight: bold; padding: 8px 12px; }");
+}
+static QString vkeyStyleRejected() {
+    return QStringLiteral(
+        "QPushButton { background-color: #C0392B; color: white;"
+        " border: 2px solid #922B21; border-radius: 6px;"
+        " font-size: 14px; font-weight: bold; padding: 8px 12px; }");
+}
+
+void MainWindow::applyVkeyMask() {
+    if (!m_vkeyPad) return;
+    for (int r = 0; r < 5; ++r)
+        for (int g = 0; g < 3; ++g) applyVkeyStyle(r, g);
+}
+
+void MainWindow::applyVkeyStyle(int r, int g) {
+    auto* btn = m_vkeyBtns[r][g];
+    if (!btn) return;
+    if (r == m_vkeyFlashR && g == m_vkeyFlashG) return;   // 闪烁中——定时器到点再复原
+    const bool enabled = (m_keypadMask >> (r * 3 + g)) & 1;
+    btn->setEnabled(enabled);
+    auto* dm = m_appCtx ? m_appCtx->deviceManager() : nullptr;
+    // 校准布防待开拍：M 单击绿高亮（绿留给「开始」语义；采集开始后转蓝＝可停）
+    const bool isCalibMain = enabled && r == 4 && g == 0 && dm &&
+                             dm->isCalibCaptureArmed() && !dm->isCapturing();
+    btn->setStyleSheet(isCalibMain ? vkeyStyleCalibMain()
+                                   : enabled ? vkeyStyleOn() : vkeyStyleOff());
+}
+
+void MainWindow::onVkeyGesture(int row, int gesture) {
+    if (row < 0 || row > 4 || gesture < 1 || gesture > 3) return;
+    m_lastVkeyR = row;
+    m_lastVkeyG = gesture - 1;
+    m_lastVkeyMs = QDateTime::currentMSecsSinceEpoch();
+    flashVkey(row, gesture - 1, false);
+}
+
+void MainWindow::flashVkey(int r, int g, bool rejected) {
+    if (!m_vkeyPad || !m_vkeyBtns[r][g]) return;
+    if (!m_vkeyFlashTimer) {
+        m_vkeyFlashTimer = new QTimer(this);
+        m_vkeyFlashTimer->setSingleShot(true);
+        connect(m_vkeyFlashTimer, &QTimer::timeout, this, [this]() {
+            const int r = m_vkeyFlashR, g = m_vkeyFlashG;
+            m_vkeyFlashR = m_vkeyFlashG = -1;
+            applyVkeyStyle(r, g);                 // 表盘已销毁则内部判空直返
+        });
     }
+    // 上一个还在闪的键先复原（连按不同键）
+    if (m_vkeyFlashR >= 0 && !(m_vkeyFlashR == r && m_vkeyFlashG == g)) {
+        const int pr = m_vkeyFlashR, pg = m_vkeyFlashG;
+        m_vkeyFlashR = m_vkeyFlashG = -1;
+        applyVkeyStyle(pr, pg);
+    }
+    m_vkeyFlashR = r;
+    m_vkeyFlashG = g;
+    m_vkeyBtns[r][g]->setStyleSheet(rejected ? vkeyStyleRejected() : vkeyStylePressed());
+    m_vkeyFlashTimer->start(rejected ? 450 : 250);
+}
+
+void MainWindow::onVkeyRejected() {
+    if (m_lastVkeyR < 0) return;                  // 无最近手势（UI 路径触发的拒因）：只横幅
+    // 只认紧跟手势的拒因（1.5s 内）——拖滑条触发的 120 不该让刚按过的键红闪
+    if (QDateTime::currentMSecsSinceEpoch() - m_lastVkeyMs > 1500) { m_lastVkeyR = -1; return; }
+    const int r = m_lastVkeyR, g = m_lastVkeyG;
+    m_lastVkeyR = -1;                             // 一次手势至多一次红闪
+    flashVkey(r, g, true);
+}
+
+// 261129：实体键切模式（117）→ 界面跟上：就绪窗文案＋模式键「停止扫描」红框迁到新模式键。
+// 只改显示——按键切模式对管线的作用路径（N10 灯＋随帧 captureMode）不变。
+// 游标→工具栏键：1 精细=4 ｜ 2 深孔=5 ｜ 3 面片=3（与 setScanButtonVisual 名表一致）
+void MainWindow::onDeviceModeSwitched(int modeCursor) {
+    if (!m_appCtx) return;
+    const int idx = modeCursor == 1 ? 4 : modeCursor == 2 ? 5 : 3;
+    const QString title = modeCursor == 1 ? QStringLiteral("精细扫描")
+                         : modeCursor == 2 ? QStringLiteral("深孔扫描")
+                                           : QStringLiteral("面片扫描");
+    // 就绪窗可见＝会话已 arm 未开扫：文案与复原锚跟随新模式
+    if (m_scanReadyDlg && m_scanReadyDlg->isVisible() && m_scanReadyLabel) {
+        m_scanReadyBtnIdx = idx;
+        m_scanReadyLabel->setText(
+            QStringLiteral("%1 已就绪\n\n按设备【M 键】开始扫描（扫描中再按 M 停止）\n"
+                           "临时测试机无实体键：点「⌨ 按键」表盘中键【单击】").arg(title));
+    }
+    // 会话活：红框迁到新模式键（旧键复原）；界面经菜单②就绪的会话无红框则补上
+    if (m_appCtx->isScanSessionActive()) {
+        if (m_activeScanToolIdx >= 0 && m_activeScanToolIdx != idx)
+            setScanButtonVisual(m_activeScanToolIdx, false);
+        setScanButtonVisual(idx, true);
+        m_activeScanToolIdx = idx;
+    }
+}
+
+// 261129 可隐藏：✕＝隐藏（保留控件）；此后启动/就绪窗/标定回退的自动弹出不再冒出，
+// 直到工具栏「⌨ 按键」显式打开（showVirtualKeypad(true) 清标记）
+void MainWindow::hideVirtualKeypad() {
+    m_vkeyHidden = true;
+    if (m_vkeyPad) m_vkeyPad->hide();
+    statusBar()->showMessage(
+        QStringLiteral("虚拟按键表盘已隐藏——工具栏「⌨ 按键」可重新打开"), 3000);
+}
+
+void MainWindow::clearVkeyPointers() {
+    for (auto& row : m_vkeyBtns)
+        for (auto& b : row) b = nullptr;
+    m_vkeyStateLbl = nullptr;
+    m_vkeyFlashR = m_vkeyFlashG = -1;
 }
 
 // 单键扫描按钮态视觉：idx=2 标点/3 面片/4 精细/5 深孔——活跃＝红框＋红字"停止扫描"，
@@ -1960,7 +2391,7 @@ void MainWindow::setScanButtonVisual(int idx, bool active){
 void MainWindow::closeEvent(QCloseEvent *event)
 {
     // 261003：弹窗显式收（261017 起表盘已挂主窗随主窗销毁，保留统一收口无害）
-    if (m_vkeyPad) { m_vkeyPad->close(); delete m_vkeyPad; m_vkeyPad = nullptr; }
+    if (m_vkeyPad) { m_vkeyPad->close(); delete m_vkeyPad; m_vkeyPad = nullptr; clearVkeyPointers(); }   // 261129：防悬垂
     if (m_menuDlg) { m_menuDlg->close(); delete m_menuDlg; m_menuDlg = nullptr; }
     if (m_banner) { delete m_banner; m_banner = nullptr; }
     if (m_floatingToolbar) {
@@ -2046,8 +2477,8 @@ void MainWindow::changeEvent(QEvent *event)
     if (event->type() == QEvent::WindowStateChange) {
         if (isMinimized()) {
             if (m_vkeyPad) m_vkeyPad->hide();         // 261017：主窗最小化表盘同步隐藏
-        } else if (m_vkeyPad) {
-            m_vkeyPad->show();                        // 还原即回来（✕ 收掉则 m_vkeyPad=null 不复活）
+        } else if (m_vkeyPad && !m_vkeyHidden) {      // 261129：用户已隐藏的不随主窗还原复活
+            m_vkeyPad->show();                        // 还原即回来
             repositionVkeyPad();
         }
     }
@@ -2400,16 +2831,27 @@ QWidget *MainWindow::createNavBar()
     m_navLeftButtons.append(btnReloadCloud);
     connect(btnReloadCloud, &QPushButton::clicked, this, &MainWindow::onReloadPointCloud);
 
+    // 261129 摄影测量（Task 10）：目录照片 → 后台重建 → 摘要（07 适配器）
+    QPushButton *btnPhotogram = new QPushButton(QStringLiteral("摄影测量"));
+    btnPhotogram->setObjectName("navButton");
+    btnPhotogram->setFixedHeight(UiT::HNavBar);
+    btnPhotogram->setFixedWidth(75);
+    leftLayout->addWidget(btnPhotogram);
+    m_navLeftButtons.append(btnPhotogram);
+    connect(btnPhotogram, &QPushButton::clicked, this, &MainWindow::onPhotogramClicked);
+
     // 虚拟按键表盘（261002 临时测试机·无实体键）：弹窗模拟扫描仪面板五键
     QPushButton *btnVKeys = new QPushButton(QStringLiteral("⌨ 按键"));
     btnVKeys->setObjectName("navButton");
     btnVKeys->setFixedHeight(UiT::HNavBar);
     btnVKeys->setFixedWidth(64);
     btnVKeys->setToolTip(QStringLiteral(
-        "虚拟按键表盘（261002 临时测试机）：模拟扫描仪面板按键，G01 注入与真机同链路"));
+        "虚拟按键表盘（261002 临时测试机）：模拟扫描仪面板按键，G01 注入与真机同链路。\n"
+        "✕ 可隐藏——隐藏后不再自动弹出，点此键重新打开"));
     leftLayout->addWidget(btnVKeys);
     m_navLeftButtons.append(btnVKeys);
-    connect(btnVKeys, &QPushButton::clicked, this, &MainWindow::showVirtualKeypad);
+    // 261129：显式打开（force）——清「用户已隐藏」标记；auto 弹出路径不带 force
+    connect(btnVKeys, &QPushButton::clicked, this, [this]() { showVirtualKeypad(true); });
 
     layout->addWidget(leftGroup);
     layout->addStretch();

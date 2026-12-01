@@ -18,6 +18,7 @@
 #include <nlohmann/json.hpp>
 #include "sched/CpuTopology.h"   // 自检起点 CPU 拓扑记录（2026-09-01）
 #include "pipelines/scan/SimScanSource.h"   // 中段模拟提取源（UI 开关组装）
+#include "pipelines/photogram/PhotogrammetryAdapter.h"   // 261129 摄影测量后台重建（07）
 #include "file_io.h"             // fileio::importPLY（激光数据集文件装载）
 #include "CalibrationRepository.h"
 #include "WorkflowArtifactStore.h"   // ⑤重置 artifacts 清理（261004）
@@ -39,6 +40,7 @@
 #include "WorkflowContext.h"
 #include "ScanWorkflow.h"
 #include "CalibrationWorkflow.h"
+#include "calibration/client_compute/client_calib_compute.h"   // 261128 客户端标定计算链（09）
 #include <cstdio>    // 261128 客户端标定会话目录时间戳
 #include <ctime>
 #include "PostProcessWorkflow.h"
@@ -239,37 +241,45 @@ void AppContext::initialize() {
                 scanStartBusy_.store(true, std::memory_order_release);
                 scanStartThread_ = std::thread([this, gen]() {
                     Scanner::Result r = Scanner::Result::fail("未知");
-                    auto* repo = wfCtx_ ? wfCtx_->calibRepo() : nullptr;
-                    if (repo) {
-                        const auto st = repo->stereo();
-                        if (!st.cameraMatrixL.empty() && !st.cameraMatrixR.empty()) {
-                            Scanner::workflow::ScanCalibration c;
-                            c.cameraMatrixL = st.cameraMatrixL;
-                            c.cameraMatrixR = st.cameraMatrixR;
-                            c.distCoeffsL   = st.distCoeffsL;
-                            c.distCoeffsR   = st.distCoeffsR;
-                            c.R1 = st.R1;  c.R2 = st.R2;
-                            c.P1 = st.P1;  c.P2 = st.P2;
-                            c.Q = st.Q;
-                            c.imageSize = st.imageSize;
-                            c.valid = true;
-                            // 中段模拟提取（调试件）：UI「模拟数据」开关——置位则
-                            // 本会话装配模拟源（真机前端照常，提取结果替换；配准/
-                            // 融合/体素/渲染走生产代码）
-                            if (simExtract_.load(std::memory_order_relaxed)) {
-                                assembleSimSource();
+                    // 261129 保险：装配链路抛出的任何异常（如坏标定档致仓库解析 type_error）
+                    // 不得越过线程边界（std::terminate → abort）。统一转失败，走下方既有回滚。
+                    try {
+                        auto* repo = wfCtx_ ? wfCtx_->calibRepo() : nullptr;
+                        if (repo) {
+                            const auto st = repo->stereo();
+                            if (!st.cameraMatrixL.empty() && !st.cameraMatrixR.empty()) {
+                                Scanner::workflow::ScanCalibration c;
+                                c.cameraMatrixL = st.cameraMatrixL;
+                                c.cameraMatrixR = st.cameraMatrixR;
+                                c.distCoeffsL   = st.distCoeffsL;
+                                c.distCoeffsR   = st.distCoeffsR;
+                                c.R1 = st.R1;  c.R2 = st.R2;
+                                c.P1 = st.P1;  c.P2 = st.P2;
+                                c.Q = st.Q;
+                                c.imageSize = st.imageSize;
+                                c.valid = true;
+                                // 中段模拟提取（调试件）：UI「模拟数据」开关——置位则
+                                // 本会话装配模拟源（真机前端照常，提取结果替换；配准/
+                                // 融合/体素/渲染走生产代码）
+                                if (simExtract_.load(std::memory_order_relaxed)) {
+                                    assembleSimSource();
+                                } else {
+                                    simSource_.reset();
+                                }
+                                scanWf_->setSimSource(simSource_.get());
+                                scanWf_->setCalibration(c);
+                                r = scanWf_->initialize();
+                                if (r.success) r = scanWf_->start();
                             } else {
-                                simSource_.reset();
+                                r = Scanner::Result::fail("标定仓库数据为空——请先完成标定");
                             }
-                            scanWf_->setSimSource(simSource_.get());
-                            scanWf_->setCalibration(c);
-                            r = scanWf_->initialize();
-                            if (r.success) r = scanWf_->start();
                         } else {
-                            r = Scanner::Result::fail("标定仓库数据为空——请先完成标定");
+                            r = Scanner::Result::fail("无标定仓库");
                         }
-                    } else {
-                        r = Scanner::Result::fail("无标定仓库");
+                    } catch (const std::exception& e) {
+                        r = Scanner::Result::fail(std::string("扫描后台装配异常：") + e.what());
+                    } catch (...) {
+                        r = Scanner::Result::fail("扫描后台装配异常：未知异常");
                     }
                     if (!r.success) {
                         JMW_LOG_ERROR("app-AppContext",
@@ -673,6 +683,44 @@ void AppContext::initialize() {
         }
     });
 
+    // === 261129 摄影测量后台重建（Task 10）：组合根创建 + EventBus 接线（1810
+    // 完成/1811 失败）+ 终局合账（日志后转发 UI 回调——worker 线程，UI 侧自 queued）===
+    photogram_ = std::make_unique<Scanner::pipeline::PhotogrammetryAdapter>();
+    {
+        Scanner::pipeline::PipelineDeps deps;
+        deps.eventBus = eventBus_.get();
+        photogram_->configure(deps);
+    }
+    photogram_->setResultSink([this](const calib::PhotogramResult& r) {
+        JMW_LOG_INFO("app-AppContext",
+                     "[AppContext] 摄影测量终局: converged={} 相机={} 点={} rms={:.4}px",
+                     r.converged, r.poses.size(), r.points.size(), r.rms2dPx);
+        // —— 261129 Task 11：A/B 级点场 → 06 标志点仓库通道（setMarkers 整体
+        // 替换语义＝摄影测量场为新基准场；续扫 seed/导出口径与扫描标志点同源）——
+        if (r.converged && pointCloudBuffer_) {
+            std::vector<Scanner::data::MarkerRecord> recs;
+            recs.reserve(r.points.size());
+            for (const auto& p : r.points) {
+                if (p.grade != calib::PointGrade::A && p.grade != calib::PointGrade::B)
+                    continue;
+                Scanner::data::MarkerRecord rec;
+                rec.globalId = 0;   // 摄影测量场无扫描 globalId 语义（点 ID 供导出侧）
+                rec.pos = cv::Point3f((float)p.X, (float)p.Y, (float)p.Z);
+                rec.normal = cv::Vec3f(0.f, 0.f, 0.f);   // 无法线——渲染侧回退点精灵
+                recs.push_back(rec);
+            }
+            pointCloudBuffer_->setMarkers(recs);
+            JMW_LOG_INFO("app-AppContext",
+                         "[AppContext] 摄影测量点场落库: {} 点（A/B 级）", recs.size());
+        }
+        std::function<void(bool, const calib::PhotogramResult&)> cb;
+        {
+            std::lock_guard<std::mutex> lk(photogramMtx_);
+            cb = photogramFinishedCb_;
+        }
+        if (cb) { try { cb(r.converged, r); } catch (...) {} }
+    });
+
     JMW_LOG_INFO("app-AppContext", "[AppContext] 全部组件装配完成");
 
     // 抽检转储开关装配期读初值（261103 审查①）：重启后 UI 按钮态与
@@ -800,6 +848,8 @@ Scanner::Result AppContext::armCalibCapture() {
         return Scanner::Result::fail("设备未就绪——请等待自检完成（相机/串口）");
     if (!licensePassed())
         return Scanner::Result::fail("软件未授权——请重启软件输入验证码后重试");
+    // 261128 客户端标定会话若在进行：先收口（UI 旁路防呆——曝光/灯序补光回账本）
+    if (clientCalibFeeding_.load(std::memory_order_acquire)) stopClientCalibration();
     dm->startFrameStream([this](const Scanner::hal::StereoFrame& frame) {
         // ① 预览链：06 FrameBuffer（帧带 lightPhase 相位标记，消费方按灯型分派）
         if (frameBuffer_) {
@@ -844,6 +894,8 @@ Scanner::Result AppContext::armScanSession(Scanner::ScanMode mode) {
         JMW_LOG_WARN("app-AppContext", "[AppContext] 扫描点火被拦: 软件未授权");
         return Scanner::Result::fail("软件未授权——请重启软件输入验证码后重试");
     }
+    // 261128 客户端标定会话若在进行：先收口（UI 旁路防呆——曝光/灯序补光回账本）
+    if (clientCalibFeeding_.load(std::memory_order_acquire)) stopClientCalibration();
     // 帧流双投递注册（单槽语义：后注册生效）——就绪即挂：M 键开扫后帧直达预览/会话
     dm->startFrameStream([this, dm](const Scanner::hal::StereoFrame& frame) {
         // 261103 成簇归因终局口：相机回调到达间隔指纹（每 300 帧一条）——
@@ -1214,6 +1266,7 @@ void AppContext::shutdown() {
     if (scanWf_) scanWf_->cancelFinalBA();
     if (finishThread_.joinable()) finishThread_.join();         // 完成收尾线程（GBA 终局遍）先收
     if (devStartThread_.joinable()) devStartThread_.join();   // 设备启动收尾再关（防竞态）
+    if (clientCalibComputeThread_.joinable()) clientCalibComputeThread_.join();   // 261128 标定计算线程先收（线程内用到会话对象）
     if (hwMonitor_) hwMonitor_->stop();
     if (faultBridgeSubId_ != 0 && eventBus_)
         eventBus_->unsubscribe(faultBridgeSubId_);
@@ -1259,6 +1312,28 @@ std::string clientCalibStamp() {   // yyyyMMdd_HHmmss
 }
 } // namespace
 
+// 261128 客户端标定采集档（组合根定值；沙盒真机验证口径 261122/261123）：曝光 0.4ms、
+// 标记相位补光 B60、激光相位补光关死 B0；激光亮度取当前扫描档位账本值（标定激光
+// 亮度＝实扫档位）。
+// 261129 增益：实测不动（gainDbL/R<0＝不改）。主程序开相机固定 10dB 下左右白色反光圆片 100% 饱和
+//（峰值 255），曾试两侧降 0dB：右相机圆片合格（饱和 0.005、峰值 199），但相机残差没有变好
+//（0dB 会话 113801：rmsL 0.482/rmsR 0.424，对 162744 的 0.433/0.394），而激光链塌了——激光线核心
+// 在任何增益下都饱和（0dB/默认/10dB 线像素 p99 均 255），降增益只是让线变窄，提取前端（阈值左
+// 80/右 60＋腐蚀）把细线吃掉：T 组线段 307 → 33，同代码跑沙盒默认增益会话也只有 16。故圆片饱和
+// 不是残差主因（主因是板点位置偏差，见 09 client_compute 调查记录），成像维持 10dB。
+// ⚠ 261129 晚修订：上面"饱和不是主因"是基于板点修正**前**的 RMS（0.43~0.48，被板点误差主导）。
+//   板点修正后（0.51→0.18）剩余 0.17px 的首要瓶颈正是圆片饱和削边：标记帧圆点内部 100% 饱和、
+//   边缘仅 1px 过渡，亚像素圆心只剩量化噪声（厂家数据 0.04px）。增益仍不动（伤激光链），改走
+//   标记相位补光（见 startClientCalibration 的 JMW_CALIB_MARKER_FILL 试验口）。
+// 增益覆盖能力保留在 08（CalibLightProfile::gainDbL/R），缺省不启用。
+// 退出标定恢复原增益（08 DeviceManager::applyCalibProfileOnLogic）。
+// 原主仓灯序沿用扫描档位（账本曝光 1.40ms＋激光相位补光常开）：标记帧运动模糊
+//（实测圆片峰值仅 131、半径虚大 5.5px）、激光帧被补光淹没（261128 四会话实证：掩膜阈值上
+// 像素 57~59% 对沙盒 2%）——相机链精度受损、激光链不可用。08 侧曝光/增益仅临时覆盖相机、不写账本
+constexpr Scanner::device::DeviceManager::CalibLightProfile kClientCalibLightProfile{
+    /*active*/ true, /*markerFill*/ 60, /*laserPhaseFill*/ 0, /*exposureMs*/ 0.4,
+    /*gainDbL*/ -1.0, /*gainDbR*/ -1.0};
+
 Scanner::Result AppContext::startClientCalibration() {
     auto* dm = deviceManager_.get();
     if (!dm || !dm->isDeviceReady())
@@ -1267,6 +1342,8 @@ Scanner::Result AppContext::startClientCalibration() {
         return Scanner::Result::fail("软件未授权——请重启软件输入验证码后重试");
     if (clientCalibFeeding_.load())
         return Scanner::Result::fail("客户端标定会话已在进行");
+    if (clientCalibComputeRunning_.load())   // 261128 计算线程持有会话对象——计算中不得重建
+        return Scanner::Result::fail("客户端标定计算进行中——请等待计算完成后再采集");
     // 上一会话对象若仍在（停采后延迟释放）：此刻未喂帧，释放安全
     clientSession_.reset();
 
@@ -1391,8 +1468,26 @@ Scanner::Result AppContext::startClientCalibration() {
         clientCalibSnap_.running = false;
         return Scanner::Result::fail("客户端标定帧流挂接失败: " + rStream.message);
     }
-    // 4) 灯序（两帧制；08 内顺序铁律：相机先布防→再发 N10）
+    // 4) 灯序（两帧制；08 内顺序铁律：相机先布防→再发 N10）＋标定采集档（曝光 0.4ms/
+    //    激光相位补光关——须先于灯序 N10，首拍即按档组参）
     dm->setCalibTwoFrameMode(true);
+    {
+        // 261129 圆点去饱和试验口：标记相位补光可用环境变量临时覆盖（缺省 60，行为不变）。
+        // 背景：标记帧圆点内部 100% 饱和（255）、边缘仅 1px 过渡——亚像素圆心只剩量化噪声，
+        // 是相机残差 0.17px（厂家 0.04px）的首要瓶颈；激光相位补光本就为 0，只动标记相位
+        // 不影响激光链。用法：set JMW_CALIB_MARKER_FILL=30 → 启动 → 跑标定采集 → 离线看
+        // 圆点峰值/边缘宽度与残差，定值后回写 kClientCalibLightProfile 并删本试验口。
+        auto prof = kClientCalibLightProfile;
+        if (const char* e = std::getenv("JMW_CALIB_MARKER_FILL")) {
+            const int fill = std::atoi(e);
+            if (fill >= 0 && fill <= 255) {
+                prof.markerFill = fill;
+                JMW_LOG_WARN("app-AppContext", "[ClientCalib] 标记相位补光试验覆盖 JMW_CALIB_MARKER_FILL={}（缺省 {}）",
+                             fill, kClientCalibLightProfile.markerFill);
+            }
+        }
+        dm->setCalibLightProfile(prof);
+    }
     dm->startCalibLightCycle();
     JMW_LOG_INFO("app-AppContext", "[ClientCalib] 客户端标定会话启动: {} 站 → {}",
                  session->totalStations(), cfg.outDir);
@@ -1403,6 +1498,7 @@ Scanner::Result AppContext::stopClientCalibration() {
     clientCalibFeeding_.store(false, std::memory_order_release);   // 先停喂帧（在途回调此后只走预览）
     if (deviceManager_) {
         deviceManager_->stopCapture();        // N11 H0 收口灭灯＋标定灯序退出
+        deviceManager_->setCalibLightProfile({});   // 261128 退出标定采集档：曝光回账本、灯序补光回账本
     }
     {
         std::lock_guard<std::mutex> lock(clientCalibMtx_);
@@ -1410,6 +1506,203 @@ Scanner::Result AppContext::stopClientCalibration() {
     }
     JMW_LOG_INFO("app-AppContext", "[ClientCalib] 客户端标定会话停止（已采数据保留）");
     return Scanner::Result::ok();
+}
+
+// ============================================================================
+// 261128 客户端标定计算流程（采完 → 自动标定 → 精度 → 确认保存 → 更新参数）
+// 编排（AppContext 组合根）：计算在工作线程跑 09 runClientCalibCompute（离线工具
+// client_calib_offline 走同一份代码——结果一致）；进度/完成回调在工作线程触发，UI 侧
+// queued 切回 UI 线程。确认保存：厂家格式全套（06 CalibrationRepository 与 07 扫描链只认
+// 这套）先落临时目录经独立仓库装载校验 → 旧档备份 → 逐文件原子替换 → 重载标定仓库。
+// ============================================================================
+namespace {
+// Windows 原子替换（不引 windows.h）：MOVEFILE_REPLACE_EXISTING=1 | MOVEFILE_WRITE_THROUGH=8
+extern "C" __declspec(dllimport) int __stdcall MoveFileExW(const wchar_t*, const wchar_t*, unsigned long);
+bool replaceFileAtomically(const std::filesystem::path& src, const std::filesystem::path& dst) {
+    return MoveFileExW(src.c_str(), dst.c_str(), 1UL | 8UL) != 0;
+}
+bool writeBytes(const std::filesystem::path& p, const std::string& bytes) {
+    std::ofstream f(p, std::ios::binary | std::ios::trunc);
+    if (!f) return false;
+    f.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
+    f.close();
+    return static_cast<bool>(f);
+}
+}  // namespace
+
+void AppContext::setClientCalibProgressCallback(
+    std::function<void(const std::string&, double, const std::string&)> cb) {
+    std::lock_guard<std::mutex> lock(clientCalibMtx_);
+    clientCalibProgressCb_ = std::move(cb);
+}
+
+void AppContext::setClientCalibDoneCallback(std::function<void()> cb) {
+    std::lock_guard<std::mutex> lock(clientCalibMtx_);
+    clientCalibDoneCb_ = std::move(cb);
+}
+
+bool AppContext::clientCalibComputeResult(Scanner::calibration::ClientCalibComputeResult& out) const {
+    std::shared_ptr<Scanner::calibration::ClientCalibComputeResult> r;
+    {
+        std::lock_guard<std::mutex> lock(clientCalibMtx_);
+        r = clientCalibResult_;
+    }
+    if (!r) return false;
+    out = *r;
+    return true;
+}
+
+// —— 261129 摄影测量后台重建（Task 10）——
+bool AppContext::photogramRunning() const {
+    return photogram_ && photogram_->isRunning();
+}
+
+void AppContext::setPhotogramFinishedCallback(
+    std::function<void(bool, const calib::PhotogramResult&)> cb) {
+    std::lock_guard<std::mutex> lk(photogramMtx_);
+    photogramFinishedCb_ = std::move(cb);
+}
+
+Scanner::Result AppContext::startClientCalibCompute() {
+    if (clientCalibComputeRunning_.load())
+        return Scanner::Result::fail("客户端标定计算已在进行");
+    auto* session = clientSession_.get();
+    if (!session)
+        return Scanner::Result::fail("没有客户端标定会话——请先采集 25 个姿态");
+    if (clientCalibFeeding_.load())
+        return Scanner::Result::fail("采集仍在进行——全部姿态采完后自动开始标定");
+    if (!session->allDone())
+        return Scanner::Result::fail("姿态未采完（已采 " + std::to_string(session->capturedCount()) +
+                                     "/" + std::to_string(session->totalStations()) + "）——全部采完才能标定");
+    std::string outDir;
+    {
+        std::lock_guard<std::mutex> lock(clientCalibMtx_);
+        outDir = clientCalibSnap_.outDir;
+    }
+    if (outDir.empty())
+        return Scanner::Result::fail("会话输出目录未知");
+
+    if (clientCalibComputeThread_.joinable()) clientCalibComputeThread_.join();   // 上一轮已结束
+    clientCalibComputeRunning_.store(true);
+    clientCalibComputeThread_ = std::thread([this, session, outDir]() {
+        const auto t0 = std::chrono::steady_clock::now();
+        session->waitAllSaved();       // 帧组后台落盘收尾——计算前保证已全部落盘
+        session->writeManifest();      // 最新账
+        Scanner::calibration::ClientCalibComputeConfig cfg;   // 产品缺省口径
+        auto r = Scanner::calibration::runClientCalibCompute(
+            outDir, outDir, cfg,
+            [this](const std::string& stage, double fraction, const std::string& detail) {
+                std::function<void(const std::string&, double, const std::string&)> cb;
+                {
+                    std::lock_guard<std::mutex> lock(clientCalibMtx_);
+                    cb = clientCalibProgressCb_;
+                }
+                if (cb) cb(stage, fraction, detail);
+            });
+        const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                            std::chrono::steady_clock::now() - t0).count();
+        // 结果对象线程内持有一份本地引用（日志读它）；成员指针在锁内写——UI 线程只经
+        // clientCalibComputeResult() 拷贝读，不与这里并发写
+        auto res = std::make_shared<Scanner::calibration::ClientCalibComputeResult>(std::move(r));
+        {
+            std::lock_guard<std::mutex> lock(clientCalibMtx_);
+            clientCalibResult_ = res;
+        }
+        clientCalibComputeRunning_.store(false);
+        JMW_LOG_INFO("app-AppContext",
+                     "[ClientCalib] 标定计算结束：{}ms 视图 {}/{} 相机 rmsL={:.4f} rmsR={:.4f} 极线={:.4f} "
+                     "激光 ok={} 残差={:.4g} 温表 ok={} 结论={} 产物={}",
+                     ms, res->viewsUsed, res->viewsTotal,
+                     res->rmsL, res->rmsR, res->epipolarMean,
+                     res->laserOk, res->pjcRms, res->cmttOk,
+                     res->overall, res->message);
+        std::function<void()> done;
+        {
+            std::lock_guard<std::mutex> lock(clientCalibMtx_);
+            done = clientCalibDoneCb_;
+        }
+        if (done) done();
+    });
+    JMW_LOG_INFO("app-AppContext", "[ClientCalib] 标定计算启动：{}", outDir);
+    return Scanner::Result::ok("客户端标定计算已启动");
+}
+
+Scanner::Result AppContext::applyClientCalibration(std::string* backupDir) {
+    namespace fs = std::filesystem;
+    std::shared_ptr<Scanner::calibration::ClientCalibComputeResult> res;
+    {
+        std::lock_guard<std::mutex> lock(clientCalibMtx_);
+        res = clientCalibResult_;
+    }
+    if (!res) return Scanner::Result::fail("没有标定结果——请先完成标定计算");
+    if (!res->success || res->overall == "Fault")
+        return Scanner::Result::fail("标定未通过（关键产物缺失），不能保存：" + res->message);
+    if (res->factoryFiles.empty())
+        return Scanner::Result::fail("标定产物为空，不能保存");
+    if (!calibRepo_) return Scanner::Result::fail("标定仓库不可用");
+
+    const std::string ts = clientCalibStamp();
+    const fs::path cfgDir = fs::path("config");
+    const fs::path staging = cfgDir / ("calib_staging_" + ts);
+    std::error_code ec;
+    // ① 新档落临时目录 → 独立仓库装载校验（坏档在这一步被拦下，现役参数不动）
+    fs::create_directories(staging, ec);
+    for (const auto& f : res->factoryFiles) {
+        if (!writeBytes(staging / f.name, f.bytes)) {
+            fs::remove_all(staging, ec);
+            return Scanner::Result::fail("新标定档写入临时目录失败：" + f.name);
+        }
+    }
+    {
+        Scanner::data::CalibrationRepository probe;
+        const auto lr = probe.load((staging / "calibration.json").string());
+        if (!lr.success) {
+            fs::remove_all(staging, ec);
+            return Scanner::Result::fail("新标定档校验失败（仓库装载被拒）：" + lr.message);
+        }
+        Scanner::data::ReadyReport rr;
+        (void)probe.readyForScan(rr);
+        std::string missing;
+        for (const auto& m : rr.missing) missing += (missing.empty() ? "" : ", ") + m;
+        JMW_LOG_INFO("app-AppContext", "[ClientCalib] 新档校验：仓库装载通过，门禁缺项={}",
+                     missing.empty() ? "无" : missing);
+    }
+    // ② 备份将被替换的现役文件
+    const fs::path backup = cfgDir / ("calib_backup_" + ts);
+    for (const auto& f : res->factoryFiles) {
+        const fs::path cur = cfgDir / f.name;
+        if (!fs::exists(cur, ec)) continue;
+        fs::create_directories(backup, ec);
+        std::error_code ec2;
+        fs::copy_file(cur, backup / f.name, fs::copy_options::overwrite_existing, ec2);
+        if (ec2) {
+            fs::remove_all(staging, ec);
+            return Scanner::Result::fail("现役标定档备份失败：" + cur.string() + "（" + ec2.message() + "）");
+        }
+    }
+    // ③ 逐文件原子替换；任一失败回滚已替换文件
+    std::vector<std::string> replaced;
+    for (const auto& f : res->factoryFiles) {
+        const fs::path dst = cfgDir / f.name;
+        const fs::path tmp = cfgDir / (f.name + ".tmp");
+        if (!writeBytes(tmp, f.bytes) || !replaceFileAtomically(tmp, dst)) {
+            for (const auto& name : replaced) {
+                const fs::path b = backup / name;
+                if (fs::exists(b, ec)) replaceFileAtomically(b, cfgDir / name);
+            }
+            fs::remove(tmp, ec);
+            fs::remove_all(staging, ec);
+            return Scanner::Result::fail("标定档替换失败（已回滚到替换前状态）：" + f.name);
+        }
+        replaced.push_back(f.name);
+    }
+    fs::remove_all(staging, ec);
+    // ④ 重载标定仓库（扫描流水线在会话建立时读 camera_calib.json 与温表文件——下一次扫描即用新参数）
+    const auto lr = calibRepo_->load("config/calibration.json");
+    if (backupDir) *backupDir = backup.string();
+    JMW_LOG_INFO("app-AppContext", "[ClientCalib] 标定参数已更新：{} 个文件，旧档备份 {}，仓库重载 {}",
+                 replaced.size(), backup.string(), lr.success ? "成功" : lr.message);
+    return Scanner::Result::ok("标定参数已更新");
 }
 
 AppContext::ClientCalibSnapshot AppContext::clientCalibSnapshot() {

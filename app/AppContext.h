@@ -12,8 +12,11 @@
 // 261123 客户端标定（ClientPoseResult 值类型——setClientCalibPoseCallback 签名用）
 #include <calibration/client/client_calib_adapter.h>
 #include <calibration/client/client_capture_session.h>   // 261128 客户端标定采集会话（09）
+// 261129 摄影测量（PhotogramResult 值类型——setPhotogramFinishedCallback 签名用）
+#include "photogram_types.h"
 #include <atomic>
 #include <chrono>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -30,11 +33,12 @@ class SceneFeedAdapter;   // P2 渲染加固：ISceneFeed 实现（app 装配持
 namespace Scanner::hal    { struct StereoFrame; }   // 调试帧分路签名（IScannerCamera.h 定义）
 
 namespace Scanner::data    { class FrameBuffer; class PointCloudBuffer; class DeviceStateCache; class CalibrationRepository; }
+namespace Scanner::calibration { struct ClientCalibComputeResult; }   // 客户端标定计算结果（09）
 namespace Scanner::service { class StateMachine; class ParameterManager; class FaultHandler; class CommandGate; class PerfMonitor; }
 namespace Scanner::infra   { class EventBus; }
 namespace Scanner::device  { class DeviceManager; class HardwareMonitor; class SelfCheckCollector; }
 namespace Scanner::workflow{ class WorkflowContext; class ScanWorkflow; class CalibrationWorkflow; class PostProcessWorkflow; }
-namespace Scanner::pipeline{ class SimScanSource; }  // 中段模拟提取源（UI 开关组装）
+namespace Scanner::pipeline{ class SimScanSource; class PhotogrammetryAdapter; }  // 中段模拟提取源（UI 开关组装）＋摄影测量后台重建（261129 Task 10）
 
 class AppContext : public QObject {
     Q_OBJECT
@@ -158,6 +162,24 @@ public:
     /// UI 按真实板画棋盘用——UI 线程读，start 写）
     const scal::BoardSpec& clientCalibBoardSpec() const { return clientCalibBoard_; }
 
+    // —— 261128 客户端标定计算流程：采完 25 站 → 自动标定（工作线程）→ 精度结果 →
+    //    客户确认保存 → 厂家格式全套更新 config/（旧档先备份）——
+    /// 计算进度回调（工作线程触发；UI 侧须 queued 切回 UI 线程）
+    void setClientCalibProgressCallback(
+        std::function<void(const std::string& stage, double fraction, const std::string& detail)> cb);
+    /// 计算完成回调（工作线程触发；结果经 clientCalibComputeResult() 取）
+    void setClientCalibDoneCallback(std::function<void()> cb);
+    /// 采完全部站位后启动计算（相机链＋激光链＋温表；产物落会话目录）。
+    /// 失败返回原因（无会话/未采完/计算进行中/采集仍在进行）
+    Scanner::Result startClientCalibCompute();
+    bool clientCalibComputing() const { return clientCalibComputeRunning_.load(); }
+    /// 最近一次计算结果快照（计算完成后有效；线程安全拷贝）
+    bool clientCalibComputeResult(Scanner::calibration::ClientCalibComputeResult& out) const;
+    /// 确认保存：厂家格式全套写入 config/——新档先落临时目录经独立仓库装载校验，
+    /// 旧档备份到 config/calib_backup_<时间戳>/，逐文件原子替换，再重载标定仓库
+    ///（下一次扫描会话即用新参数）。仅计算成功且产物齐备时允许；backupDir 回传备份目录
+    Scanner::Result applyClientCalibration(std::string* backupDir = nullptr);
+
     // —— 就绪态（05 D2/D8，实施计划 P3）——
     /// 停止采集但**保活会话**：设备侧灭灯停采（stopCapture），管线 pause——
     /// 融合累积器/obs 账本/渲染推送链全保留（编辑会话数据源）。三出口：
@@ -219,6 +241,15 @@ void setSimExtract(bool on) { simExtract_.store(on, std::memory_order_relaxed); 
     Scanner::workflow::CalibrationWorkflow* calibWorkflow()  { return calibWf_.get(); }
     Scanner::workflow::PostProcessWorkflow* postWorkflow()   { return postWf_.get(); }
 
+    // —— 261129 摄影测量后台重建（Task 10；对象在此创建＝组合根；适配器自持
+    // 后台线程，析构 stop=cancel+join）。会话状态跟踪挂扫描会话模式：UI 经
+    // photogramRunning() 查询、经 setPhotogramFinishedCallback 收终局（worker
+    // 线程调用——UI 侧须 queued；AppContext 负责合账日志后转发）——
+    Scanner::pipeline::PhotogrammetryAdapter* photogramAdapter() { return photogram_.get(); }
+    bool photogramRunning() const;
+    void setPhotogramFinishedCallback(
+        std::function<void(bool ok, const calib::PhotogramResult& r)> cb);
+
 private:
     // Data
     std::unique_ptr<Scanner::data::FrameBuffer>       frameBuffer_;
@@ -255,6 +286,12 @@ private:
     std::unique_ptr<Scanner::workflow::CalibrationWorkflow> calibWf_;
     std::unique_ptr<Scanner::workflow::PostProcessWorkflow> postWf_;
 
+    // —— 261129 摄影测量后台重建（组合根创建；声明于 eventBus_/sceneFeed_ 后＝
+    // 逆序析构先亡——适配器 configure 只接线不拥有总线）——
+    std::unique_ptr<Scanner::pipeline::PhotogrammetryAdapter> photogram_;
+    std::function<void(bool, const calib::PhotogramResult&)> photogramFinishedCb_;  // photogramMtx_ 保护
+    mutable std::mutex photogramMtx_;
+
     // —— 261128 客户端标定会话（对象在此创建＝组合根；帧回调线程串行喂帧，UI 线程轮询快照）——
     // 生命周期：start 建；stop 只停喂帧＋停采（会话对象保留到下次 start 或 closeAll——
     // 在途帧回调经 clientCalibFeeding_ 旗标短路，不碰已释放对象）
@@ -265,6 +302,14 @@ private:
     ClientCalibSnapshot clientCalibSnap_;             // 门控读数/进度累积
     std::vector<std::string> clientCalibLogQueue_;    // 会话日志行（UI 取走即清）
     scal::BoardSpec clientCalibBoard_;                // 最近一次启动成功时装载的板定义（UI 画棋盘用）
+    // —— 261128 客户端标定计算（工作线程；对象在此创建＝组合根）——
+    // 生命周期：start 建线程；shutdown 先 join 再释放会话（线程内用到会话对象）；
+    // startClientCalibration 在计算进行时拒绝（会话对象不得在线程使用期间被重建）
+    std::thread clientCalibComputeThread_;
+    std::atomic<bool> clientCalibComputeRunning_{false};
+    std::function<void(const std::string&, double, const std::string&)> clientCalibProgressCb_;   // clientCalibMtx_ 保护
+    std::function<void()> clientCalibDoneCb_;                                                // clientCalibMtx_ 保护
+    std::shared_ptr<Scanner::calibration::ClientCalibComputeResult> clientCalibResult_;         // clientCalibMtx_ 保护
 
     // 自检清单（ScannerWindow 线程回调与查询并发防护）
     struct SelfCheck {

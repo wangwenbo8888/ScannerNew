@@ -84,10 +84,21 @@ private:
 private slots:
     void onIntegrateTestClicked();
     void onReloadPointCloud();
+    /// 261129 摄影测量（Task 10）：导航按钮→目录选择→后台重建（07 适配器）；
+    /// 进度弹窗逐段刷新，完成弹摘要（相机/点数/rms/标尺残差）——真机全流程
+    /// 验收用 190 张 test_data 数据（约 7 分钟）
+    void onPhotogramClicked();
+    /// 摄影测量进度/完成回调（worker 线程→queued 后在 UI 线程执行）
+    void onPhotogramProgress(int percent, const QString& stage);
+    void onPhotogramFinished(bool ok);
     void onCalibDeviceClicked();
     /// 261128 客户端标定会话 UI 轮询（250ms）：门控读数→状态栏引导＋左右/前后彩条；
     /// 帧流停（M 键停采等）或全部站完成自动收口
     void updateClientCalibUi();
+    /// 261128 客户端标定计算流程：进度框刷新／计算完成弹精度（逐项对照厂家标定）
+    /// → 确认保存后更新标定参数（旧档备份）
+    void onClientCalibProgress(const QString& stage, int percent, const QString& detail);
+    void onClientCalibComputeDone();
     void onScanClicked();
     /// 单键扫描按钮态视觉：idx=2 标点/3 面片/4 精细/5 深孔（四键 2-5）；active=
     /// 红框"停止扫描"、false=复原。各键独立显示自己的会话态（活跃键记录
@@ -102,8 +113,12 @@ private slots:
     /// 虚拟按键表盘（261002 临时测试机·无实体键）：弹窗模拟扫描仪面板五键——
     /// U/L/R/M 经 G01 注入测试缝走与真机完全相同的链路（rx 文本行→手势环→
     /// KeySemantics→动作）；下键 D 不在 260831 协议 G01 键位表（置灰标注）。
-    /// 261017 起挂主窗：缩小、贴主窗左缘跟随移动、主窗最小化同步隐藏
-    void showVirtualKeypad();
+    /// 261017 起挂主窗：缩小、贴主窗左缘跟随移动、主窗最小化同步隐藏。
+    /// 261129 可隐藏：✕＝hideVirtualKeypad（记「用户已隐藏」）——启动/就绪窗/标定
+    /// 回退三处自动弹出尊重该标记不再冒出；force=true（工具栏「⌨ 按键」显式打开）
+    /// 清标记并显示。标记会话级（app 无设置持久化机制）
+    void showVirtualKeypad(bool force = false);
+    void hideVirtualKeypad();
     void repositionVkeyPad();       // 表盘贴主窗左缘垂直居中（move/resize 跟随）
 
 protected:
@@ -126,16 +141,31 @@ protected:
     class QTimer *m_scanReadyPoll = nullptr; // 就绪轮询（200ms 查 isCapturing→自动关）
     int m_scanReadyBtnIdx = -1;             // 就绪对应的模式键（取消时复原视觉）
     QDialog *m_vkeyPad = nullptr;           // 虚拟按键表盘（261002 临时测试机，懒建）
+    bool m_vkeyHidden = false;              // 261129 用户已隐藏表盘（会话级；自动弹出尊重）
     QPushButton *m_vkeyBtns[5][3] = {};     // P-键盘态同步：[行][手势] 按钮指针
                                             //   行序 U/D/L/R/M×单击/双击/长按（懒建后填）
     class QLabel *m_vkeyStateLbl = nullptr; // P-键盘态同步：当前全局态常驻标签
     QDialog *m_menuDlg = nullptr;           // P-菜单弹窗（独立窗口，懒建）
     class QLabel *m_menuItems[5] = {};      // 菜单五项标签（①~⑤，高亮当前游标）
     class QLabel *m_menuSubLbl = nullptr;   // 子态提示标签（①调节值/⑤确认）
-    /// P-键盘态同步（§3.2.5 七态矩阵）：按当前全局态灰化/恢复表盘按钮——
-    /// S1/S3/S6/S7 全拦态＝除逃生类（M 长按急停/U 长按回主界面）外全灰；
-    /// S2/S4/S5＝恢复（功能口拒的键仍可按——拒因在横幅可见）
+    /// 表盘「当前状态」标签刷新（状态机驱动；500ms 表盘定时器＋StateChanged）。
+    /// 261129 起按钮灰化不再在此判——归 08 掩码事件 119 → applyVkeyMask（单一事实源）
     void updateVirtualKeypadStates();
+    /// 261129 键盘态同步（08 单一事实源，事件驱动——设计
+    /// docs/plans/2026-11-29-实体键与虚拟键状态同步-design.md §3.2）。
+    /// 灰/亮依据＝08 的 15 位可用掩码（p1=119，仅变化时发；界面不再自判七态矩阵）
+    void onVkeyGesture(int row, int gesture);      ///< p1=118：按压高亮（实体/虚拟同源）
+    void applyVkeyMask();                          ///< p1=119：按掩码灰化/恢复全部键
+    void applyVkeyStyle(int r, int g);             ///< 单键样式（掩码位＋校准主操作绿）
+    void flashVkey(int r, int g, bool rejected);   ///< 按压(琥珀)/被拒(红)闪烁，定时复原
+    void onVkeyRejected();                         ///< p1=120：最近到达的手势对应键红闪
+    void onDeviceModeSwitched(int modeCursor);     ///< p1=117：模式键红框迁移＋就绪窗文案
+    void clearVkeyPointers();                      ///< 表盘销毁后清按钮/标签指针（防悬垂）
+    quint16 m_keypadMask = 0;                      ///< 最近一次 08 掩码（0＝未知——宁可先灰）
+    class QTimer *m_vkeyFlashTimer = nullptr;      ///< 闪烁复原（单发，懒建）
+    int m_vkeyFlashR = -1, m_vkeyFlashG = -1;      ///< 闪烁中的键（-1＝无）
+    int m_lastVkeyR = -1, m_lastVkeyG = -1;        ///< 最近到达的手势（拒因红闪定位）
+    qint64 m_lastVkeyMs = 0;                       ///< 该手势到达时刻（ms；拒因只认 1.5s 内的）
     // 261004 P3 一门禁补全：参数面板滑条按七态置灰——S1/S3/S6/S7 全拦态灰
     // （亮度梯＋分辨率）；分辨率另在 S4/S5（会话活）灰（矩阵①行仅 S2 放行）；
     // 亮度梯 S2 放行＝261004 用户裁定（待机 UI 可调三参）
@@ -205,6 +235,7 @@ void startPostProcessUi(const QString& path);    // 261121 后处理统一 UI �
     QElapsedTimer m_clientCalibTickAt;       // 计数最近一次变化的时刻
     bool m_clientCalibDoneHandled = false;   // 完成收口只做一次
     QProgressBar *m_calibProgress = nullptr;   // 261128 标定姿态进度条（视图底部第四根条）
+    QProgressDialog *m_clientCalibProgDlg = nullptr;   // 261128 标定计算进度框（工作线程回调 queued 刷新）
     LEADSCANSeries *m_series = nullptr;
 
     // 系统信息面板
@@ -241,5 +272,6 @@ void startPostProcessUi(const QString& path);    // 261121 后处理统一 UI �
     void startInfoTimer();
     void updateInfoSection();
     QProgressDialog* m_finalBADlg = nullptr;   // final-BA progress dialog (260920 finish background GBA)
+    QProgressDialog* m_photogramDlg = nullptr;   // 261129 摄影测量重建进度（Task 10）
 
 };
