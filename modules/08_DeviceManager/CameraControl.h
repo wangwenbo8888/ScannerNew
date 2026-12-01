@@ -57,6 +57,8 @@ public:
 
     Result setExposure(double ms) override;
     Result setGain(double dB) override;
+    Result setGainDb(double leftDb, double rightDb) override;   // 261129 按 dB 设（Gain 浮点特性，与 open() 同口径；左右分置）
+    double gainDb() const override;           // 左相机最近一次设置的 dB（open 后＝扫描手动增益；退出标定时两侧都恢复到它）
     Result setResolution(int width, int height) override;
     Result setContrast(int leftValue, int rightValue) override;  // 软件端对比度·左右分置
                                                  //（0=直通；±逐帧 ImageImprovment）
@@ -105,11 +107,17 @@ private:
         std::atomic<bool> ready{false};
     };
 
+    // 261129 增益按 dB 设（特性名按机型自适应 Gain(float dB)→GainRaw(int)→GainAbs(float)；
+    // open() 与 setGainDb() 共用）。how 回传设置方式；单侧 i
+    Result applyGainDbSide(int i, double dB, std::string* how);
+
     StereoPairConfig m_config;
     std::atomic<bool> m_isOpen{false};
     std::atomic<bool> m_isCapturing{false};
     std::atomic<double> m_currentExposureMs{3.0};  // 相机侧初始值；账本 spec=exposure{def 10, 1..100}（DeviceManager.cpp makeParamSpecs）
     std::atomic<double> m_currentGain{0.0};      // 按 GainRaw 原生单位传，dB 语义由上层换算
+    std::atomic<double> m_currentGainDb{10.0};   // 261129 最近一次按 dB 设置的增益（gainDb() 读；缺省＝
+                                                 // open() 的手动增益缺省值）
     std::atomic<int> m_contrastL{0};             // 软件对比度·左（0=直通零开销；± [-100,100]）
     std::atomic<int> m_contrastR{0};             // 软件对比度·右（左右分置——260927→1002）
 

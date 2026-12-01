@@ -10,6 +10,10 @@
 
 〔待人定稿〕——人确认前为 AI 代拟
 
+〔AI 提议·待人定稿〕261129 追加两项能力，是否入目标段由人定：
+- 标定采集档：客户端标定专用灯/曝光/增益档（补光按相位分置、曝光 0.4ms、增益 dB 左右分置），临时覆盖不污染账本，退出即恢复
+- 键盘态同步：实体键与虚拟键共用一套受理判据（单一事实源），可用/禁用经 15 位掩码事件同步到界面，按压/拒绝/模式切换均有事件反馈
+
 ## 2. 现状
 
 - 硬件总门面·唯一入口 DeviceManager：达成｜DeviceManager 门面编排域（open/close 一条龙）；CameraFactory 收实现细节＋铁规不漏零件指针（MCUDriver/KeySemantics 仅前向声明）
@@ -30,6 +34,8 @@
 - 协议 260831 硬切定稿（裸载荷无校验/盲发/上行 G01-G03）：达成｜裸 `载荷;` 无校验、盲发无 ACK、上行 G01-G03；串口定版 QSerialPort（FrameCodec v2/v3 双码在库、现行走裸帧路径）
 
 - 标定灯序两帧制（261128）：达成｜`setCalibTwoFrameMode(bool)` 开关（缺省关＝旧行为逐帧不变）——每相位 2 帧，首帧 settle（N10 刚落线灯未稳）帧出口直接丢弃不投递不推进，次帧为数据帧；依据：50Hz 单帧制实测切灯落线晚于下一触发（沙盒 261122 真机实证帧-灯型错位）；客户端标定会话显式开启
+- 标定采集档（261128~261129）：达成｜`DeviceManager::CalibLightProfile`（标记相位补光 B60／激光相位补光 B0／曝光 0.4ms／增益 dB 左右分置，左右分置因左相机反光圆片偏亮 ~20%、右相机激光线最暗不可再降）＋`setCalibLightProfile`（曝光经相机直设**临时覆盖**，不写 ParamStore；退出恢复）＋`IScannerCamera::setGainDb/gainDb`＋`CameraControl::applyGainDbSide`（特性名 Gain/GainRaw/GainAbs 自适应，与 open() 手动增益同口径）；标定灯序停采延迟收口（`calibStopPending_/calibStopDueMs_/calibLightsOffAgainMs_`：退相位→等落定→N11 H0→应答后补发，防灭灯帧被开灯帧盖掉）；缺省 active=false＝旧行为逐帧不变
+- 键盘态同步·单一事实源（261129）：达成｜受理判据只在一处——`DeviceManager::keyGateOpen/canToggleCapture/canCycleMode/canAdjustMain/canEnterVoxelSubstate`（动作 lambda 与界面灰化共用）＋15 位可用掩码 `keypadMask()`（行 U/D/L/R/M×手势 短/双/长）在 logicTick 末变化才发 UserDefined p1=119（`publishKeypadMaskIfChanged`）＋手势到达 p1=118／门禁拦下 p1=120,7；`MenuLogic::setModeCursor`（界面模式键→模式游标，实体键双击以界面模式为起点）；用例 tests/test_device_manager.cpp T27/T27b/T28/T29/T30/T31 六条（docs/plans/2026-11-29-实体键与虚拟键状态同步-design.md §5）
 
 ## 3. 问题与方法
 
@@ -43,6 +49,8 @@
 
 ## 4. 日志
 
+- 261129｜键盘态同步（docs/plans/2026-11-29-实体键与虚拟键状态同步-design.md §3.1）：受理判据单一事实源（keyGateOpen 等 5 个判据，动作 lambda 与掩码共用）＋15 位可用掩码 keypadMask→UserDefined p1=119（仅变化时发，首拍必发）＋手势到达 118／门禁拦下 120,7＋MenuLogic::setModeCursor（界面模式键反向同步游标）；不改按键布局｜验证：tests/test_device_manager.cpp 新增 T27/T27b/T28/T29/T30/T31，08 测试 39/39＋14/14 绿；真机未验（AI 纪律）｜人工触发·AI 实施｜规范 §2.3
+- 261129｜标定采集档增益分置＋灯序停采收口：CalibLightProfile 增 gainDbL/gainDbR（按 dB 设，左右分置——真机 10dB 下左相机反光圆片 100% 饱和、右相机激光线不可再暗）；IScannerCamera 增 setGainDb/gainDb，CameraControl 抽 applyGainDbSide 与 open() 共用；标定灯序停采改"退相位→等落定→N11 H0→应答后补发"（真机实证灭灯帧被紧贴的开灯帧盖掉，激光器停在亮态）｜验证：DeviceManager 构建绿＋真机标定采集 25/25 站（11-29）｜人工反馈·AI 实施｜规范 §2.3
 - 261128｜客户端标定会话接入「校准设备」按钮（沙盒验证链同步主仓）（08 侧）：新增标定灯序两帧制开关 `setCalibTwoFrameMode`＋`calibTwoFrame_/calibSubFrame_` 原子（帧回调线程推进、逻辑线程启动置 1——同 calibPhase_ 无锁模式；atomic 直写同 setCalibCaptureArmed 先例）｜验证：DeviceManager 构建绿；真机未验｜人工指令·AI 实施｜规范 §2.3
 
 - 261102｜在线调参：CCL/椭圆/增益修复＋标志点链打通；激光飞点未解（详见会话总结）｜—｜—

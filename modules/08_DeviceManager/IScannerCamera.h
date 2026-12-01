@@ -75,6 +75,13 @@ public:
     // 注：帧率=N10 H 拍照频率（下位机管）；激光归 MCU——2026-08-20 08 设计 §5.1 裁决
     virtual Result setExposure(double ms) = 0;
     virtual Result setGain(double dB) = 0;
+    // 261129 按 dB 设/读相机增益（Gain 浮点特性，与 open() 的手动增益同一口径；setGain 走
+    // GainRaw 整数原生单位，语义不同）——标定采集档临时降增益用，左右可分置（左相机反光回
+    // 波偏亮 ~20%）。缺省实现＝不支持/0（测试桩免改）
+    virtual Result setGainDb(double leftDb, double rightDb) {
+        (void)leftDb; (void)rightDb; return Result::fail("setGainDb 不支持");
+    }
+    virtual double gainDb() const { return 0.0; }
     virtual Result setResolution(int width, int height) = 0;
     // 对比度（260927 增→1002 左右分置）：软件端图像增强（Galaxy ImageImprovment/
     // SetContrastParam——设备端无此特性）。0=直通零开销（默认）；>0 增强/<0 减弱，

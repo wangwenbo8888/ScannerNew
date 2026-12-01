@@ -243,6 +243,28 @@ public:
     /// 依据：50Hz 单帧制实测灯态晚于触发脉冲（沙盒 261122 真机实证：激光帧无激光、
     /// p0 过渡帧 ~18% 失败）。须在 startCalibLightCycle 前设置；stop 后保持
     void setCalibTwoFrameMode(bool on);
+    // 261128 客户端标定采集档（标定专用灯/曝光——沙盒真机验证口径 261122/261123）：
+    // 标记相位补光 B60、激光相位补光关死 B0、曝光 0.4ms；激光亮度仍取账本值
+    //（标定激光亮度＝实扫档位）。缺省 active=false＝旧行为逐帧不变。
+    // 261129 增增益临时覆盖 gainDbL/gainDbR（dB，Gain 浮点特性，左右分置）——主程序开相机时
+    // 固定 10dB（扫描需要），实测把反光圆片顶到 100% 饱和（峰值 255、半径虚大 ~2px）；沙盒采集
+    // 工具不设增益（上电默认≈0dB）同一曝光/补光下圆片峰值 213/169 不饱和。真机实测（261129 两站）
+    // 0dB 下右相机合格（饱和 0.005、峰值 199）、左相机仍偏亮 ~20%（饱和 0.49、峰值 254），而右
+    // 相机激光线是全链最暗处不可再降——故左右分置。<0＝该侧不改增益。
+    struct CalibLightProfile {
+        bool active = false;
+        int markerFill = 60;       // 相位 0（补光/标记帧）补光亮度 B
+        int laserPhaseFill = 0;    // 激光相位补光亮度 B（0＝关死：残留补光淹没激光线）
+        double exposureMs = 0.4;   // 标定曝光 ms（≤0＝不改曝光）
+        double gainDbL = -1.0;     // 左相机标定增益 dB（<0＝不改；≥0＝临时覆盖，退出恢复启用前的值）
+        double gainDbR = -1.0;     // 右相机标定增益 dB（同上）。注意：负值是「不改」的哨兵，相机
+                                    // Gain 下限即 0dB——不能用负增益进一步调暗（261129 −2 被当「不改」）
+    };
+    /// 设置标定采集档（编队逻辑线程）。active=true：曝光经相机直设**临时覆盖**
+    ///（不写 ParamStore——账本/档号落盘零污染），灯序各相位补光按档分置；active=false：
+    /// 灯序回账本补光、曝光恢复账本值。须先于 startCalibLightCycle 设置；扫描启采
+    ///（startCaptureOnLogic）自动退出本档（防呆兜底）
+    void setCalibLightProfile(const CalibLightProfile& p);
     /// P-1 全局态门禁注入（261002 按键域 §3.2.3）：注入「当前全局态允许按键吗」
     /// 谓词（false＝四类键全拦丢弃，逃生类不受影响）。⚠ 装配期调用（open 前，
     /// 与 setProtocolVersion 同约定——逻辑线程并发调用闭包有数据竞争）
@@ -317,6 +339,18 @@ private:
     void publishEvent(EventType t, int64_t p1, int64_t p2);
     void dispatchGesture(const serial::GestureEvent&);
     void buildKeyActions();                     // KeySemActions 11 出口的接线
+    // —— 261129 键盘态同步（docs/plans/2026-11-29-实体键与虚拟键状态同步-design.md §3.1）——
+    // 受理判据＝单一事实源：buildKeyActions 的动作 lambda（真受理/拒）与 keypadMask
+    //（界面灰化依据）共用，改判据只改一处。全部逻辑线程属主（lambda 在 pump 内跑、
+    // 掩码在 logicTick 末算），只读原子量/黑板，不变异
+    bool keyGateOpen() const;            // 门禁层：非自检期 且 app 全局态白名单放行
+    bool canToggleCapture() const;       // 启停：采集中(＝停) 或 校准布防 或 就绪凭据
+    bool canCycleMode() const;           // 切模式：就绪 且 非标点会话
+    bool canAdjustMain() const;          // 主界面调节族（步进/换对象/景深）：就绪凭据
+    bool canEnterVoxelSubstate() const;  // 菜单①进子态：非采集 且 未就绪 且 分辨率未锁
+    uint16_t keypadMask() const;         // 15 位可用掩码：位＝行(U0/D1/L2/R3/M4)×3＋(手势−1)
+    void publishKeypadMaskIfChanged();   // logicTick 末：掩码变化才发 UserDefined p1=119
+    int keypadMaskLast_ = -1;            // 上次发布的掩码（-1＝未发——首拍必发）
     void applyAdjust(int dir);                  // 调节步进 → MenuLogic+ParamStore
     // P-6 换档事务（逻辑线程）：开表（写三参→聚合确认→commit/回弹）与提交收口
     void requestLadderChange(int targetIdx);
@@ -336,6 +370,7 @@ private:
     void startCaptureOnLogic();
     void stopCaptureOnLogic();
     void startCalibLightCycleOnLogic();   // 五态灯序启采本体（M 键分流/直调共用）
+    void applyCalibProfileOnLogic(const CalibLightProfile& p);   // 标定采集档本体（曝光临时覆盖/恢复）
 
     // —— 配置与依赖（声明序即初始化序）——
     DeviceConfig cfg_;
@@ -408,6 +443,17 @@ private:
     std::atomic<bool> calibTwoFrame_{false};    // 261128 两帧制开关（app 线程写、帧回调线程读）
     std::atomic<int> calibSubFrame_{0};         // 261128 两帧制子帧（1=下一帧是 settle 丢弃）：
                                                 // 帧=相机帧回调线程推进/逻辑线程启动时置 1
+    // 261129 标定灯序停采的延迟收口（逻辑线程属主）。灯序每帧发 N10 切灯，停采的 N11 H0 若
+    // 紧贴一拍「开灯」N10（实测 0~10ms 内），固件灭灯被盖掉——真机实证激光器停在亮态。改为：
+    // CAS 退相位（不再发 N10）→ 等最后一拍落定 → N11 H0 → 应答后再补发一次（幂等）。
+    bool     calibStopPending_ = false;         // 已退相位、等 kCalibStopSettleMs 后发 N11
+    int64_t  calibStopDueMs_ = 0;               // 挂起到期时刻
+    int64_t  calibLightsOffAgainMs_ = 0;        // N11 H0 应答后补发熄灯帧的到期时刻（0＝无）
+    CalibLightProfile calibProfile_;            // 261128 标定采集档（逻辑线程属主：
+                                                // setCalibLightProfile/startCaptureOnLogic 写、
+                                                // calibPhaseParams 读——均在逻辑线程）
+    double calibSavedGainDb_ = -1.0;            // 261129 标定采集档启用前的相机增益 dB（退出时
+                                                 // 恢复；<0＝本次未覆盖增益）——逻辑线程属主
     std::atomic<bool> scanReady_{false};    // 261004 就绪凭据（app arm 置位/收尾·重置·
                                             // 装配失败清位；按键四功能口＋①防呆判据用）
     std::atomic<bool> voxelLockByScan_{false}; // 261004 分辨率锁定（设计 §3.3.3 ①补充）：

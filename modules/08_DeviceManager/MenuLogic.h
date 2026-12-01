@@ -62,6 +62,9 @@ public:
     // AdjustUp/Down 步进事件出口（DeviceManager 接去梯子；只在 apply 返回 true 时累计）
     int adjustSteps() const;          // 自上次 takeAdjustSteps 以来的净步数（+上/−下）
     int takeAdjustSteps();            // 取走并清零
+    // 261129 键盘态同步：界面模式键→setCaptureMode 同步模式游标（1 精细/2 深孔/3 面片）
+    // ——让实体键双击以界面当前模式为起点循环；越界忽略
+    void setModeCursor(int modeCursor);
 
 private:
     MenuState st_;                    // 显式状态（唯一真相源）

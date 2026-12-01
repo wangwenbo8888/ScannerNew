@@ -62,6 +62,13 @@ struct EventRecorder {
             if (e.type == EventType::UserDefined && e.param1 == p1) ++n;
         return n;
     }
+    // 最近一条 UserDefined(p1) 的 param2（-1＝无）——261129 键盘态同步 117/118/119 回传值断言
+    int64_t lastUserParam2(int64_t p1) const {
+        std::lock_guard<std::mutex> lock(m);
+        for (auto it = ev.rbegin(); it != ev.rend(); ++it)
+            if (it->type == EventType::UserDefined && it->param1 == p1) return it->param2;
+        return -1;
+    }
     // Fault 按码计数（D-T13：DevFault 码表断言；统一契约 param2=码 2026-09-20）
     int fault(int64_t faultCode) const {
         std::lock_guard<std::mutex> lock(m);
@@ -1548,4 +1555,176 @@ TEST(DeviceManager, T26_VoxelLadderFloor0p01mm) {
     dm.logicTick(); dm.logicTick();
     EXPECT_EQ(dm.voxelLadderIndex(), 1);
     EXPECT_EQ(rec.userParam(113), ev0 + 13);
+}
+
+// ============================================================================
+// 261129 键盘态同步（docs/plans/2026-11-29-实体键与虚拟键状态同步-design.md §5）
+// 掩码位序：行 U=0/D=1/L=2/R=3/M=4，列 0=短/1=双/2=长 → 位＝行×3＋列
+// ============================================================================
+namespace {
+constexpr int64_t KBIT(int row, int g) { return static_cast<int64_t>(1u << (row * 3 + g)); }
+constexpr int64_t kU1 = KBIT(0, 0), kU2 = KBIT(0, 1);
+constexpr int64_t kL1 = KBIT(2, 0), kL2 = KBIT(2, 1), kL3 = KBIT(2, 2);
+constexpr int64_t kR1 = KBIT(3, 0), kR2 = KBIT(3, 1), kR3 = KBIT(3, 2);
+constexpr int64_t kM1 = KBIT(4, 0), kM2 = KBIT(4, 1);
+} // namespace
+
+// —— T27：可用掩码随状态变化——待机未就绪／就绪／标点会话／校准布防 ——
+TEST(DeviceManager, T27_KeypadMaskFollowsState) {
+    Scanner::infra::EventBus bus;
+    EventRecorder rec;
+    bus.subscribeAll([&](const Event& e) { rec.record(e); });
+    MockMcu mock;
+    Kit kit;
+    DeviceConfig cfg = makeCfg();
+    DeviceManager dm(cfg, gateOk, &bus, nullptr,
+                     [&](const std::string& f) { return mock.write(f); });
+    mock.dm = &dm;
+    kit.dm = &dm;
+    ASSERT_TRUE(dm.open().success);
+    dm.logicTick();
+    // 待机未就绪：只有「进菜单」可用（启停/切模式/调节族都要就绪凭据）
+    EXPECT_EQ(rec.lastUserParam2(119), kU1);
+    dm.setScanReady(true);
+    dm.logicTick();
+    // 就绪（面片）：进菜单/景深/步进/换对象/启停/切模式全开；预留槽与逃生键恒灰
+    EXPECT_EQ(rec.lastUserParam2(119), kU1 | kU2 | kL1 | kL2 | kR1 | kM1 | kM2);
+    dm.setCaptureMode(Scanner::ScanMode::MarkerOnly);
+    dm.logicTick(); dm.logicTick();
+    // 标点会话：切模式隔离（120,2）→ 中键双击灰
+    EXPECT_EQ(rec.lastUserParam2(119), kU1 | kU2 | kL1 | kL2 | kR1 | kM1);
+    dm.setScanReady(false);
+    dm.logicTick();
+    dm.setCalibCaptureArmed(true);
+    dm.logicTick();
+    // 校准布防（未就绪）：进菜单＋M 开拍
+    EXPECT_EQ(rec.lastUserParam2(119), kU1 | kM1);
+}
+
+// —— T27b：掩码随菜单上下文——浏览态／①子态（任意键取消也算受理）——
+TEST(DeviceManager, T27b_KeypadMaskMenuContexts) {
+    Scanner::infra::EventBus bus;
+    EventRecorder rec;
+    bus.subscribeAll([&](const Event& e) { rec.record(e); });
+    MockMcu mock;
+    Kit kit;
+    DeviceConfig cfg = makeCfg();
+    DeviceManager dm(cfg, gateOk, &bus, nullptr,
+                     [&](const std::string& f) { return mock.write(f); });
+    mock.dm = &dm;
+    kit.dm = &dm;
+    ASSERT_TRUE(dm.open().success);
+    dm.logicTick();
+    kit.shortPress('U');                 // 进菜单（游标①）
+    // 浏览态：退菜单/游标/选中；游标在①且未就绪未锁 → 可进子态
+    EXPECT_EQ(rec.lastUserParam2(119), kU1 | kL1 | kR1 | kM1);
+    kit.shortPress('M');                 // ①→体素密度子态
+    // 子态内 KeySemantics 不问门禁：功能键＋「任意键取消」全部受理；仅逃生键（U/M 长按）灰
+    EXPECT_EQ(rec.lastUserParam2(119),
+              kU1 | kU2 | kL1 | kL2 | kL3 | kR1 | kR2 | kR3 | kM1 | kM2);
+    kit.shortPress('M');                 // 确认退出子态（回主界面）
+    EXPECT_EQ(rec.lastUserParam2(119), kU1);
+    dm.setScanReady(true);               // 就绪后：①防呆拒（会话活不可改密度）
+    kit.shortPress('U');                 // 进菜单，游标①
+    EXPECT_EQ(rec.lastUserParam2(119), kU1 | kL1 | kR1);
+}
+
+// —— T28：119 只在变化时发（首拍必发一次）——
+TEST(DeviceManager, T28_KeypadMaskEventOnlyOnChange) {
+    Scanner::infra::EventBus bus;
+    EventRecorder rec;
+    bus.subscribeAll([&](const Event& e) { rec.record(e); });
+    MockMcu mock;
+    DeviceConfig cfg = makeCfg();
+    DeviceManager dm(cfg, gateOk, &bus, nullptr,
+                     [&](const std::string& f) { return mock.write(f); });
+    mock.dm = &dm;
+    ASSERT_TRUE(dm.open().success);
+    dm.logicTick();
+    const int64_t n0 = rec.userParam(119);
+    EXPECT_GE(n0, 1);
+    for (int i = 0; i < 5; ++i) dm.logicTick();
+    EXPECT_EQ(rec.userParam(119), n0);        // 状态不变不重发
+    dm.setScanReady(true);
+    dm.logicTick();
+    EXPECT_EQ(rec.userParam(119), n0 + 1);    // 变化恰一次
+    for (int i = 0; i < 5; ++i) dm.logicTick();
+    EXPECT_EQ(rec.userParam(119), n0 + 1);
+}
+
+// —— T29：手势到达事件 118（实体帧与虚拟注入同源；受理与否不影响 118）——
+TEST(DeviceManager, T29_GestureArrivedEvent118) {
+    Scanner::infra::EventBus bus;
+    EventRecorder rec;
+    bus.subscribeAll([&](const Event& e) { rec.record(e); });
+    MockMcu mock;
+    Kit kit;
+    DeviceConfig cfg = makeCfg();
+    DeviceManager dm(cfg, gateOk, &bus, nullptr,
+                     [&](const std::string& f) { return mock.write(f); });
+    mock.dm = &dm;
+    kit.dm = &dm;
+    ASSERT_TRUE(dm.open().success);
+    dm.logicTick();
+    dm.setScanReady(true);
+    const int64_t n0 = rec.userParam(118);
+    kit.shortPress('R');                      // 右短按＝档位步进（受理）
+    EXPECT_EQ(rec.userParam(118), n0 + 1);
+    EXPECT_EQ(rec.lastUserParam2(118), 31);   // 行 R=3 ×10 ＋ 短按 1
+    kit.doublePress('U');                     // 上双击＝景深直切（受理）
+    EXPECT_EQ(rec.userParam(118), n0 + 2);
+    EXPECT_EQ(rec.lastUserParam2(118), 2);    // 行 U=0 ×10 ＋ 双击 2
+    kit.holdPress('M');                       // 中长按＝逃生类停用（丢弃）——118 照发
+    EXPECT_EQ(rec.userParam(118), n0 + 3);
+    EXPECT_EQ(rec.lastUserParam2(118), 43);   // 行 M=4 ×10 ＋ 长按 3
+}
+
+// —— T30：门禁拦下 → 120,7（实体键被拦可见；此前只写日志）＋全拦态掩码为 0 ——
+TEST(DeviceManager, T30_GateDropPublishes120_7) {
+    Scanner::infra::EventBus bus;
+    EventRecorder rec;
+    bus.subscribeAll([&](const Event& e) { rec.record(e); });
+    MockMcu mock;
+    Kit kit;
+    DeviceConfig cfg = makeCfg();
+    DeviceManager dm(cfg, gateOk, &bus, nullptr,
+                     [&](const std::string& f) { return mock.write(f); });
+    mock.dm = &dm;
+    kit.dm = &dm;
+    dm.setKeyStateGate([] { return false; });       // 全拦态（S6/S7 等价）——装配期注入
+    ASSERT_TRUE(dm.open().success);
+    dm.logicTick();
+    EXPECT_EQ(rec.lastUserParam2(119), 0);          // 全拦：掩码 0（界面全灰）
+    const int64_t r0 = rec.userParam(120);
+    kit.shortPress('U');                            // 门禁拦下
+    EXPECT_EQ(rec.userParam(120), r0 + 1);
+    EXPECT_EQ(rec.lastUserParam2(120), 7);
+    EXPECT_EQ(dm.menuState().layer, 1);             // 确未进菜单
+}
+
+// —— T31：界面模式键选模式 → 菜单模式游标同步；实体键双击以界面模式为起点 ——
+TEST(DeviceManager, T31_SetCaptureModeSyncsModeCursor) {
+    Scanner::infra::EventBus bus;
+    EventRecorder rec;
+    bus.subscribeAll([&](const Event& e) { rec.record(e); });
+    MockMcu mock;
+    Kit kit;
+    DeviceConfig cfg = makeCfg();
+    DeviceManager dm(cfg, gateOk, &bus, nullptr,
+                     [&](const std::string& f) { return mock.write(f); });
+    mock.dm = &dm;
+    kit.dm = &dm;
+    ASSERT_TRUE(dm.open().success);
+    dm.logicTick();
+    dm.setScanReady(true);
+    dm.setCaptureMode(Scanner::ScanMode::FineScan);   // 界面点「精细」
+    dm.logicTick();
+    EXPECT_EQ(dm.menuState().modeCursor, 1);          // 游标跟上（原停在默认 3）
+    kit.doublePress('M');                             // 实体键双击：精细 → 深孔
+    EXPECT_EQ(rec.lastUserParam2(117), 2);
+    EXPECT_EQ(dm.captureMode(), Scanner::ScanMode::DeepHoleScan);
+    EXPECT_EQ(dm.menuState().modeCursor, 2);
+    dm.setCaptureMode(Scanner::ScanMode::MarkerOnly); // 标点会话：无游标值 → 不动
+    dm.logicTick();
+    EXPECT_EQ(dm.menuState().modeCursor, 2);
 }

@@ -602,6 +602,54 @@ Result CameraControl::setGain(double dB) {
     return Result::ok();
 }
 
+// 261129 按 dB 设增益：特性名按机型自适应，与 open() 的手动增益同一口径（setGain 走 GainRaw
+// 整数原生单位，语义不同——勿混用）。标定采集档临时降增益用
+Result CameraControl::applyGainDbSide(int i, double dB, std::string* how) {
+    auto& fc = m_sides[i].featureControl;
+    if (fc.IsNull()) return Result::fail("相机侧未就绪");
+    try {
+        fc->GetFloatFeature("Gain")->SetValue(dB);
+        if (how) *how = "Gain(float)=" + std::to_string(dB);
+        return Result::ok();
+    } catch (CGalaxyException&) {
+    }
+    try {
+        fc->GetIntFeature("GainRaw")->SetValue(static_cast<int64_t>(dB));
+        if (how) *how = "GainRaw(int)=" + std::to_string((int64_t)dB);
+        return Result::ok();
+    } catch (CGalaxyException&) {
+    }
+    try {
+        fc->GetFloatFeature("GainAbs")->SetValue(dB);
+        if (how) *how = "GainAbs(float)=" + std::to_string(dB);
+        return Result::ok();
+    } catch (CGalaxyException& e3) {
+        JMW_LOG_WARN("08-CameraControl",
+            "[CameraControl] side={} 增益设置失败（Gain/GainRaw/GainAbs 均不可用）: {}", i, e3.what());
+        return Result::fail(std::string("增益设置失败: ") + e3.what());
+    }
+}
+
+// 261129 按 dB 设左右相机增益（IScannerCamera 契约；标定采集档临时降增益用）：任一侧失败即整体失败；
+// 全成功才更新 m_currentGainDb（记左侧值——gainDb() 供退出标定时恢复）
+Result CameraControl::setGainDb(double leftDb, double rightDb) {
+    if (!m_isOpen) return Result::fail("设备未打开");
+    const double val[2] = {leftDb, rightDb};     // m_sides[0]＝左（deviceIndexLeft）、[1]＝右
+    bool all = true;
+    for (int i = 0; i < 2; ++i) {
+        std::string how;
+        if (applyGainDbSide(i, val[i], &how).success) {
+            JMW_LOG_INFO("08-CameraControl", "[CameraControl] side={} 增益设置为 {} dB（{}）", i, val[i], how);
+        } else {
+            all = false;
+        }
+    }
+    if (all) m_currentGainDb = leftDb;
+    return all ? Result::ok() : Result::fail("增益设置失败");
+}
+
+double CameraControl::gainDb() const { return m_currentGainDb; }
+
 // 软件端对比度·左右分置（260927→1002）：仅记账原子值——逐帧应用在采集回调
 //（ImageProcess 懒建配置，值变重建）；0=直通零开销。设备端无对比度特性
 //（SDK 官方口径：软件图像增强 SetContrastParam，0=不变/>0 增强/<0 减弱）
@@ -686,29 +734,10 @@ Result CameraControl::setResolution(int width, int height) {
                     const char* e = getenv("JMW_CAM_GAIN");
                     return e ? atof(e) : 10.0;  // 261107 试 5dB 下午暗→回 10dB（档位调低补偿强光）
                 }();
-                bool gainSet = false;
                 std::string gainHow;
-                try {
-                    fc->GetFloatFeature("Gain")->SetValue(kGainVal);
-                    gainSet = true; gainHow = "Gain(float)=" + std::to_string(kGainVal);
-                } catch (CGalaxyException&) {
-                    try {
-                        fc->GetIntFeature("GainRaw")
-                            ->SetValue(static_cast<int64_t>(kGainVal));
-                        gainSet = true;
-                        gainHow = "GainRaw(int)=" + std::to_string((int64_t)kGainVal);
-                    } catch (CGalaxyException&) {
-                        try {
-                            fc->GetFloatFeature("GainAbs")->SetValue(kGainVal);
-                            gainSet = true;
-                            gainHow = "GainAbs(float)=" + std::to_string(kGainVal);
-                        } catch (CGalaxyException& e3) {
-                            JMW_LOG_WARN("08-CameraControl",
-                                "[CameraControl] side={} 增益设置失败（Gain/GainRaw/"
-                                "GainAbs 均不可用）: {}", i, e3.what());
-                        }
-                    }
-                }
+                // 261129：特性自适应逻辑抽到 applyGainDbSide（与 setGainDb 共用，行为不变）
+                const bool gainSet = applyGainDbSide(i, kGainVal, &gainHow).success;
+                if (gainSet) m_currentGainDb = kGainVal;
                 if (gainSet) {
                     JMW_LOG_INFO("08-CameraControl",
                         "[CameraControl] side={} 增益已设 {}（手动）", i, gainHow);

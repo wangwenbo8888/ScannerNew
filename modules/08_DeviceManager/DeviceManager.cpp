@@ -30,6 +30,8 @@ int64_t nowMs() {
 constexpr int64_t kV2TempFallbackMs = 1200;   // v2 温度断流兜底周期（§2.5）
 constexpr int kV2TempQueryCh = 2;             // N15 查询通道（现状单路）
 constexpr size_t kPostQueueCap = 64;          // 编队队列容量（满丢新+warn——Critical #1）
+constexpr int64_t kCalibStopSettleMs = 80;      // 261129 标定灯序停采：退相位后等最后一拍 N10 落定再发 N11
+constexpr int64_t kCalibLightsOffAgainMs = 200;  // 261129 N11 H0 应答后补发一次熄灯帧的延时（幂等）
 
 // Fault 码表归头文件 DevFault（D-T13 §6.2：十类 → 8 码 + 0x081x 开机段）；
 // 调用点统一经 code() 取值
@@ -95,6 +97,14 @@ constexpr Scanner::ScanMode scanModeFromMenuCursor(int modeCursor) {
                            : Scanner::ScanMode::MarkerPlusLaser;
 }
 
+// 261129 反向映射：界面模式键选中的 ScanMode → 菜单模式游标（标点会话无游标值——
+// 标点下切模式本就被隔离；返回 0＝不动）
+constexpr int menuCursorFromScanMode(Scanner::ScanMode mode) {
+    return mode == Scanner::ScanMode::FineScan ? 1
+         : mode == Scanner::ScanMode::DeepHoleScan ? 2
+         : mode == Scanner::ScanMode::MarkerPlusLaser ? 3 : 0;
+}
+
 // 用户标定五态灯序相位参数（261002 用户口径：补光无激光/左斜/右斜/精细/深孔，
 // 自动循环——一种状态拍一帧即换下一状态）。B/L 取账本值，补光态（phase 0）
 // 激光亮度压 0（灯全关只留补光）。H 自动钳低：切灯 N10 串口落线（实测 ~5-10ms：
@@ -103,10 +113,14 @@ constexpr Scanner::ScanMode scanModeFromMenuCursor(int modeCursor) {
 // 每秒 10 张补光图/2 轮完整循环）；若实测灯型错位（左斜图落在右斜相位）再回落 30。
 // 调用点均在逻辑线程
 constexpr int kCalibCycleMaxHz = 50;
-hal::CaptureParams calibPhaseParams(const ParamStore& params, int phase) {
+hal::CaptureParams calibPhaseParams(const ParamStore& params, int phase,
+                                    const DeviceManager::CalibLightProfile& prof) {
     hal::CaptureParams p;
     p.freqHz = std::min(static_cast<int>(params.get("freqHz").value), kCalibCycleMaxHz);
-    p.bgLight = static_cast<int>(params.get("bgLight").value);
+    // 261128 客户端标定采集档：标记相位/激光相位补光分置（激光相位关死——残留补光
+    // 使板面泛亮、激光线淹没；沙盒 261123 口径）；档未启用＝账本补光（旧行为）
+    p.bgLight = prof.active ? (phase == 0 ? prof.markerFill : prof.laserPhaseFill)
+                            : static_cast<int>(params.get("bgLight").value);
     p.laserLevel = (phase == 0) ? 0 : static_cast<int>(params.get("laserLevel").value);
     p.laserT = (phase == 1) ? 1 : 0;   // 左斜（261105 语义：T=左斜）
     p.laserV = (phase == 2) ? 1 : 0;   // 右斜（V=右斜）
@@ -484,6 +498,15 @@ void DeviceManager::logicTick() {
     mcu_->channelTick();                        // ③ 对账/重传/3 败收口
     const int64_t now = nowMs();
     warmup_->tick(now);                         // ④ 预热超时兜底
+    // ④' 261129 标定灯序延迟收口／熄灯补发（逻辑线程属主，见 calibStopPending_ 注）
+    if (calibStopPending_ && now >= calibStopDueMs_) stopCaptureOnLogic();
+    if (calibLightsOffAgainMs_ > 0 && now >= calibLightsOffAgainMs_) {
+        calibLightsOffAgainMs_ = 0;
+        if (mcu_->isOpen() && !mode_->isCapturing()) {       // 期间未重新启采才补发（N11 幂等）
+            mcu_->stopScan(nullptr);
+            JMW_LOG_INFO("08-DeviceManager", "[DeviceManager] 标定灯序：补发 N11 H0（熄灯兜底）");
+        }
+    }
     // ⑤ v2 温度断流兜底：首个 T 帧后武装，超 1.2s 无帧 → N15 查询（发后重臂）
     if (cfg_.protocol == serial::FrameCodec::Version::V2 && tempRxTime_ > 0 &&
         now - static_cast<int64_t>(tempRxTime_) > kV2TempFallbackMs) {
@@ -558,6 +581,8 @@ void DeviceManager::logicTick() {
     selfCheckTick(now);
     //（⑫ 链路自动恢复已撤——260927 用户口径：改时间戳直配（CameraControl 方案B）
     //   零中断配对，不再「检测到丢帧→停扫重启对齐帧」；实现留档 git aaad29c）
+    // ⑬ 261129 键盘态同步：可用掩码变化才发 p1=119（拍末算——本拍手势/自检/编队结果都算进去）
+    publishKeypadMaskIfChanged();
 }
 
 void DeviceManager::testInjectRaw(const std::string& frameBytes) {
@@ -718,12 +743,14 @@ void DeviceManager::startCalibLightCycleOnLogic() {
         JMW_LOG_WARN("08-DeviceManager", "[DeviceManager] 标定灯序启动被拒：已在采集中（先停止）");
         return;
     }
+    calibStopPending_ = false;                  // 261129 清上一次的延迟收口/熄灯补发挂起
+    calibLightsOffAgainMs_ = 0;
     // 顺序铁律（同 startCaptureOnLogic）：相机先布防等触发→再发 N10——防
     // 左右相机布防间隙抢脉冲致帧号错位（2026-09-06 根因修正同款）
     startStreamIfReady();
     calibSubFrame_.store(1, std::memory_order_relaxed);   // 261128 两帧制：启动首帧＝settle
     calibPhase_.store(0, std::memory_order_relaxed);
-    mcu_->setCaptureParams(calibPhaseParams(*params_, 0),
+    mcu_->setCaptureParams(calibPhaseParams(*params_, 0, calibProfile_),
         [this](bool ok, const std::string& p) {
             if (!ok) {
                 calibPhase_.store(-1, std::memory_order_relaxed);
@@ -733,7 +760,8 @@ void DeviceManager::startCalibLightCycleOnLogic() {
             mode_->setCapturing(true);       // 落黑板：M 键再按即停（stopCaptureOnLogic 收口）
         });
     JMW_LOG_INFO("08-DeviceManager",
-        "[DeviceManager] 用户标定五态灯序启动：补光→左斜→右斜→精细→深孔 自动循环（每态1帧，H 钳 ≤50Hz）");
+        "[DeviceManager] 用户标定五态灯序启动：补光→左斜→右斜→精细→深孔 自动循环（每态1帧，H 钳 ≤50Hz）{}",
+        calibProfile_.active ? "［标定采集档：激光相位补光关］" : "");
 }
 
 void DeviceManager::stopCalibLightCycle() {
@@ -757,6 +785,62 @@ void DeviceManager::setCalibCaptureArmed(bool on) {
 void DeviceManager::setCalibTwoFrameMode(bool on) {
     calibTwoFrame_.store(on, std::memory_order_relaxed);
     JMW_LOG_INFO("08-DeviceManager", "[DeviceManager] 标定灯序两帧制={}", on);
+}
+
+// 261128 标定采集档（post 转逻辑线程）：曝光走相机直设**临时覆盖**——不写
+// ParamStore，账本/档号落盘零污染（软件中途退出，重启自账本重置）；退出时从账本值
+// 恢复。灯序各相位补光由 calibPhaseParams 按档分置（下一拍 N10 生效）
+void DeviceManager::setCalibLightProfile(const CalibLightProfile& p) {
+    post([this, p] { applyCalibProfileOnLogic(p); });
+}
+
+// 逻辑线程本体
+void DeviceManager::applyCalibProfileOnLogic(const CalibLightProfile& p) {
+    const bool wasActive = calibProfile_.active;
+    calibProfile_ = p;
+    if (p.active) {
+        if (p.exposureMs > 0.0) {
+            bool ok = true;
+            if (camera_ && camera_->isOpen()) ok = camera_->setExposure(p.exposureMs).success;
+            JMW_LOG_INFO("08-DeviceManager",
+                "[DeviceManager] 标定采集档启用：标记相位补光={} 激光相位补光={} 曝光{:.2f}ms"
+                "（相机下发{}；账本曝光{:.2f}ms 保留）",
+                p.markerFill, p.laserPhaseFill, p.exposureMs, ok ? "成功" : "失败",
+                params_->get("exposure").value);
+        } else {
+            JMW_LOG_INFO("08-DeviceManager",
+                "[DeviceManager] 标定采集档启用：标记相位补光={} 激光相位补光={} 曝光不改",
+                p.markerFill, p.laserPhaseFill);
+        }
+        // 261129 增益临时覆盖（左右分置；<0 的一侧保持启用前的值）：记住启用前的值（仅首次，
+        // 重复启用不覆盖），退出时两侧都恢复到它（开相机时两侧同值）
+        if (p.gainDbL >= 0.0 || p.gainDbR >= 0.0) {
+            if (camera_ && camera_->isOpen()) {
+                if (calibSavedGainDb_ < 0.0) calibSavedGainDb_ = camera_->gainDb();
+                const double gl = p.gainDbL >= 0.0 ? p.gainDbL : calibSavedGainDb_;
+                const double gr = p.gainDbR >= 0.0 ? p.gainDbR : calibSavedGainDb_;
+                const bool ok = camera_->setGainDb(gl, gr).success;
+                JMW_LOG_INFO("08-DeviceManager",
+                    "[DeviceManager] 标定采集档：增益临时设为 左{:.1f}dB 右{:.1f}dB（原 {:.1f}dB，相机下发{}）",
+                    gl, gr, calibSavedGainDb_, ok ? "成功" : "失败");
+            }
+        }
+    } else if (wasActive) {
+        const double v = params_->get("exposure").value;     // 账本值＝当前扫描档曝光
+        bool ok = true;
+        if (camera_ && camera_->isOpen()) ok = camera_->setExposure(v).success;
+        JMW_LOG_INFO("08-DeviceManager",
+            "[DeviceManager] 标定采集档退出：曝光恢复账本值 {:.2f}ms（相机下发{}）",
+            v, ok ? "成功" : "失败");
+        if (calibSavedGainDb_ >= 0.0) {                      // 261129 增益恢复（两侧同值）
+            bool gok = true;
+            if (camera_ && camera_->isOpen()) gok = camera_->setGainDb(calibSavedGainDb_, calibSavedGainDb_).success;
+            JMW_LOG_INFO("08-DeviceManager",
+                "[DeviceManager] 标定采集档退出：增益恢复 {:.1f}dB（相机下发{}）",
+                calibSavedGainDb_, gok ? "成功" : "失败");
+            calibSavedGainDb_ = -1.0;
+        }
+    }
 }
 
 // 261004 矩阵对齐·就绪凭据（设计 §3.2.5 规则 9）：app arm 成功置位、收尾/重置/
@@ -846,6 +930,9 @@ void DeviceManager::commitLadderTxn() {
 void DeviceManager::setCaptureMode(Scanner::ScanMode mode) {
     post([this, mode] {
         lastCaptureMode_.store(mode, std::memory_order_relaxed);
+        // 261129 键盘态同步：菜单模式游标对齐到界面所选模式——否则实体键中键双击
+        // 从过期游标起跳（界面点「深孔」后双击得到「精细」而非「面片」）
+        menu_->setModeCursor(menuCursorFromScanMode(mode));
         JMW_LOG_INFO("08-DeviceManager",
             "[DeviceManager] 采集模式就绪：ScanMode={}（等设备 M 键开扫）",
             static_cast<int>(mode));
@@ -912,6 +999,11 @@ void DeviceManager::startCaptureOnLogic() {
         startCalibLightCycleOnLogic();
         return;
     }
+    // 261128 防呆兜底：扫描启采强制退出标定采集档——曝光回账本值、灯序补光回账本
+    //（客户端标定会话未经 stopClientCalibration 收口即开扫的旁路）
+    if (calibProfile_.active) applyCalibProfileOnLogic(CalibLightProfile{});
+    calibStopPending_ = false;                  // 261129 清标定灯序的延迟收口/熄灯补发挂起
+    calibLightsOffAgainMs_ = 0;
     // —— 启动顺序（2026-09-06 帧号错位根因修正）：**相机先启→再发 N10** ——
     // 原序（N10→回调→startStream）在 N10 到达后 MCU 立即触发，而相机尚在
     // 配置中（左 42ms/右 82ms 后才就绪）——左比右多吃 2~3 个触发脉冲，
@@ -925,11 +1017,24 @@ void DeviceManager::startCaptureOnLogic() {
 }
 
 void DeviceManager::stopCaptureOnLogic() {
-    if (!mode_->isCapturing()) return;
-    calibPhase_.store(-1, std::memory_order_relaxed);   // 标定灯序随停采退出（CAS 保证后续帧不再发 N10）
+    if (!mode_->isCapturing()) { calibStopPending_ = false; return; }
+    // 261129 标定灯序延迟收口（见头文件 calibStopPending_ 注）：相位刚退（exchange 旧值 ≥0）
+    // 或已挂起。挂起未到期则等 logicTick 到期再调；到期/非灯序路径走原收口
+    const bool fromCycle = calibStopPending_ ||
+                           calibPhase_.exchange(-1, std::memory_order_relaxed) >= 0;
+    if (fromCycle && !calibStopPending_) {
+        calibStopPending_ = true;
+        calibStopDueMs_ = nowMs() + kCalibStopSettleMs;
+        JMW_LOG_INFO("08-DeviceManager",
+            "[DeviceManager] 标定灯序停止：先停发灯序 N10，{}ms 后发 N11 H0（防灭灯被最后一拍盖掉）",
+            kCalibStopSettleMs);
+        return;
+    }
+    if (calibStopPending_ && nowMs() < calibStopDueMs_) return;
+    calibStopPending_ = false;
     // 261002 用户定版：停采只发单帧 N11 H0——不补任何 N10（临时机固件任何 N10
     // 都会重启触发＝尾帧复活扫描；灯态交由固件/N11 语义处理）
-    mcu_->stopScan([this](bool ok, const std::string& p) {
+    mcu_->stopScan([this, fromCycle](bool ok, const std::string& p) {
         if (!ok) {
             publishFault(code(DevFault::CmdNoAck), "N11H0 " + p);   // 3 败=无应答（#7≡#8）
             return;
@@ -938,6 +1043,7 @@ void DeviceManager::stopCaptureOnLogic() {
         // 停相机流前先冲队列——相机停流瞬间 USB 风暴会堵串口写（flush 有界 300ms）
         mcu_->flushWrites(300);
         if (camera_ && camera_->isOpen()) camera_->stopAsyncCapture();
+        if (fromCycle) calibLightsOffAgainMs_ = nowMs() + kCalibLightsOffAgainMs;   // 261129 熄灯兜底
     });
 }
 
@@ -1071,6 +1177,80 @@ void DeviceManager::startWarmup(int targetC, std::function<void(bool stable)> do
 }
 
 // ============================================================================
+// 261129 键盘态同步——受理判据（单一事实源）＋可用掩码
+// 设计：docs/plans/2026-11-29-实体键与虚拟键状态同步-design.md §3.1
+// 判据被两处共用：buildKeyActions 的动作 lambda（真受理/拒）与 keypadMask（界面灰化
+// 依据）——改判据只改这里，两侧不会再漂。
+// ============================================================================
+
+bool DeviceManager::keyGateOpen() const {
+    if (selfCheck_.stage >= 0) return false;        // 自检中（S1 等价）全拦
+    return keyStateGate_ ? keyStateGate_() : true; // app 注入全局态白名单；未注入＝放行
+}
+
+bool DeviceManager::canToggleCapture() const {
+    return mode_->isCapturing() ||
+           calibArmed_.load(std::memory_order_relaxed) ||
+           scanReady_.load(std::memory_order_relaxed);
+}
+
+bool DeviceManager::canCycleMode() const {
+    return scanReady_.load(std::memory_order_relaxed) &&
+           lastCaptureMode_.load(std::memory_order_relaxed) != Scanner::ScanMode::MarkerOnly;
+}
+
+bool DeviceManager::canAdjustMain() const {
+    return scanReady_.load(std::memory_order_relaxed);
+}
+
+bool DeviceManager::canEnterVoxelSubstate() const {
+    return !mode_->isCapturing() &&
+           !scanReady_.load(std::memory_order_relaxed) &&
+           !voxelLockByScan_.load(std::memory_order_relaxed);
+}
+
+// 位序：行 U=0/D=1/L=2/R=3/M=4（与界面表盘行序一致），列 0=短按/1=双击/2=长按。
+// 逐槽镜像 KeySemantics::onGesture 的受理路径：逃生类（U/M 长按，261004 停用）与预留槽
+// 恒 0；①⑤子态内 KeySemantics 不问门禁（「任意键取消」也算受理）；其余＝门禁放行＋功能口判据。
+uint16_t DeviceManager::keypadMask() const {
+    const MenuState ms = menu_->state();
+    const bool inMenu = (ms.layer == 2);
+    uint16_t m = 0;
+    const auto set = [&m](int row, int g, bool on) {
+        if (on) m |= static_cast<uint16_t>(1u << (row * 3 + g));
+    };
+    enum { U = 0, L = 2, R = 3, M = 4 };
+    if (inMenu && ms.substate != MenuState::Substate::None) {
+        set(U, 0, true); set(U, 1, true);                         // 取消子态
+        set(L, 0, true); set(L, 1, true); set(L, 2, true);        // ①步进 / 其余＝取消
+        set(R, 0, true); set(R, 1, true); set(R, 2, true);
+        set(M, 0, true); set(M, 1, true);                         // 确认 / 双击＝取消
+        return m;
+    }
+    if (!keyGateOpen()) return 0;
+    if (inMenu) {
+        set(U, 0, true);                                          // 退菜单
+        set(L, 0, true); set(R, 0, true);                         // 游标
+        set(M, 0, ms.cursor != 1 || canEnterVoxelSubstate());     // 选中（①受防呆/锁定）
+    } else {
+        set(U, 0, true);                                          // 进菜单
+        set(U, 1, canAdjustMain());                               // 景深直切
+        set(L, 0, canAdjustMain()); set(R, 0, canAdjustMain());   // 档位步进
+        set(L, 1, canAdjustMain());                               // 换调节对象
+        set(M, 0, canToggleCapture());                            // 启停
+        set(M, 1, canCycleMode());                                // 切模式
+    }
+    return m;
+}
+
+void DeviceManager::publishKeypadMaskIfChanged() {
+    const auto m = keypadMask();
+    if (static_cast<int>(m) == keypadMaskLast_) return;
+    keypadMaskLast_ = static_cast<int>(m);
+    publishEvent(EventType::UserDefined, 119, m);
+}
+
+// ============================================================================
 // 按键链接线（KeySemantics 16 出口·261002 按键域定稿）
 // ============================================================================
 
@@ -1095,8 +1275,8 @@ void DeviceManager::buildKeyActions() {
         else {
             // S2 裸启采堵死（261004 矩阵审计 #1：无凭据 M 键直启设备级采集，
             // 帧流未挂全丢、状态仍 S2）——标定布防或就绪凭据二择一才放行
-            if (!calibArmed_.load(std::memory_order_relaxed) &&
-                !scanReady_.load(std::memory_order_relaxed)) {
+            //（261129：判据归 canToggleCapture——与键盘掩码同源）
+            if (!canToggleCapture()) {
                 rejectNotReady("启停");
                 return;
             }
@@ -1244,7 +1424,7 @@ void DeviceManager::buildKeyActions() {
     };
     a.toggleDepthOfField = [this, rejectNotReady] {  // 上键双击·主界面：景深 近↔远 直切
         // 261004 矩阵 S2 拒·未就绪（景深属调节族——规则 4「调节全家只在扫描态」）
-        if (!scanReady_.load(std::memory_order_relaxed)) {
+        if (!canAdjustMain()) {
             rejectNotReady("景深切换");
             return;
         }
@@ -1255,7 +1435,7 @@ void DeviceManager::buildKeyActions() {
     };
     a.switchAdjustCtx = [this, rejectNotReady] { // 左键双击·主界面：调节对象 亮度↔显示远近
         // 261004 矩阵 S2 拒·未就绪（换调节对象属调节族）
-        if (!scanReady_.load(std::memory_order_relaxed)) {
+        if (!canAdjustMain()) {
             rejectNotReady("换调节对象");
             return;
         }
@@ -1286,7 +1466,7 @@ void DeviceManager::buildKeyActions() {
     a.adjustUp = [this, rejectNotReady] {
         // 261004 矩阵 S2 拒·未就绪：仅主界面分支查凭据（①子态＝矩阵 S2 放行不查）
         if (menu_->state().substate != MenuState::Substate::AdjustVoxel &&
-            !scanReady_.load(std::memory_order_relaxed)) {
+            !canAdjustMain()) {
             rejectNotReady("档位步进");
             return;
         }
@@ -1294,23 +1474,22 @@ void DeviceManager::buildKeyActions() {
     };
     a.adjustDown = [this, rejectNotReady] {
         if (menu_->state().substate != MenuState::Substate::AdjustVoxel &&
-            !scanReady_.load(std::memory_order_relaxed)) {
+            !canAdjustMain()) {
             rejectNotReady("档位步进");
             return;
         }
         applyAdjust(-1);
     };
-    a.dropped = [](const char* why) { JMW_LOG_INFO("08-DeviceManager", "[DeviceManager] 手势丢弃: {}", why); };
+    a.dropped = [this](const char* why) {         // 261129：门禁拒可见——同其它拒因走红横幅
+        publishEvent(EventType::UserDefined, 120, 7);
+        JMW_LOG_INFO("08-DeviceManager", "[DeviceManager] 手势丢弃: {}", why);
+    };
     // 门禁闭包（§3.2.3 gate(类别)·P-1 定版）：08 内部谓词＝自检期全拦；app 装配
     // 注入的全局态白名单谓词（S2/S4/S5 放行——S1/S3/S6/S7 全拦；08 不认识 10，
     // 判定归 AppContext）；未注入＝放行（单测/单机兼容）。类别维度四类同判
     // （矩阵门禁层无差异，细分归功能口），逃生类不进本闭包（KeySemantics 免问）
     semantics_ = std::make_unique<KeySemantics>(
-        [this](KeyCategory) {
-            if (selfCheck_.stage >= 0) return false;        // 自检中（S1 等价）全拦
-            if (keyStateGate_) return keyStateGate_();       // app 注入全局态白名单
-            return true;
-        },
+        [this](KeyCategory) { return keyGateOpen(); },   // 261129：门禁判据与键盘掩码同源
         std::move(a));
 }
 
@@ -1364,6 +1543,12 @@ void DeviceManager::applyAdjust(int dir) {
 }
 
 void DeviceManager::dispatchGesture(const serial::GestureEvent& g) {
+    // 261129 键盘态同步：手势到达事件（实体帧与虚拟注入同源）——p2=行×10＋手势
+    //（行 U=0/L=2/R=3/M=4 与界面表盘行序一致；手势 1 短/2 双/3 长）。先于裁决发布：
+    // 界面据此做按压高亮；受理与否由随后的动作事件或 120 拒因表达
+    using K = serial::KeyId;
+    const int row = g.key == K::Up ? 0 : g.key == K::Left ? 2 : g.key == K::Right ? 3 : 4;
+    publishEvent(EventType::UserDefined, 118, row * 10 + static_cast<int>(g.gesture));
     semantics_->onGesture(g, menu_->state());   // KeySemantics 直收 MCU 已判手势（KeyManager 退役）
 }
 
@@ -1555,7 +1740,7 @@ Result DeviceManager::startFrameStream(hal::FrameCallback cb) {
                     post([this, next] {
                         if (calibPhase_.load(std::memory_order_relaxed) >= 0 &&
                             mcu_->isOpen())
-                            mcu_->setCaptureParams(calibPhaseParams(*params_, next), nullptr);
+                            mcu_->setCaptureParams(calibPhaseParams(*params_, next, calibProfile_), nullptr);
                     });
                 }
             }

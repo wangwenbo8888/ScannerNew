@@ -73,6 +73,12 @@ bool MenuLogic::apply(MenuOp op) {
 
 MenuState MenuLogic::state() const { return st_; }
 
+// 261129 键盘态同步：界面模式键→同步模式游标（1 精细/2 深孔/3 面片）——让实体键双击以界面当前模式为
+// 起点循环；越界忽略（模式游标仍是 MenuLogic 的唯一真相源，界面只经此口写入）
+void MenuLogic::setModeCursor(int modeCursor) {
+    if (modeCursor >= 1 && modeCursor <= 3) st_.modeCursor = modeCursor;
+}
+
 int MenuLogic::adjustSteps() const { return steps_; }
 
 int MenuLogic::takeAdjustSteps() {
