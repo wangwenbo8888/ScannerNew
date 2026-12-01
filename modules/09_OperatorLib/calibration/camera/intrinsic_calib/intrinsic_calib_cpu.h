@@ -120,6 +120,16 @@ public:
         const std::vector<std::vector<cv::Point3f>>& object_points,
         MonocularCalibResult& result);
 
+    // 客户端标定接口·带内参初值（261129）：物点非平面时（如标定板圆点三维修正后的坐标）
+    // OpenCV 要求给定内参初值（CALIB_USE_INTRINSIC_GUESS——"For non-planar calibration rigs
+    // the initial intrinsic matrix must be specified"）。cameraMatrix0/distCoeffs0＝上一轮解，
+    // 作为迭代起点（仅初值，仍全量优化）；帧序约定同上。
+    bool Execute(
+        const std::vector<std::vector<cv::Point2f>>& image_points,
+        const std::vector<std::vector<cv::Point3f>>& object_points,
+        const cv::Mat& cameraMatrix0, const cv::Mat& distCoeffs0,
+        MonocularCalibResult& result);
+
     void Warmup() { }
 
     void Destroy();

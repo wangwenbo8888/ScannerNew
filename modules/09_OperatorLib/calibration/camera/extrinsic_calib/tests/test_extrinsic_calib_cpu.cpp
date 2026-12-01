@@ -454,3 +454,136 @@ TEST(ExtrinsicCalibCpuResultJsonTest, RoundTripFromCalibration) {
     }
     EXPECT_NEAR(loaded.cameraMatrixL.at<double>(0, 0), fx, 1e-10);
 }
+
+// ============= 客户端标定（261129：Params.objectPointsPerView 逐帧物点，各帧点数可不同）============
+
+namespace {
+
+// 把单一物点模式的合成参数改造成逐帧物点：各帧按不同步长抽点子集（左右＋物点同步）
+ExtrinsicCalibCpuParams toPerView(const ExtrinsicCalibCpuParams& single) {
+    ExtrinsicCalibCpuParams p = single;
+    const int nViews = static_cast<int>(p.leftPointsPerView.size());
+    p.objectPointsPerView.assign(nViews, {});
+    for (int v = 0; v < nViews; ++v) {
+        const size_t n = p.objectPoints.size();
+        const size_t stride = 1 + static_cast<size_t>(v % 3);
+        std::vector<cv::Point2f> l, r;
+        std::vector<cv::Point3f> o;
+        for (size_t k = 0; k < n; ++k) {
+            if ((k + static_cast<size_t>(v)) % stride != 0) continue;
+            l.push_back(p.leftPointsPerView[v][k]);
+            r.push_back(p.rightPointsPerView[v][k]);
+            o.push_back(p.objectPoints[k]);
+        }
+        p.leftPointsPerView[v] = l;
+        p.rightPointsPerView[v] = r;
+        p.objectPointsPerView[v] = o;
+    }
+    p.objectPoints.clear();
+    return p;
+}
+
+}  // anonymous namespace
+
+// 已知内参解逐帧位姿：合成位姿→投影→ExecuteMono→位姿/重投影 rms 与真值一致
+TEST(ExtrinsicCalibCpuClientTest, FixedIntrinsicsPoseRecovery) {
+    // 已知内参解位姿：合成数据（K 已知、零畸变、噪声 σ=0.1）→ rms 应在噪声量级；焦距错 0.4% 时 rms 明显变大
+    auto p = toPerView(makeSyntheticParams(10));
+    ExtrinsicCalibCpu op(p);
+    cv::Mat K = (cv::Mat_<double>(3, 3) << 2500.0, 0, 1024.0, 0, 2500.0, 768.0, 0, 0, 1);
+    cv::Mat D = cv::Mat::zeros(1, 5, CV_64F);
+    auto r = op.ExecuteMono(p.leftPointsPerView, p.objectPointsPerView, K, D);
+    ASSERT_TRUE(r.success) << r.message;
+    EXPECT_EQ(r.rvecs.size(), p.leftPointsPerView.size());
+    EXPECT_LT(r.reprojError, 0.2);
+    EXPECT_DOUBLE_EQ(r.cameraMatrix.at<double>(0, 0), 2500.0);     // 内参原样不动
+    // 位姿还原：第 v 帧的真值 rvec/tvec 由合成公式给出
+    for (int v = 0; v < 10; ++v) {
+        const double angle = 0.02 * (v - 5);
+        EXPECT_NEAR(r.rvecs[v].at<double>(0), angle, 1e-3);
+        EXPECT_NEAR(r.tvecs[v].at<double>(2), 300.0 + v * 10.0, 0.2);
+    }
+    // 畸变不匹配（真实 D=0，喂 k1=0.05）位姿吸收不了 → rms 明显变大。
+    // （注：焦距差 0.4% 在平面板＋位姿自由下几乎全被深度缩放吸收，残差不变——故不用焦距做反例）
+    cv::Mat Dbad = (cv::Mat_<double>(1, 5) << 0.05, 0.0, 0.0, 0.0, 0.0);
+    auto r2 = op.ExecuteMono(p.leftPointsPerView, p.objectPointsPerView, K, Dbad);
+    ASSERT_TRUE(r2.success);
+    EXPECT_GT(r2.reprojError, r.reprojError * 1.5);
+    // 契约：帧数不符／点数 <4／内参形状错 → 整体失败
+    EXPECT_FALSE(op.ExecuteMono(p.leftPointsPerView, {}, K, D).success);
+    EXPECT_FALSE(op.ExecuteMono(p.leftPointsPerView, p.objectPointsPerView, cv::Mat(), D).success);
+}
+
+// 逐帧物点（各帧不同子集）走 stereoCalibrate：外参恢复、不因点数不同失败
+TEST(ExtrinsicCalibCpuClientTest, PerViewObjectPointsCalibrateStereo) {
+    auto p = toPerView(makeSyntheticParams(10));
+    ASSERT_EQ(p.objectPointsPerView.size(), 10u);
+    bool varying = false;
+    for (size_t v = 1; v < p.objectPointsPerView.size(); ++v)
+        varying = varying || p.objectPointsPerView[v].size() != p.objectPointsPerView[v - 1].size();
+    EXPECT_TRUE(varying);
+    EXPECT_NO_THROW(p.validate());
+
+    ExtrinsicCalibCpu cal(p);
+    double fx = 2500.0, fy = 2500.0, cx = 1024.0, cy = 768.0;
+    cv::Mat KL = (cv::Mat_<double>(3, 3) << fx, 0, cx, 0, fy, cy, 0, 0, 1);
+    cv::Mat KR = (cv::Mat_<double>(3, 3) << fx, 0, cx, 0, fy, cy, 0, 0, 1);
+    cv::Mat distL = cv::Mat::zeros(1, 5, CV_64F);
+    cv::Mat distR = cv::Mat::zeros(1, 5, CV_64F);
+    auto result = cal.Execute(KL, distL, KR, distR);
+    ASSERT_TRUE(result.success);
+    EXPECT_EQ(result.perViewEpipolarErrors.size(), 10u);
+    // 合成真值 R=I、T=(100,0,0)（0.1px 噪声）——逐帧物点下仍回到真值附近
+    for (int r = 0; r < 3; ++r)
+        for (int c = 0; c < 3; ++c)
+            EXPECT_NEAR(result.R.at<double>(r, c), r == c ? 1.0 : 0.0, 1e-2);
+    EXPECT_NEAR(result.T.at<double>(0, 0), 100.0, 0.5);
+    EXPECT_NEAR(result.T.at<double>(1, 0), 0.0, 0.5);
+    EXPECT_NEAR(result.T.at<double>(2, 0), 0.0, 0.5);
+}
+
+// 逐帧物点帧数与像点帧数不符 → validate 拒绝
+TEST(ExtrinsicCalibCpuClientTest, PerViewObjectPointsRejectsViewCountMismatch) {
+    auto p = toPerView(makeSyntheticParams(10));
+    p.objectPointsPerView.pop_back();
+    EXPECT_THROW(p.validate(), std::invalid_argument);
+}
+
+// 某帧物点数≠该帧像点数 → validate 拒绝
+TEST(ExtrinsicCalibCpuClientTest, PerViewObjectPointsRejectsPointCountMismatch) {
+    auto p = toPerView(makeSyntheticParams(10));
+    p.objectPointsPerView[3].pop_back();          // 与该帧左右点数不符
+    EXPECT_THROW(p.validate(), std::invalid_argument);
+}
+
+// 某帧物点 <4 → validate 拒绝
+TEST(ExtrinsicCalibCpuClientTest, PerViewObjectPointsRejectsTooFewPoints) {
+    auto p = toPerView(makeSyntheticParams(10));
+    p.leftPointsPerView[3].resize(3);
+    p.rightPointsPerView[3].resize(3);
+    p.objectPointsPerView[3].resize(3);           // 帧内点数一致但不足 4 点
+    EXPECT_THROW(p.validate(), std::invalid_argument);
+}
+
+// objectPointsPerView 的 toJson/fromJson 往返无损
+TEST(ExtrinsicCalibCpuClientTest, PerViewObjectPointsJsonRoundTrip) {
+    auto p = toPerView(makeSyntheticParams(10));
+    nlohmann::json j = p.toJson();
+    j.erase("objectPoints");                      // 客户端口径：逐帧物点在位时单一物点可省
+    auto q = ExtrinsicCalibCpuParams::fromJson(j);
+    ASSERT_EQ(q.objectPointsPerView.size(), p.objectPointsPerView.size());
+    for (size_t v = 0; v < p.objectPointsPerView.size(); ++v) {
+        ASSERT_EQ(q.objectPointsPerView[v].size(), p.objectPointsPerView[v].size());
+        for (size_t k = 0; k < p.objectPointsPerView[v].size(); ++k) {
+            EXPECT_FLOAT_EQ(q.objectPointsPerView[v][k].x, p.objectPointsPerView[v][k].x);
+            EXPECT_FLOAT_EQ(q.objectPointsPerView[v][k].y, p.objectPointsPerView[v][k].y);
+        }
+    }
+    EXPECT_TRUE(q.objectPoints.empty());
+    // 老格式（无 objectPointsPerView 键）照旧按单一物点解析
+    nlohmann::json old = makeSyntheticParams(10).toJson();
+    old.erase("objectPointsPerView");
+    auto legacy = ExtrinsicCalibCpuParams::fromJson(old);
+    EXPECT_EQ(legacy.objectPoints.size(), 88u);
+    EXPECT_TRUE(legacy.objectPointsPerView.empty());
+}

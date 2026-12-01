@@ -15,6 +15,10 @@ struct ExtrinsicCalibCpuParams {
     std::vector<std::vector<cv::Point2f>> leftPointsPerView;
     std::vector<std::vector<cv::Point2f>> rightPointsPerView;
     std::vector<cv::Point3f> objectPoints;
+    // 客户端标定（261129）：逐帧物点。非空时优先于 objectPoints——各帧点数可不同，物点由
+    // 调用方给出（非规则棋盘亦可：双间距/缺孔/网格外点），须与 left/rightPointsPerView 逐帧
+    // 等长且各帧点数一致。Execute 入口不变（求解仍 cv::stereoCalibrate，内参固定）。
+    std::vector<std::vector<cv::Point3f>> objectPointsPerView;
     cv::Size imageSize;
     int flags = 0;
     bool calibrateMono = false;
@@ -119,6 +123,15 @@ public:
     );
 
     ExtrinsicCalibCpuFullResult Execute();
+
+    // 客户端标定接口·已知内参解逐帧位姿（261129）：K/D 原样不动（含切向畸变——calibrateCamera 的
+    // FIX 标志做不到），每帧 cv::solvePnP（SQPNP 初值＋ITERATIVE 精化），逐帧/总体重投影 rms；
+    // 严格帧序（任一帧无效整体失败），物点可非平面（板点修正后）。Params 须已 SetParams 合法
+    //（imageSize 等；本接口不消费其点集字段）。
+    ExtrinsicCalibCpuMonoResult ExecuteMono(
+        const std::vector<std::vector<cv::Point2f>>& image_points,
+        const std::vector<std::vector<cv::Point3f>>& object_points,
+        const cv::Mat& cameraMatrix, const cv::Mat& distCoeffs);
 
 private:
     class Impl;

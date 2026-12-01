@@ -72,6 +72,24 @@ std::vector<cv::Point3f> jsonToPoint3fVector(const nlohmann::json& arr) {
     return result;
 }
 
+// 客户端标定（261129）：逐帧物点的 JSON 往返（形如 [[ [x,y,z], ... ], ...]）
+void point3fPerViewToJson(const std::vector<std::vector<cv::Point3f>>& pts, nlohmann::json& arr) {
+    arr = nlohmann::json::array();
+    for (const auto& view : pts) {
+        nlohmann::json viewArr = nlohmann::json::array();
+        point3fVectorToJson(view, viewArr);
+        arr.push_back(std::move(viewArr));
+    }
+}
+
+std::vector<std::vector<cv::Point3f>> jsonToPoint3fPerView(const nlohmann::json& arr) {
+    std::vector<std::vector<cv::Point3f>> result;
+    for (size_t i = 0; i < arr.size(); ++i) {
+        result.push_back(jsonToPoint3fVector(arr[i]));
+    }
+    return result;
+}
+
 void checkIntrinsicsImpl(const cv::Mat& K, const std::string& label,
                           const cv::Size& imageSize,
                           bool& hasWarning, std::string& warnMsg) {
@@ -177,6 +195,50 @@ ExtrinsicCalibCpuMonoResult calibrateMonoSideImpl(
                       " mono calibration unknown error");
     }
 
+    return result;
+}
+
+// 客户端标定接口·已知内参解逐帧位姿（261129）：每帧 SQPNP 初值（失败退 EPNP）＋ITERATIVE 精化；
+// reprojError＝全部点重投影均方根（与 calibrateCamera 口径一致），perViewErrors＝逐帧均方根
+ExtrinsicCalibCpuMonoResult solvePosesFixedImpl(
+    const std::vector<std::vector<cv::Point2f>>& image_points,
+    const std::vector<std::vector<cv::Point3f>>& object_points,
+    const cv::Mat& K, const cv::Mat& D, const std::string& sideName) {
+    ExtrinsicCalibCpuMonoResult result;
+    result.cameraMatrix = K.clone();
+    result.distCoeffs = D.clone();
+    try {
+        double s2All = 0.0;
+        size_t nAll = 0;
+        for (size_t i = 0; i < image_points.size(); ++i) {
+            cv::Mat rvec, tvec;
+            bool ok = cv::solvePnP(object_points[i], image_points[i], K, D, rvec, tvec, false, cv::SOLVEPNP_SQPNP);
+            if (!ok || rvec.empty() || tvec.empty())
+                ok = cv::solvePnP(object_points[i], image_points[i], K, D, rvec, tvec, false, cv::SOLVEPNP_EPNP);
+            cv::solvePnP(object_points[i], image_points[i], K, D, rvec, tvec, true, cv::SOLVEPNP_ITERATIVE);
+            std::vector<cv::Point2f> proj;
+            cv::projectPoints(object_points[i], rvec, tvec, K, D, proj);
+            double s2 = 0.0;
+            for (size_t k = 0; k < proj.size(); ++k) {
+                const double dx = image_points[i][k].x - proj[k].x, dy = image_points[i][k].y - proj[k].y;
+                s2 += dx * dx + dy * dy;
+            }
+            result.perViewErrors.push_back(std::sqrt(s2 / static_cast<double>(proj.size())));
+            s2All += s2;
+            nAll += proj.size();
+            result.rvecs.push_back(rvec);
+            result.tvecs.push_back(tvec);
+        }
+        result.reprojError = nAll ? std::sqrt(s2All / static_cast<double>(nAll)) : 0.0;
+        result.success = true;
+        CALIB_LOG_INFO(std::string(ExtrinsicCalibCpu::kLogTag) + " INFO: " + sideName +
+                     " fixed-intrinsics pose RMS: " + std::to_string(result.reprojError) + " pixels");
+    } catch (const cv::Exception& e) {
+        result.success = false;
+        result.message = std::string(e.what());
+        CALIB_LOG_ERROR(std::string(ExtrinsicCalibCpu::kLogTag) + " ERROR: " + sideName +
+                       " fixed-intrinsics pose failed: " + e.what());
+    }
     return result;
 }
 
@@ -333,14 +395,16 @@ ExtrinsicCalibCpuResult ExtrinsicCalibCpuResult::fromJson(const nlohmann::json& 
 nlohmann::json ExtrinsicCalibCpuParams::toJson() const {
     nlohmann::json j;
 
-    nlohmann::json leftArr, rightArr, objArr;
+    nlohmann::json leftArr, rightArr, objArr, objPerViewArr;
     point2fVectorToJson(leftPointsPerView, leftArr);
     point2fVectorToJson(rightPointsPerView, rightArr);
     point3fVectorToJson(objectPoints, objArr);
+    point3fPerViewToJson(objectPointsPerView, objPerViewArr);
 
     j["leftPointsPerView"] = leftArr;
     j["rightPointsPerView"] = rightArr;
     j["objectPoints"] = objArr;
+    j["objectPointsPerView"] = objPerViewArr;
     j["image_width"] = imageSize.width;
     j["image_height"] = imageSize.height;
     j["flags"] = flags;
@@ -361,7 +425,13 @@ ExtrinsicCalibCpuParams ExtrinsicCalibCpuParams::fromJson(const nlohmann::json& 
 
     p.leftPointsPerView = jsonToPoint2fVector(getRequired<nlohmann::json>(j, "leftPointsPerView", ctx));
     p.rightPointsPerView = jsonToPoint2fVector(getRequired<nlohmann::json>(j, "rightPointsPerView", ctx));
-    p.objectPoints = jsonToPoint3fVector(getRequired<nlohmann::json>(j, "objectPoints", ctx));
+    // 客户端标定（261129）：逐帧物点可选；给了它则 objectPoints 可省
+    if (j.contains("objectPointsPerView")) {
+        p.objectPointsPerView = jsonToPoint3fPerView(j.at("objectPointsPerView"));
+        if (j.contains("objectPoints")) p.objectPoints = jsonToPoint3fVector(j.at("objectPoints"));
+    } else {
+        p.objectPoints = jsonToPoint3fVector(getRequired<nlohmann::json>(j, "objectPoints", ctx));
+    }
     p.imageSize = cv::Size(
         getRequired<int>(j, "image_width", ctx),
         getRequired<int>(j, "image_height", ctx)
@@ -400,29 +470,48 @@ void ExtrinsicCalibCpuParams::validate() const {
             std::to_string(leftPointsPerView.size()) + " vs " +
             std::to_string(rightPointsPerView.size()) + ")");
     }
+    // 客户端标定（261129）：给了逐帧物点则按帧校验（各帧点数可不同），否则按单一物点模式校验
+    const bool perView = !objectPointsPerView.empty();
+    if (perView && objectPointsPerView.size() != leftPointsPerView.size()) {
+        throw std::invalid_argument(
+            "ExtrinsicCalibCpuParams: objectPointsPerView has " +
+            std::to_string(objectPointsPerView.size()) + " views, expected " +
+            std::to_string(leftPointsPerView.size()));
+    }
     for (size_t i = 0; i < leftPointsPerView.size(); ++i) {
         if (leftPointsPerView[i].empty()) {
             throw std::invalid_argument("ExtrinsicCalibCpuParams: leftPointsPerView[" + std::to_string(i) + "] is empty");
         }
-        if (leftPointsPerView[i].size() != objectPoints.size()) {
+        const size_t expected = perView ? objectPointsPerView[i].size() : objectPoints.size();
+        if (leftPointsPerView[i].size() != expected) {
             throw std::invalid_argument(
                 "ExtrinsicCalibCpuParams: leftPointsPerView[" + std::to_string(i) + "] has " +
                 std::to_string(leftPointsPerView[i].size()) + " points, expected " +
-                std::to_string(objectPoints.size()));
+                std::to_string(expected));
         }
     }
     for (size_t i = 0; i < rightPointsPerView.size(); ++i) {
         if (rightPointsPerView[i].empty()) {
             throw std::invalid_argument("ExtrinsicCalibCpuParams: rightPointsPerView[" + std::to_string(i) + "] is empty");
         }
-        if (rightPointsPerView[i].size() != objectPoints.size()) {
+        const size_t expected = perView ? objectPointsPerView[i].size() : objectPoints.size();
+        if (rightPointsPerView[i].size() != expected) {
             throw std::invalid_argument(
                 "ExtrinsicCalibCpuParams: rightPointsPerView[" + std::to_string(i) + "] has " +
                 std::to_string(rightPointsPerView[i].size()) + " points, expected " +
-                std::to_string(objectPoints.size()));
+                std::to_string(expected));
         }
     }
-    if (objectPoints.size() < 4) {
+    if (perView) {
+        for (size_t i = 0; i < objectPointsPerView.size(); ++i) {
+            if (objectPointsPerView[i].size() < 4) {
+                throw std::invalid_argument(
+                    "ExtrinsicCalibCpuParams: objectPointsPerView[" + std::to_string(i) + "] has " +
+                    std::to_string(objectPointsPerView[i].size()) + " points, need at least 4");
+            }
+        }
+    }
+    if (!perView && objectPoints.size() < 4) {
         throw std::invalid_argument("ExtrinsicCalibCpuParams: objectPoints must have at least 4 points");
     }
     if (imageSize.width <= 0 || imageSize.height <= 0) {
@@ -545,8 +634,11 @@ ExtrinsicCalibCpuResult ExtrinsicCalibCpu::Impl::Execute(
         CALIB_LOG_WARN(std::string(kLogTag) + " WARN: " + warnMsg);
     }
 
-    std::vector<std::vector<cv::Point3f>> objPointsPerView(
-        params_.leftPointsPerView.size(), params_.objectPoints);
+    // 客户端标定（261129）：逐帧物点优先；否则沿用单一物点模式逐帧复制
+    const std::vector<std::vector<cv::Point3f>> objPointsPerView =
+        params_.objectPointsPerView.empty()
+            ? std::vector<std::vector<cv::Point3f>>(params_.leftPointsPerView.size(), params_.objectPoints)
+            : params_.objectPointsPerView;
 
     try {
         cv::Mat R, T, E, F;
@@ -741,6 +833,38 @@ ExtrinsicCalibCpuResult ExtrinsicCalibCpu::Execute(
 
 ExtrinsicCalibCpuFullResult ExtrinsicCalibCpu::Execute() {
     return pImpl_->Execute();
+}
+
+// 客户端标定接口·已知内参解逐帧位姿（261129；契约见头文件）：入口只做参数形状校验——帧数一致且非空、
+// 逐帧点数一致且 ≥4（PnP 下限）、K 为 3×3 CV_64F、D ≥4 个元素；任一不符整体失败（不部分求解）。
+ExtrinsicCalibCpuMonoResult ExtrinsicCalibCpu::ExecuteMono(
+    const std::vector<std::vector<cv::Point2f>>& image_points,
+    const std::vector<std::vector<cv::Point3f>>& object_points,
+    const cv::Mat& cameraMatrix, const cv::Mat& distCoeffs) {
+    ExtrinsicCalibCpuMonoResult bad;
+    // ① 帧数一致且非空
+    if (image_points.size() != object_points.size() || image_points.empty()) {
+        bad.message = "ExecuteMono: frame count mismatch or empty";
+        return bad;
+    }
+    // ② 逐帧：像点数＝物点数且 ≥4
+    for (size_t i = 0; i < image_points.size(); ++i) {
+        if (image_points[i].size() != object_points[i].size() || image_points[i].size() < 4) {
+            bad.message = "ExecuteMono: per-frame point count mismatch or < 4 at frame " + std::to_string(i);
+            return bad;
+        }
+    }
+    // ③ 内参形状：K 3×3 CV_64F、D ≥4（k1,k2,p1,p2；切向畸变保留——calibrateCamera 的 FIX 标志做不到）
+    if (cameraMatrix.empty() || cameraMatrix.rows != 3 || cameraMatrix.cols != 3 ||
+        cameraMatrix.type() != CV_64F) {
+        bad.message = "ExecuteMono: cameraMatrix must be 3x3 CV_64F";
+        return bad;
+    }
+    if (distCoeffs.empty() || distCoeffs.total() < 4) {
+        bad.message = "ExecuteMono: distCoeffs must have >= 4 elements";
+        return bad;
+    }
+    return solvePosesFixedImpl(image_points, object_points, cameraMatrix, distCoeffs, "client");
 }
 
 void ExtrinsicCalibCpu::Destroy() {
