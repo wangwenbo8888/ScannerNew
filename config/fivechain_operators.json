@@ -34,7 +34,7 @@
       "adaptiveThreshold": true
     },
     "mask_separation_fine": {
-      "_": "D 精细组（tubeIdx 3）分离参数。261202 起显式声明：基准组默认开自适应后，本组保持此前现状（固定 150、自适应关——线宽/亮度形态不同，参数待单独标定）；删除本节＝继承基准组（即也开自适应）",
+      "_": "D 精细组（tubeIdx 3）分离参数。261202 精细参数标定（标定 D 帧 3 会话×25 站×左右=150 张，fine_eval 探针）：行模式下自适应阈值（D 帧→115）最优——flat 点 7.7k/图、7.1 线、行覆盖 94%、与 Steger 参照偏差 0.027 px；固定 60/80/150 分别 5.5k/7.1k/7.1k 点、6.2~7.2 线。与基准组同规则（删节即继承基准组）",
       "threshold": 150,
       "noiseErodeSize": 3,
       "laserKillSize": 9,
@@ -43,7 +43,7 @@
       "markingEdgeDilateSize": 7,
       "kernelShape": 1,
       "dumpAllSteps": false,
-      "adaptiveThreshold": false
+      "adaptiveThreshold": true
     },
     "ccl": {
       "_": "预处理②·连通域分析（CUDA，吃标记点掩膜→圆点包围盒=标记点链 ROIs）",
@@ -264,6 +264,25 @@
       "_c_maxLabels": "契约兼容（hist 恒 4096 bins）",
       "maxLabels": 256,
       "_c_deviceId": "GPU 编号",
+      "deviceId": 0
+    },
+    "flat_center_fine": {
+      "_": "D 精细帧（tubeIdx 3）专用 flat_center 行模式实例（261107 终版设计；本节缺失时 D 帧回落到列模式——列模式对竖线每列只出 1 点、中心偏 4~6 px，精细扫描等于失效）。261202 精细参数标定（标定 D 帧 150 张）：行模式 minRun 8 / segMerge 8 → flat 点 8.8k/图、7.4~7.7 线、行覆盖 96%、与 Steger 参照偏差 0.027 px（p95 0.18）；minRun 12（旧值）在本机 D 线宽 8~12px 下切掉第 7 线（6.9 线/93%），故改 8。除 scanAxis/minRunLength/segMergeGap 外各键与 flat_center 同值",
+      "lowThreshold": 8.0,
+      "halfRatio": 0.5,
+      "plateauRatio": 0.95,
+      "plateauMinWidth": 3,
+      "minContrast": 2.0,
+      "outlierGatePx": 1.0,
+      "maxLineWidth": 0.0,
+      "smooth3": true,
+      "maxLabels": 256,
+      "_c_scanAxis": "1=行模式（1 线程/行、段沿 x、段内去背景亮度质心）——竖直激光带专用",
+      "scanAxis": 1,
+      "_c_minRunLength": "行段长下限（px）",
+      "minRunLength": 8,
+      "_c_segMergeGap": "行段合并：gap≤本值的同 label 断口桥接为一段（扫描时斑驳带的暗纹断口）",
+      "segMergeGap": 8,
       "deviceId": 0
     },
     "undistort_cuda": {

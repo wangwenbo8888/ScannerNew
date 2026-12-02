@@ -25,6 +25,7 @@
 
 #include "../laser_markingpoint_mask_separation_cuda.h"
 #include "common/calib_warmup_config.h"
+#include "core/laser/flat_center/flat_center.h"   // 产线 config 回归：flat_center_fine
 
 using namespace calib;
 
@@ -586,8 +587,9 @@ TEST_F(LaserMarkingSepTest, AdaptiveEmitPipelineBodyCapturable) {
 }
 
 // 261202 产线 config 回归（入库交付 config/，09 测试目标统一注入 JMW_CONFIG_SOURCE_DIR）：
-//   基准组自适应开（其余键缺省＝设计默认）、精细组显式关且阈值 150，两组形态学参数一致
-TEST_F(LaserMarkingSepTest, ProductionConfigBaseOnFineOff) {
+//   基准组与精细组自适应均开（其余键缺省＝设计默认），精细组回退阈值 150、两组形态学参数一致；
+//   flat_center_fine（D 帧行模式实例）scanAxis=1 / minRun 8 / segMerge 8——缺此节 D 帧回落列模式（精细扫描失效）
+TEST_F(LaserMarkingSepTest, ProductionConfigBaseAndFineAdaptiveOn) {
     const std::string path = std::string(JMW_CONFIG_SOURCE_DIR) + "/fivechain_operators.json";
     std::ifstream f(path);
     if (!f) GTEST_SKIP() << "config 缺席: " << path;
@@ -607,14 +609,26 @@ TEST_F(LaserMarkingSepTest, ProductionConfigBaseOnFineOff) {
     EXPECT_EQ(base.threshold, 150);
     ASSERT_TRUE(ops.contains("mask_separation_fine"));
     auto fine = LaserMarkingSeparationParams::fromJson(ops.at("mask_separation_fine"));
-    EXPECT_FALSE(fine.adaptive.enabled);
-    EXPECT_EQ(fine.threshold, 150);
+    EXPECT_TRUE(fine.adaptive.enabled);                 // 261202 精细参数标定：D 帧自适应（→115）最优
+    EXPECT_FLOAT_EQ(fine.adaptive.marginHigh, base.adaptive.marginHigh);
+    EXPECT_EQ(fine.threshold, 150);                      // 回退阈值（仅 adaptiveThreshold:false 时生效）
     EXPECT_EQ(fine.noiseErodeSize, base.noiseErodeSize);
     EXPECT_EQ(fine.laserKillSize, base.laserKillSize);
     EXPECT_EQ(fine.markerKillSize, base.markerKillSize);
     EXPECT_EQ(fine.laserEdgeDilateSize, base.laserEdgeDilateSize);
     EXPECT_EQ(fine.markingEdgeDilateSize, base.markingEdgeDilateSize);
     EXPECT_EQ(fine.kernelShape, base.kernelShape);
+    // flat_center_fine：D 帧行模式（261107 终版设计，261202 标定 minRun 8）
+    ASSERT_TRUE(ops.contains("flat_center_fine"));
+    auto fcf = calib::FlatCenterParams::fromJson(ops.at("flat_center_fine"));
+    EXPECT_EQ(fcf.scanAxis, 1);
+    EXPECT_EQ(fcf.minRunLength, 8);
+    EXPECT_EQ(fcf.segMergeGap, 8);
+    auto fcb = calib::FlatCenterParams::fromJson(ops.at("flat_center"));
+    EXPECT_EQ(fcb.scanAxis, 0);                          // 基准组列模式（面片/深孔）
+    EXPECT_FLOAT_EQ(fcf.lowThreshold, fcb.lowThreshold); // 其余键同基准
+    EXPECT_FLOAT_EQ(fcf.halfRatio, fcb.halfRatio);
+    EXPECT_EQ(fcf.plateauMinWidth, fcb.plateauMinWidth);
 }
 
 // 亮而不均匀背景（横向渐变 60→200）：固定 150 把右半边背景当前景，贴着它的激光线被当大块吃掉；自适应（P85 项）救回

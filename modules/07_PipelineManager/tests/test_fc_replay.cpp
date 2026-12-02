@@ -4419,12 +4419,19 @@ TEST(FcReplay, ProductionConfigSepGroupLoading) {
     EXPECT_FLOAT_EQ(base.adaptive.marginHigh, 35.f);
     EXPECT_EQ(base.adaptive.stride, 2);
     ASSERT_TRUE(fc.operators.contains("mask_separation_fine"))
-        << "D 精细组须显式声明（否则继承基准组的自适应开）";
+        << "D 精细组须显式声明（harness 分组装载语义）";
     const auto fine = calib::LaserMarkingSeparationParams::fromJson(fc.opParams("mask_separation_fine"));
-    EXPECT_FALSE(fine.adaptive.enabled);
-    EXPECT_EQ(fine.threshold, 150);
+    EXPECT_TRUE(fine.adaptive.enabled);            // 261202 精细参数标定：D 帧行模式＋自适应（→115）最优
     EXPECT_EQ(fine.laserKillSize, base.laserKillSize);
     EXPECT_EQ(fine.markerKillSize, base.markerKillSize);
+    // flat_center_fine：缺此节 07 不建行模式实例（flatRowL_/R_ 为空 → D 帧回落列模式，精细扫描失效）
+    ASSERT_TRUE(fc.operators.contains("flat_center_fine"));
+    const auto fcf = calib::FlatCenterParams::fromJson(fc.opParams("flat_center_fine"));
+    EXPECT_EQ(fcf.scanAxis, 1);
+    EXPECT_EQ(fcf.minRunLength, 8);
+    EXPECT_EQ(fcf.segMergeGap, 8);
+    const auto fcb = calib::FlatCenterParams::fromJson(fc.opParams("flat_center"));
+    EXPECT_EQ(fcb.scanAxis, 0);
     // 缺节时 opParams 返回空对象（harness 以 sepFine_ = sepBase_ 继承，不走 fromJson(空)）
     json onlyBase = cfg.at("operators");
     onlyBase.erase("mask_separation_fine");
