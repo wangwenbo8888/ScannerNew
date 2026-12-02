@@ -14,7 +14,7 @@
 
 - 标志点链：达成｜`core/marker/` 14 算子（image_split→zernike_edge→…→point_reconstruct＋配准 optical_flow_fuse/frame_fuse＋marker_cloud_fuse_cpu）
 - 激光链：达成｜`core/laser/` CUDA Stream& 流亲和（steger→undistort_cuda→epipolar_interp→laser_reconstruct）＋`calibration/laser_calib/` 8 件（PJC 主链）＋扫描匹配 laser_match_scan_v3_split 主用
-- 预处理：达成｜`core/vision/` 三工序 mask_extract/frame_filter/ccl（CUDA）＋`scanning/preprocess/` mask_separation
+- 预处理：达成｜`core/vision/` 三工序 mask_extract/frame_filter/ccl（CUDA）＋`scanning/preprocess/` mask_separation（261201 加自适应阈值选项，默认关；共享定义在 core/common/adaptive_threshold.h）
 - 融合：达成｜`scanning/fusion/` 双轨——laser_cloud_fuse(_cuda) 体素哈希＋laser_cloud_normal(_cuda) 法线（07-E 消费）
 - 全局优化：达成｜`scanning/global_optim/` global_ba_cpu＋ba_residuals＋pose_graph_residuals（Ceres GBA＋软先验＋Tukey＋卡方门控）
 - OperatorLib.dll＋契约指纹热更：达成｜`api/jmw_op_contract.h`＋`jmw_op_contract_hash.h`（公共头闭包＋工具链串 SHA-256）
@@ -26,7 +26,7 @@
 - global_optim 不入三元组为独立组件：达成｜global_ba_cpu 为准三元组（无 Warmup）；gba_dataset_runner 独立 exe 不入库（BUILD_GLOBAL_OPTIM 门控）
 
 - calibration/client 客户端标定算法（非算子目录，261123 落地；261128 沙盒同步）：达成｜board_numbering（四锚泛化：格位锚＋网格外锚、双间距、缺孔）＋board_config（client_board.json 装载器，逐字段校验）＋station_gate（PnP IPPE 双解时间锚点消歧、单判据 ±8°/±15mm、视界检查、JSON 站位表）＋client_calib_adapter（配置装载＋门控确认＋配置快照 config()）＋**client_capture_session**（采集编排核心：门控→3/5 滑窗截获→帧组零拷贝移交后台落盘＋manifest；帧形状 ClientCaptureFrame 由 app 转填）——与沙盒算法逐字一致，仅 include/命名空间适配
-- calibration/client_compute 客户端标定计算链（非算子目录，261128 自沙盒 sandbox_client_calib 并入，261129~261130 定版）：达成｜相机链 `camera/`（camera_chain＋dot_detector＋dot_grid_mapper/grid_mapper＋eccentric/eccentricity_compensate＋intrinsic_solver）＋激光链 `laser/`（laser_bridge＝逐组 T/V/D/C：绑定→PJC 光心→发射曲线→温表；line_binding＝左右配对/先验绑定/迹线聚类 `clusterSegmentsByTrace`；laser_chain＝扫描链同款前端 mask_separation＋Steger σ=4，按侧阈值 L150/R80；laser_temp_table；pjc_wrapper；board_gate；distortion）＋`pipeline/calib_pipeline`（23 项门禁＋CMTT 温表生成）＋`client_calib_factory`（厂家格式全套输出）＋`client_calib_compute`（编排入口，app 调用）＋`client_calib_offline`（离线工具）＋`loader/session_loader`（会话装载/报告）；会话 capture_20261129_153431 离线实测：相机 rmsL 0.166/rmsR 0.177/极线 0.077 px（21/25 站）、激光 T 25 线 0.091/V 25 线 0.154/D 7 线 0.125/C 1 线 0.065 px、门禁 23/23、四张温表各 10 档；真机未验
+- calibration/client_compute 客户端标定计算链（非算子目录，261128 自沙盒 sandbox_client_calib 并入，261129~261130 定版）：达成｜相机链 `camera/`（camera_chain＋dot_detector＋dot_grid_mapper/grid_mapper＋eccentric/eccentricity_compensate＋intrinsic_solver）＋激光链 `laser/`（laser_bridge＝逐组 T/V/D/C：绑定→PJC 光心→发射曲线→温表；line_binding＝左右配对/先验绑定/迹线聚类 `clusterSegmentsByTrace`；laser_chain＝扫描链同款前端（ScanThreshold：阈值→圆点盘扣除→Steger σ=4；261201 阈值改自适应 CPU 孪生 `computeAdaptiveThresholdHost`，与扫描链 GPU 例程共用 common/adaptive_threshold.h、同帧 T 逐位同，α=1 无状态；`LaserChainConfig::sepAdaptive` 默认开，`--sep-adaptive 0` 为定值 L150/R80 对照臂；`CALIB_SEP_ADAPTIVE_LOG=1` 逐帧打印 T；261202 背景项加 P85 项 `max(P50+60,P85+35)`——标定帧由线峰项主导，200 帧 T 逐位不变）；laser_temp_table；pjc_wrapper；board_gate；distortion）＋`pipeline/calib_pipeline`（23 项门禁＋CMTT 温表生成）＋`client_calib_factory`（厂家格式全套输出）＋`client_calib_compute`（编排入口，app 调用）＋`client_calib_offline`（离线工具）＋`loader/session_loader`（会话装载/报告）；会话 capture_20261129_153431 离线实测：相机 rmsL 0.166/rmsR 0.177/极线 0.077 px（21/25 站）、激光 T 25 线 0.091／V 25 线 0.154／D 7 线 0.126／C 1 线 0.067 px（261201 自适应阈值；定值 L150/R80 对照臂 0.091/0.154/0.130/0.065，线段 857/821/205/32 vs 853/795/200/31）、门禁 23/23、四张温表各 10 档；真机未验
 
 ## 3. 问题与方法
 
@@ -39,10 +39,13 @@
 - 〔待定〕问题：温表观测区外全靠外推（板只采 300~420 mm，表覆盖 100~1000 mm；与厂家表同一 3D 点比，沿射线深度差中位 T 6.8 mm／V 29 mm，远离观测区更大）｜方法：采集加深度档（如 150/500 mm）｜提出 261130｜解决 —
 - 〔待定〕问题：D 组首轮（config 无 D 先验）走平面 RANSAC，绑定随 GPU 浮点抖动变化——两次运行温表同键 uR 差中位 0.67 px／p95 3.4 px｜方法：首次保存后有先验即稳定（离线已验证）；如需首轮也确定，给 D 组布 initialT 起点｜提出 261130｜解决 —
 - 〔待定〕问题：`calibration/client_compute` 无两件套（非算子目录，进度暂记本说明）｜方法：是否单建说明由人定｜提出 261130｜解决 —
+- 〔待定〕问题：自适应阈值初值（暗线帧 k=0.45 偏保守，定值 80 点数更多但可能引弱杂线，须看 PJC 残差）——扫描链 config 开启与亮背景余量已于 261202 解决（见 mask_separation 说明 §3）｜方法：真机暗物/亮物/远距扫描比对后再定 k｜提出 261201｜解决 —
 - 〔待定〕问题：中竖激光器（第 5 管）未装机，标定链与扫描链均只定义 4 管（T/V/C/D）｜方法：装机后扩链——灯序加一态、扫描链管号 4、温表命名、标定相位｜提出 261130｜解决 —
 
 ## 4. 日志
 
+- 261202｜自适应阈值修订（人工批准）：背景项加 P85 项 `max(P50+60,P85+35)`＋默认开（代码默认＋生产 config 显式；D 精细组显式关）；common/adaptive_threshold.h 公式/参数/统计量（p85）同步，CPU 孪生同源；标定链参数随扫描链配置 adaptive* 键自动生效（标定帧线峰项主导，T 逐位不变）；单测 15/15＋31/31，全量重编绿｜详见 mask_separation 说明与《开发进度.md》｜真机未验
+- 261201｜激光分离阈值自适应落地（人工触发·设计批准 docs/plans/2026-12-01-激光分离阈值自适应-design.md）：①core/common 新增 adaptive_threshold.h/.cpp（主机/设备共用：定点高斯/分位/公式/平滑纯函数＋CPU 孪生）＋单测 14 用例；②mask_separation 公共头加 `adaptive` 参数族＋`ReadAdaptiveThresholdDiag`，_impl.cu 两核＋第①步核模板化（默认关＝固定阈值逐位不变），单测 +9（31/31）；③标定链 laser_chain ScanThreshold 前端接 CPU 孪生（`sepAdaptive` 默认开、α=1；`--sep-adaptive 0` 对照臂；`--sep-threshold` 给定即关）；④契约指纹变→全量重编绿｜验证：GPU 与 CPU 孪生逐位同（5 尺寸×stride 1~4，含 GpuMat 直输与 07 大图捕获路径）；真机帧设备端 T 与 Python 复刻一致（石膏 L148/R154、远站 V L81/R64）；ABAB 计时 +0.017~+0.022 ms/图；离线回放四类帧 Steger 点均不劣于固定 150（远站 V 8~18 倍）；标定会话 153431 自适应 vs 定值：线数不变、残差 0.091/0.154/0.126/0.067 vs 0.091/0.154/0.130/0.065、门禁 23/23；生产 config 未动（待批）；真机未验｜规范 §2.3
 - 261130｜客户端标定计算链·激光定版：①发射曲线改「沿 TLS 主方向的抛物线」（光心取 PJC；残差 T 0.091／V 0.154／D 0.125／C 0.065 px）替代 261129 取直——实测光面是曲面（单站整条线 3D 共线 rms 1.0 mm），取直表与厂家表同 (xL,row,lid) 的 uR 差中位 35 px；②线序空间重编号（左图中心行 z=300 mm 处光面 x 升序，#1 最外侧；T 找回厂家丢弃的原 8/9/10/17/18/25）；③两阶段②改曲率感知迹线聚类 `clusterSegmentsByTrace`（T 853/854 段归属，原 8 号线由底部 7 段补成全线）；④光心弱轴钉定（先验／initialT 谷底，残差 ≤105% 才采用；T/V 温表逐位可复现）；⑤门禁 pjcRmsMax 0.15→0.30（finalSampsonRms 改记真像素垂距，取直时代为归一化口径）；⑥D/C 也读先验；⑦预期线数加平面残差质量门；⑧单线模式 C 档补 f/主点（先验原 0 匹配）｜验证：离线会话 153431 门禁 23/23、四表各 10 档；标注工具目视 T/V/D 经人工确认；真机未验｜人工触发·AI 实施｜规范 §2.3
 - 261129｜客户端标定计算链并入后定版：相机链模式 A（全量重解＋内参 A/B 择优：新解两侧都优 ≥25% 才采用，否则沿用现役 K/D）＋板点三维修正；激光链换扫描链同款前端（mask_separation＋Steger σ=4，按侧阈值 L150/R80）＋先验引导绑定（`bindSegmentsWithPrior`／`clusterSegmentsByPrior`）＋预期线数约束（D=7／C=1）＋温表光心坐标系修正（矫正左系）＋深度窗 [100,1000] 对齐厂家＋单线模式（C）；相机算子 extrinsic/intrinsic 增客户端接口（见各算子说明）｜验证：离线＋真机标定一轮（261129 15:56 保存，门禁过）；当轮扫描用未取直的圆锥曲线表→深度弥散（16:00 复现），随后取直（261130 又被抛物线取代）；真机复扫未做｜人工触发·AI 实施｜规范 §2.3
 - 261128｜客户端标定会话接入「校准设备」按钮（沙盒验证链同步主仓）（09 侧）：calibration/client 七文件同步沙盒真机验证版（新标准板/PnP 消歧/单判据容差），client_calib_types.h 换新 BoardSpec（双间距/bigDotMm/anchorsMm）＋GateReading 引导字段；公共头变更→契约指纹变（依赖方须成套重编）｜验证：全量构建绿（14:49 OperatorLib/DeviceManager/PipelineManager/LeadScannerK2 全部重链接，产物含新符号）＋09 `test_integration` 通过（旧板合成帧；**新增**新标准板段：`client_board.json` 装载→6×7＠35/45、4 锚、3 缺孔→合成帧编号成功）；全量 ctest 未跑（build 目录与摄影测量工作流共用——合入前建议人工跑一次全量回归）；真机未验（AI 纪律）｜人工指令·AI 实施｜规范 §2.3
