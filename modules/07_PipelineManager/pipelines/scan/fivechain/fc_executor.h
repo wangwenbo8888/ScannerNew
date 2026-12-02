@@ -271,6 +271,10 @@ public:
                       jmw::probe::FrameProbe* probe = nullptr);
     ~FiveChainExecutor();
 
+    /// 【261202】诊断/回归：捕获流（upS_/gS_/gS2_/cS_/fS_）是否均为非阻塞——阻塞流被捕获期间，
+    /// 其它线程的 legacy 默认流同步拷贝会触发 cudaErrorStreamCaptureImplicit(906) 作废捕获（见成员注）
+    bool captureStreamsNonBlocking() const;
+
     /// 主线程收割第 curIdx 帧产物（F 通道按帧序产出——阻塞等待）
     bool collect(int curIdx, CycleProducts& out, std::string& err);
 
@@ -388,9 +392,13 @@ private:
     std::atomic<bool> stop_{false};
 
     // —— 灰度环（d_grayLanes 复用为环；双保险槽释放——P4.5 后由 1b 侧驱动）——
-    cv::cuda::Stream upS_, gS_, fS_;          // 上传流/1a 流/融合流
+    // 【261202 修复】捕获流一律非阻塞（与 fS_ 同法）：OpenCV 默认构造＝阻塞流，legacy 默认流对阻塞流有
+    // 隐式同步依赖——其它线程在捕获窗内发同步 cudaMemcpy/cudaMemset（legacy 流；实证：标志点 lane 的
+    // CCL 下载）即触发 cudaErrorStreamCaptureImplicit(906) 作废捕获 → 本流后续 901 → OpenCV 异常 terminate
+    // （回放 ~20% 间歇崩溃根因，CUPTI 追踪实锤）。非阻塞流无此隐式依赖；本目录零 legacy 流操作，无隐式屏障依赖
+    cv::cuda::Stream upS_{cudaStreamNonBlocking}, gS_{cudaStreamNonBlocking}, fS_{cudaStreamNonBlocking};   // 上传流/1a 流/融合流（fS_ 构造期可能被 wrap 成非阻塞低优先级流）
     cudaStream_t fuseLowStream_ = nullptr;    // 【B2 修复】低优先级融合流原始句柄（wrap 不拥有）
-    cv::cuda::Stream gS2_;                    // 【P4.5】1b 流（flat→undist→interp→前段）
+    cv::cuda::Stream gS2_{cudaStreamNonBlocking};   // 【P4.5】1b 流（flat→undist→interp→前段）
     BoundedQueue ch1ab_;                      // 【P4.5】1a→1b 交接（Job*，容量 4）
     cudaEvent_t evGate_ = nullptr;            // 1a→1b：lmask D2D＋RLE 入队完成（1b 流 wait）；
                                                // 【N-2·事件合一】兼 RLE 落地事件（原 evRleRing_
@@ -519,7 +527,7 @@ private:
     bool fullGpu_ = false;
     std::unique_ptr<calib::LaserMatchScanCudaV3> matchFull_;
     std::unique_ptr<calib::LaserReconstructCuda> reconGpu_;
-    cv::cuda::Stream cS_;                    // ch2 全GPU臂专用流
+    cv::cuda::Stream cS_{cudaStreamNonBlocking};   // ch2 全GPU臂专用流（捕获流：非阻塞，见 upS_ 注）
     std::vector<cv::cuda::GpuMat> iRingPtsL_, iRingIdsL_, iRingPtsR_, iRingIdsR_;
     std::vector<cudaEvent_t> evIRing_;       // 每槽：1b D2D 完成事件（ch2 cS_ 流等待）
     int iRingSlots_ = 16;                    // ≥ 在飞上限×2（1b 入队闸门永不实等）

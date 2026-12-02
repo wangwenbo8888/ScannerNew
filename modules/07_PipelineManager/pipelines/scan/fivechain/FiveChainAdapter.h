@@ -9,6 +9,7 @@
 
 #include <opencv2/core.hpp>
 #include <opencv2/core/cuda.hpp>
+#include <cuda_runtime.h>   // cudaStreamNonBlocking（dlStream_ 非阻塞建流，261202）
 #include <chrono>
 #include <functional>
 #include <string>
@@ -213,7 +214,7 @@ private:
     int renderMinIntervalMs_ = 500;   // 渲染推送最小间隔（ms）
     int renderFullEvery_ = 10;        // 每 N 次推送做一次全量重传
     std::vector<float> renderKeep_;                          // CloudViewHandle 指针宿主（活到下次推送）
-    cv::cuda::Stream dlStream_;                              // 融合云 D2H 下载流
+    cv::cuda::Stream dlStream_{cudaStreamNonBlocking};         // 融合云 D2H 下载流（非阻塞：见 fc_executor.h upS_ 注）
     // 261028 实时标志点云（扫描中边扫边出——conic 有效圆去重累积）
     std::vector<calib::MarkerCloudPoint> markerCloud_;       // hostMarker 指针宿主
     // 标志点融合算子（体素 5mm＋EMA 精化——旧 lane MarkerCloudFuseCPU 同款）

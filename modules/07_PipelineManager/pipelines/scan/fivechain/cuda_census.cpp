@@ -187,6 +187,33 @@ static const bool s_crashPrinterInstalled = (installCrashPrinter(), true);
 #define JMW_TRACE_ALLOC(api, sz)
 #endif
 
+// 【261202 排障】JMW_CENSUS_TRACEAPI=<file>：CUDA 运行时 API 时间线＋返回码追踪——每条订阅 API 的
+// ENTER（捕获窗相关调用带流/事件/图句柄）与 EXIT（非 0 返回码全记，带线程 id＋阶段标签）。用途：抓
+// 「operation failed due to a previous error during capture」（901）的前因——第一个返回 9xx 的调用＋所在线程。
+// 仍守回调纪律：无 CUDA 调用、只 fprintf。DLL 载入期静态武装（仅环境变量在时），未开零开销。
+static FILE* g_traceApi = nullptr;
+static LONGLONG g_traceT0 = 0;
+static LONGLONG traceNowMs() {
+    LARGE_INTEGER f, c; QueryPerformanceFrequency(&f); QueryPerformanceCounter(&c);
+    return (c.QuadPart - g_traceT0) * 1000 / f.QuadPart;
+}
+static const char* cudaErrName(int e) {
+    switch (e) {
+        case 0: return "Success"; case 1: return "InvalidValue"; case 2: return "OutOfMemory";
+        case 3: return "InitializationError"; case 9: return "InvalidConfiguration"; case 19: return "InvalidChannelDescriptor" ;
+        case 400: return "InvalidResourceHandle"; case 401: return "IllegalState"; case 600: return "NotReady";
+        case 700: return "IllegalAddress"; case 701: return "LaunchOutOfResources"; case 702: return "LaunchTimeout";
+        case 703: return "LaunchIncompatible"; case 708: return "ContextIsDestroyed"; case 710: return "Assert";
+        case 716: return "MisalignedAddress"; case 719: return "LaunchFailure";
+        case 800: return "NotPermitted"; case 801: return "NotSupported";
+        case 900: return "StreamCaptureUnsupported"; case 901: return "StreamCaptureInvalidated";
+        case 902: return "StreamCaptureMerge"; case 903: return "StreamCaptureUnmatched";
+        case 904: return "StreamCaptureUnjoined"; case 905: return "StreamCaptureIsolation";
+        case 906: return "StreamCaptureImplicit"; case 907: return "CapturedEvent";
+        default: return "";
+    }
+}
+
 // 【CUPTI 回调纪律】本回调在 CUPTI 内部上下文执行——严禁发起任何 CUDA 运行时/驱动
 // API 调用（死锁/递归回调未定义行为）；只允许纯内存读（meta cast 窄读）＋原子计数＋
 // fprintf。TRACE 分支同样只做栈回溯与写文件。
@@ -194,6 +221,66 @@ void CUPTIAPI callback(void* /*userdata*/, CUpti_CallbackDomain domain,
                        CUpti_CallbackId cbid, const void* cbData) {
     if (domain != CUPTI_CB_DOMAIN_RUNTIME_API) return;
     const CUpti_CallbackData* cb = static_cast<const CUpti_CallbackData*>(cbData);
+    if (g_traceApi) {   // 【261202 排障】时间线＋返回码追踪（见 g_traceApi 注释）
+        const unsigned tid = static_cast<unsigned>(GetCurrentThreadId());
+        const char* st = t_stage ? t_stage : "-";
+        const char* nm = cb->functionName ? cb->functionName : "?";
+        const void* p = cb->functionParams;
+        if (cb->callbackSite == CUPTI_API_EXIT) {
+            cudaError_t e = cudaSuccess;
+            if (cb->functionReturnValue) e = *static_cast<const cudaError_t*>(cb->functionReturnValue);
+            if (e != cudaSuccess) {
+                const char* en = cudaErrName(static_cast<int>(e));
+                fprintf(g_traceApi, "%lld tid=%u stage=%s EXIT %s -> %d(%s)\n", traceNowMs(), tid, st, nm, static_cast<int>(e), en);
+                fflush(g_traceApi);
+            }
+        } else if (cb->callbackSite == CUPTI_API_ENTER) {
+            const void* h1 = nullptr; const void* h2 = nullptr; size_t sz = 0;
+            switch (cbid) {
+                case CUPTI_RUNTIME_TRACE_CBID_cudaStreamSynchronize_v3020:
+                    h1 = static_cast<const cudaStreamSynchronize_v3020_params*>(p)->stream; break;
+                case CUPTI_RUNTIME_TRACE_CBID_cudaStreamWaitEvent_v3020:
+                    h1 = static_cast<const cudaStreamWaitEvent_v3020_params*>(p)->stream;
+                    h2 = static_cast<const cudaStreamWaitEvent_v3020_params*>(p)->event; break;
+                case CUPTI_RUNTIME_TRACE_CBID_cudaEventRecord_v3020:
+                    h1 = static_cast<const cudaEventRecord_v3020_params*>(p)->event;
+                    h2 = static_cast<const cudaEventRecord_v3020_params*>(p)->stream; break;
+                case CUPTI_RUNTIME_TRACE_CBID_cudaStreamBeginCapture_v10000:
+                case CUPTI_RUNTIME_TRACE_CBID_cudaStreamBeginCapture_ptsz_v10000:
+                    h1 = static_cast<const cudaStreamBeginCapture_v10000_params*>(p)->stream; break;
+                case CUPTI_RUNTIME_TRACE_CBID_cudaStreamEndCapture_v10000:
+                case CUPTI_RUNTIME_TRACE_CBID_cudaStreamEndCapture_ptsz_v10000:
+                    h1 = static_cast<const cudaStreamEndCapture_v10000_params*>(p)->stream; break;
+                case CUPTI_RUNTIME_TRACE_CBID_cudaGraphLaunch_v10000:
+                case CUPTI_RUNTIME_TRACE_CBID_cudaGraphLaunch_ptsz_v10000:
+                    h1 = static_cast<const cudaGraphLaunch_v10000_params*>(p)->graphExec;
+                    h2 = static_cast<const cudaGraphLaunch_v10000_params*>(p)->stream; break;
+                case CUPTI_RUNTIME_TRACE_CBID_cudaLaunchKernel_v7000:
+                    h1 = static_cast<const cudaLaunchKernel_v7000_params*>(p)->func;
+                    h2 = static_cast<const cudaLaunchKernel_v7000_params*>(p)->stream; break;
+                case CUPTI_RUNTIME_TRACE_CBID_cudaMemcpyAsync_v3020:
+                case CUPTI_RUNTIME_TRACE_CBID_cudaMemcpyAsync_ptsz_v7000:
+                    h2 = static_cast<const cudaMemcpyAsync_v3020_params*>(p)->stream;
+                    sz = static_cast<const cudaMemcpyAsync_v3020_params*>(p)->count; break;
+                case CUPTI_RUNTIME_TRACE_CBID_cudaMemcpy_v3020:
+                case CUPTI_RUNTIME_TRACE_CBID_cudaMemcpy_ptds_v7000:
+                    sz = static_cast<const cudaMemcpy_v3020_params*>(p)->count; break;
+                case CUPTI_RUNTIME_TRACE_CBID_cudaMemsetAsync_v3020:
+                    h2 = static_cast<const cudaMemsetAsync_v3020_params*>(p)->stream; break;
+                case CUPTI_RUNTIME_TRACE_CBID_cudaStreamQuery_v3020:
+                case CUPTI_RUNTIME_TRACE_CBID_cudaStreamQuery_ptsz_v7000:
+                    h1 = static_cast<const cudaStreamQuery_v3020_params*>(p)->stream; break;
+                case CUPTI_RUNTIME_TRACE_CBID_cudaMalloc_v3020: sz = static_cast<const cudaMalloc_v3020_params*>(p)->size; break;
+                case CUPTI_RUNTIME_TRACE_CBID_cudaDeviceSynchronize_v3020: break;
+                case CUPTI_RUNTIME_TRACE_CBID_cudaEventSynchronize_v3020:
+                    h1 = static_cast<const cudaEventSynchronize_v3020_params*>(p)->event; break;
+                default: break;
+            }
+            if (h1 || h2 || sz) {
+                fprintf(g_traceApi, "%lld tid=%u stage=%s enter %s h1=%p h2=%p sz=%zu\n", traceNowMs(), tid, st, nm, h1, h2, sz);
+            }
+        }
+    }
     if (cb->callbackSite != CUPTI_API_ENTER) return;
     StageRow* c = t_cnt;
     if (!c) c = acquireRow("misc");
@@ -379,6 +466,20 @@ bool subscribeAll() {
     if (ok < n) fprintf(stderr, "[JMW_CENSUS] warning: %d/%d callbacks enabled\n", ok, n);
     return true;
 }
+
+// 【261202 排障】DLL 载入期武装 API 时间线＋返回码追踪（仅 JMW_CENSUS_TRACEAPI=<file> 在时；未开零开销）
+static const bool s_traceApiArmed = [] {
+    const char* e = getenv("JMW_CENSUS_TRACEAPI");
+    if (!e || !*e) return false;
+    g_traceApi = fopen(e, "w");
+    if (!g_traceApi) return false;
+    LARGE_INTEGER f, c; QueryPerformanceFrequency(&f); QueryPerformanceCounter(&c);
+    g_traceT0 = c.QuadPart;
+    subscribeAll();
+    fprintf(g_traceApi, "# TRACEAPI armed (time_ms tid stage site api)\n");
+    fflush(g_traceApi);
+    return true;
+}();
 
 const char* kCsvCols =
     "stage,launch,mcH2D,mcD2H,mcD2D,mcaH2D,mcaD2H,mcaD2D,mc2D,mca2D,memset,memsetA,"

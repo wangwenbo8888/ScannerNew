@@ -593,6 +593,19 @@ FiveChainExecutor::FiveChainExecutor(Harness& h, int firstIdx, int totalCycles,
     thFuse_ = std::thread([this] { fuseLoop(); });
 }
 
+bool FiveChainExecutor::captureStreamsNonBlocking() const {
+    const cv::cuda::Stream* ss[] = { &upS_, &gS_, &gS2_, &cS_, &fS_ };
+    const char* nm[] = { "upS_", "gS_", "gS2_", "cS_", "fS_" };
+    for (int k = 0; k < 5; ++k) {
+        unsigned int f = 0;
+        const cudaError_t e = cudaStreamGetFlags(cv::cuda::StreamAccessor::getStream(*ss[k]), &f);
+        if (getenv("JMW_FC_STREAMDBG"))
+            fprintf(stderr, "[FC-STREAMDBG] %s err=%d flags=0x%x\n", nm[k], (int)e, f);
+        if (e != cudaSuccess || !(f & cudaStreamNonBlocking)) return false;
+    }
+    return true;
+}
+
 FiveChainExecutor::~FiveChainExecutor() {
     stopAll();
     // 【R3-F4】无条件设备同步：metricsOn_=0 时 stopAll 后仍可有在飞 D2H/H2D（RLE 环/

@@ -24,6 +24,8 @@
 #include <string>
 #include <vector>
 #include <memory>
+#include <atomic>
+#include <thread>
 #include <filesystem>
 #include <unordered_map>
 
@@ -4438,4 +4440,61 @@ TEST(FcReplay, ProductionConfigSepGroupLoading) {
     scr::ScrConfigCompat fc2;
     fc2.operators = onlyBase;
     EXPECT_TRUE(fc2.opParams("mask_separation_fine").empty());
+}
+
+// ============================================================================
+// 261202 捕获流非阻塞回归（回放 ~20% 间歇崩溃根因）：
+//  R1 机理复现——阻塞流捕获期间，其它线程的 legacy 流同步 cudaMemcpy 触发
+//     cudaErrorStreamCaptureImplicit(906) 并作废捕获；非阻塞流无此隐式依赖，同样场景捕获完好。
+//  R2 执行器口径——upS_/gS_/gS2_/cS_/fS_ 均非阻塞（需沙盒数据，缺席 SKIP）。
+// ============================================================================
+TEST(FcReplay, LegacySyncCopyInvalidatesBlockingCaptureOnly) {
+    for (int blocking = 1; blocking >= 0; --blocking) {
+        cudaStream_t S = nullptr;
+        ASSERT_EQ(cudaStreamCreateWithFlags(&S, blocking ? cudaStreamDefault : cudaStreamNonBlocking), cudaSuccess);
+        void* d = nullptr; ASSERT_EQ(cudaMalloc(&d, 256), cudaSuccess);
+        std::atomic<int> phase{0};            // 0=待捕获 1=A 已 BeginCapture 2=B 已完成
+        std::atomic<int> aEnd{int(cudaErrorUnknown)};
+        std::thread A([&] {
+            cudaMemsetAsync(d, 0, 256, S);     // 排空（WDDM 铁规：捕获前本流不在飞）
+            cudaStreamSynchronize(S);
+            if (cudaStreamBeginCapture(S, cudaStreamCaptureModeThreadLocal) != cudaSuccess) { aEnd = -100; phase = 1; return; }
+            phase = 1;
+            while (phase.load() != 2) std::this_thread::yield();
+            cudaMemsetAsync(d, 1, 256, S);     // 捕获体内一条操作（被作废时此处/EndCapture 返回 901）
+            cudaGraph_t g = nullptr;
+            aEnd = (int)cudaStreamEndCapture(S, &g);
+            if (g) cudaGraphDestroy(g);
+        });
+        while (phase.load() != 1) std::this_thread::yield();
+        int bErr = -200;
+        if (aEnd.load() != -100) {
+            char host[256];
+            bErr = (int)cudaMemcpy(host, d, sizeof(host), cudaMemcpyDeviceToHost);   // legacy 流同步拷贝
+        }
+        phase = 2;
+        A.join();
+        cudaGetLastError();                    // 清错误态（阻塞臂预期留下 906/901）
+        if (blocking) {
+            // 阻塞流：legacy 同步拷贝被拒（906）或捕获被作废（A 侧 EndCapture 非 0）——二者至少其一
+            EXPECT_TRUE(bErr == int(cudaErrorStreamCaptureImplicit) || aEnd.load() != int(cudaSuccess))
+                << "bErr=" << bErr << " aEnd=" << aEnd.load();
+            EXPECT_NE(aEnd.load(), -100);
+        } else {
+            EXPECT_EQ(bErr, int(cudaSuccess)) << "非阻塞流捕获期间 legacy 同步拷贝应成功";
+            EXPECT_EQ(aEnd.load(), int(cudaSuccess)) << "非阻塞流捕获应完好";
+        }
+        cudaStreamDestroy(S); cudaFree(d);
+    }
+}
+
+TEST(FcReplay, CaptureStreamsNonBlocking) {
+    if (locateSandbox().empty()) GTEST_SKIP() << "沙盒根未定位（JMW_FC_SANDBOX 或 CWD 向上搜索）";
+    ReplayRig rig;
+    std::string err;
+    ASSERT_TRUE(buildRig(locateSandbox(), rig, err)) << err;
+    auto ex = std::make_unique<scr::fc::FiveChainExecutor>(*rig.h.get(), 0, rig.total);
+    EXPECT_TRUE(ex->captureStreamsNonBlocking());
+    ex->requestStop();
+    ex.reset();
 }

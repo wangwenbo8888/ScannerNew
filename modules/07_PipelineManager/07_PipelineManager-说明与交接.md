@@ -23,6 +23,7 @@
 - 双参数定档 261103：达成｜conic rowOffsetPx=1.0（五点试验通过数 3/16/18/10/0，重建半径恰 3.00mm）；laser_reconstruct maxDepth=550（原 360<工作距离 448 致激光 3D 恒 0，修后 2.4 万点/帧 Z 437~448）——均写入 config/fivechain_operators.json 带定档注释
 - 显示推送链治理 261103：达成｜display_push 四旋钮 JSON 化（minIntervalMs/fullEvery/plyEvery/displayMaxPoints，改配置重启生效）；[FC-RSTAT] 推送诊断遥测（5 秒窗口计数器，定位刷新率问题的权威口径）；30Hz 定档（33ms/900，实测送达 ~21Hz 间隔 48ms 稳定）
 - 成簇根因定案 261103：达成｜五步排除法（定时器粒度/UI 绑核/pushAvg=2ms/相机到达 16.7ms 均匀/E 段探针）锁定 markerLanes=3 重排缓冲结构性 3 帧放行——21Hz 天花板由并行车道数决定（3 车道×48ms/帧簇＝62.5fps≈60fps 吞吐正常但显示端成簇）｜挂账：markerLanes=1 试验或独立推送线程
+- 五链捕获流非阻塞（261202）：达成｜FiveChainExecutor `upS_/gS_/gS2_/cS_/fS_`、FiveChainAdapter `dlStream_` 类内初始化 `cv::cuda::Stream(cudaStreamNonBlocking)`；诊断口 `FiveChainExecutor::captureStreamsNonBlocking()`；CUPTI API 时间线/返回码追踪 `JMW_CENSUS_TRACEAPI=<file>`（cuda_census v4）；本目录零 legacy 流操作（无 Stream::Null/无流 download/同步 memcpy），无隐式屏障依赖
 - 全量 ctest 110/110（261026）：达成｜tests/ 21 件测试源（sched 7＋posture 3＋calib 3＋scan 3＋postprocess 2＋globaloptim/eventsink/fc_replay 各 1）双绿
 - 拆分匹配 80-85 优于整版 67-73：部分达成｜五链拆分版在库且 399/399 对拍全同；该组匹配率数值现状段无实测记录〔待核〕
 - 摄影测量后台重建（261129 Task 9 落地）：`pipelines/photogram/PhotogrammetryAdapter`——组合 09 摄影测量算子族（config→detect→reconstructDense）；会话/线程/进度/取消照抄 CalibComputePipeline（start=后台 run attach 的目录、stop=cancel+join）；事件码 1810 完成/1811 失败（1800/1801 为 B 标定占用）；核心（检测+重建）可测试注入（假核心走全编排链）；重建结果经 setResultSink 回调透出（Task 10/11 app 挂点）。单测 6 用例（生命周期/取消/事件/端到端最小目录）全过
@@ -30,6 +31,8 @@
 ## 3. 问题与方法
 
 - 〔待定〕问题：真机五链会话验证未做｜方法：JMW_FIVECHAIN=1 跑面片扫描，对比旧 lane 点云/精度/吞吐｜提出 261102｜解决 —
+- 〔已解决〕问题：`test_fc_replay` 整链回放 1a 大图捕获**间歇崩溃**（~15~20%：`GpuMat::copyTo … operation failed due to a previous error during capture`＝901，第二轮 1a 捕获 slot=2 后触发）｜根因（261202 CUPTI API 追踪 `JMW_CENSUS_TRACEAPI` 实锤）：标志点 lane 线程 CCL 的同步 `cudaMemcpy`（legacy 默认流）撞上 1a/1b 对**阻塞流**（OpenCV 默认建流）的捕获——legacy 流对阻塞流隐式同步依赖 → 906 `StreamCaptureImplicit` 作废捕获 → 本流后续 901；ThreadLocal 模式只豁免他线程的"unsafe API"检查，不豁免这条隐式依赖规则｜方法：捕获流一律非阻塞——`upS_/gS_/gS2_/cS_/fS_`（FiveChainExecutor）与 `dlStream_`（FiveChainAdapter）类内初始化 `Stream(cudaStreamNonBlocking)`（与 fS_ 低优先级 wrap 同法）；回归：机理复现用例（阻塞流→被作废 / 非阻塞→完好）＋执行器五流标志用例；验证回放 60/60 零崩溃（修前同口径 11/55）｜提出 261201｜解决 261202
+- 〔待定〕问题：融合流"低优先级"功能从未生效——`fc_executor.cpp` 构造里 `cudaDeviceGetStreamPriorityRange(&lo, &hi)` 首参＝最低优先级（数值最大 0）、次参＝最高（如 −5），条件写成 `lo < hi` 恒假 → fS_ 一直是普通流，"融合流低优先级已启用"从未打印（设计默认开，B2 归档§四b）｜方法：条件应改 `lo != hi`（一行），但启用会改变融合核调度优先级（行为变更）——是否启用待人工裁决｜提出 261202｜解决 —
 - 〔待定〕问题：算子/流水线与工作流未解耦（D1-D3）｜方法：api 契约层＋替换工作流（docs/plans/2026-10-25-算子流水线独立替换-解耦目标与计划.md）｜提出 261102｜解决 —
 - 〔待定〕问题：激光匹配现为固定视差 30px 近似｜方法：激光查表匹配接入｜提出 261102｜解决 —
 - 〔待定〕问题：lane 冻结 dump 待分析｜方法：栈帧分析定位卡死根因｜提出 261102｜解决 —
@@ -40,6 +43,7 @@
 
 ## 4. 日志
 
+- 261202｜五链捕获流改非阻塞（人工指令「解决崩溃问题」）：CUPTI API 时间线＋返回码追踪（cuda_census v4 `JMW_CENSUS_TRACEAPI`，DLL 载入期静态武装、未开零开销）抓到回放间歇崩溃根因——标志点 lane CCL 的同步 cudaMemcpy（legacy 流）作废 1a/1b 对阻塞流的捕获（906→901）；修复＝FiveChainExecutor `upS_/gS_/gS2_/cS_/fS_`、FiveChainAdapter `dlStream_` 类内初始化 `Stream(cudaStreamNonBlocking)`；新增 `captureStreamsNonBlocking()` 诊断口＋两个回归用例（机理复现／执行器五流标志）；验证回放 60/60 零崩溃、吞吐不变、追踪零 9xx。顺带发现融合流低优先级功能因 `lo < hi` 条件恒假从未生效（只报告，见 §3）｜全量 ctest 见《开发进度.md》
 - 261117｜速赢批三笔落地：外参 LU `3afec80`／内参 A1＋并行 `a69e393`／07 内参 LU `978fadc`（§3 LU 条目销账）——全量 ctest 109/110 与基线一致；唯一红＝test_steger_fast 计时门（已知负载噪声：3ms 门两侧抖动 2.2~3.6ms，代码未动，fc 文档在案同款）｜人工触发·AI 代笔｜规范 §2.3
 - 261117｜内参 LU 待改点挂账（问题池新增；**代码未动，待人工批准**）：CameraChain.cpp:128 后一行 `ip.calib_flags = cv::CALIB_USE_LU` 即启用（fc E1 证据 92×/K 差 7e-14；09 算子零改动）｜人工触发·AI 代笔｜规范 §2.3
 - 261107｜DumpSeparationOnline 缺数据 FAIL 改 SKIP（261103 wip 快照遗留无守卫——在线 dump 帧不入库，对齐 CropOffsetSolve 惯例；全量 ctest 恢复 107/107）｜人工触发｜规范 §2.3
