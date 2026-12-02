@@ -4442,6 +4442,47 @@ TEST(FcReplay, ProductionConfigSepGroupLoading) {
     EXPECT_TRUE(fc2.opParams("mask_separation_fine").empty());
 }
 
+// 261202 精细组接线路径回归：行模式实例 flatRowL_/R_ 只在 startRealtime（产线路径）里按 flat_center_fine 节建出
+// （回放 harness 不建——回放永远测不到精细路径）。用实时链仿真口径：attachCalib/attachStereoNominal →
+// startRealtime → 检查接线位图 → stopRealtime；对照臂缺 flat_center_fine 不得建行模式实例。需沙盒数据，缺席 SKIP。
+TEST(FcReplay, FineRowModeWiring) {
+    if (locateSandbox().empty()) GTEST_SKIP() << "沙盒根未定位（JMW_FC_SANDBOX 或 CWD 向上搜索）";
+    const fs::path cfgPath = fs::path(__FILE__).parent_path().parent_path().parent_path()
+                                 .parent_path() / "config" / "fivechain_operators.json";
+    if (!fs::exists(cfgPath)) GTEST_SKIP() << "config 缺席: " << cfgPath.string();
+    json cfg;
+    {
+        std::ifstream f(cfgPath);
+        ASSERT_TRUE(f) << cfgPath.string();
+        f >> cfg;
+    }
+    json operators = cfg.at("operators");
+    ReplayRig rig;
+    std::string err;
+    ASSERT_TRUE(buildRig(locateSandbox(), rig, err)) << err;
+    auto runOne = [&](const json* ops) -> unsigned {
+        Scanner::data::SlotRing<Scanner::data::EnhancedFrame> ring(4);
+        auto adapter = std::make_unique<Scanner::pipeline::FiveChainAdapter>(
+            Scanner::pipeline::FiveChainConfig{}, *rig.obs, nullptr, nullptr, ops);
+        adapter->attachCalib(rig.tc.K1, rig.tc.D1, rig.tc.K2, rig.tc.D2,
+                             rig.tc.W, rig.tc.H, rig.tc.laserTable);
+        adapter->attachStereoNominal(rig.tc.R1, rig.tc.R2, rig.tc.P1, rig.tc.P2,
+                                      rig.tc.Q, rig.tc.K1c, rig.tc.K2c,
+                                      rig.tc.D1, rig.tc.D2, rig.tc.Rext, rig.tc.Tcomp);
+        auto sr = adapter->startRealtime(ring, 0);
+        EXPECT_TRUE(sr.success) << "startRealtime 失败: " << sr.message;
+        const unsigned w = adapter->fineRowModeWiring();
+        adapter->stopRealtime();
+        return w;
+    };
+    EXPECT_EQ(runOne(&operators), 0xFu) << "产线 config 须建出 D 帧行模式实例（scanAxis=1）且基准保持列模式";
+    json ops2 = operators;
+    ops2.erase("flat_center_fine");
+    const unsigned w2 = runOne(&ops2);
+    EXPECT_EQ(w2 & 0x3u, 0u) << "缺 flat_center_fine 不得建行模式实例";
+    EXPECT_EQ(w2 & 0x8u, 0x8u) << "基准列模式不受影响";
+}
+
 // ============================================================================
 // 261202 捕获流非阻塞回归（回放 ~20% 间歇崩溃根因）：
 //  R1 机理复现——阻塞流捕获期间，其它线程的 legacy 流同步 cudaMemcpy 触发

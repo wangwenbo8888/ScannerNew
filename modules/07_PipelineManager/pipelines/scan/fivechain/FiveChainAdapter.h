@@ -103,6 +103,11 @@ public:
                     const nlohmann::json* opJson = nullptr);
     ~FiveChainAdapter();   // 安全网：stopRealtime()
 
+    /// 【261202】诊断/回归：D 精细帧行模式接线位图——bit0 flatRowL_ 建出、bit1 flatRowR_ 建出、
+    /// bit2 两实例 scanAxis==1、bit3 基准 flatL_/flatR_ 建出且 scanAxis==0（列模式）。
+    /// `flat_center_fine` 缺节时 bit0/bit1 为 0（D 帧回落列模式＝精细扫描失效，261202 前产线一直如此）
+    unsigned fineRowModeWiring() const;
+
     Scanner::Result start();
     void stop();
     bool isActive() const { return active_.load(); }

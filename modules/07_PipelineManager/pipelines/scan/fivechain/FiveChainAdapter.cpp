@@ -96,6 +96,19 @@ FiveChainAdapter::~FiveChainAdapter() {
     stop();
 }
 
+unsigned FiveChainAdapter::fineRowModeWiring() const {
+    if (!harness_) return 0;
+    const auto& L = harness_->laserOps_;
+    unsigned m = 0;
+    if (L.flatRowL_) m |= 1u;
+    if (L.flatRowR_) m |= 2u;
+    if (L.flatRowL_ && L.flatRowR_
+        && L.flatRowL_->GetParams().scanAxis == 1 && L.flatRowR_->GetParams().scanAxis == 1) m |= 4u;
+    if (L.flatL_ && L.flatR_
+        && L.flatL_->GetParams().scanAxis == 0 && L.flatR_->GetParams().scanAxis == 0) m |= 8u;
+    return m;
+}
+
 Scanner::Result FiveChainAdapter::start() {
     if (active_.load()) return Scanner::Result::fail("五链适配器已激活");
     active_.store(true);
