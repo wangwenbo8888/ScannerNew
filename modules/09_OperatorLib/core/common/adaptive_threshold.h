@@ -1,0 +1,158 @@
+/**
+ * @file adaptive_threshold.h
+ * @brief 激光分离阈值自适应 —— 参数 ＋ 主机/设备共用纯函数（唯一驻点）
+ *
+ * 设计：docs/plans/2026-12-01-激光分离阈值自适应-design.md（261201 批准）。
+ * 口径（两条链逐位同）：
+ *   统计图 = 产线分离算子第①步同一定点 5×5 高斯（g={19,66,100,66,19}，和 270；
+ *            灰度 = sum/72900，边界钳位）——不用 OpenCV GaussianBlur（浮点权重不同）
+ *   子采样 = 每 stride×stride 取 1（x = stride/2 + i·stride；默认 2，758 张真机图 T 误差 ≤1 级）
+ *   分位   = 256 bin 直方图前缀和，首个 cum[b] ≥ ceil(N·num/den) 的 b（整数，无插值；N=0 → 0）
+ *   公式   = T_raw = max( min(k·P99.9, cap), max(P50+margin, P85+marginHigh) )，再 max(T_raw, tMin)；背景项优先
+ *            （261202：P85 项为批准新增——亮且不均匀背景的中位以上长尾使 P50+60 偏低）
+ *   平滑   = prev<0 或 |T_raw−prev| ≥ snapDelta → T_raw；否则 (1−α)·prev + α·T_raw；α=1 即无状态
+ *   取整   = floor(x+0.5)
+ * 所有函数只用整数与单精度浮点单步运算（无 FMA 可融合的乘加链，除 EMA 一处），主机 SSE 与 GPU
+ * 逐位同。标 AT_HD 的函数被 .cu（nvcc）与 .cpp（MSVC）同时编译；含 json/std::string 的成员只在 .cpp。
+ */
+
+#pragma once
+
+#include <cstdint>
+#include <nlohmann/json.hpp>
+#include <stdexcept>
+#include <string>
+
+#if defined(__CUDACC__)
+#define AT_HD __host__ __device__ inline
+#else
+#define AT_HD inline
+#endif
+
+namespace calib {
+
+/**
+ * @brief 自适应阈值参数（JSON 键与宿主节点平铺：adaptiveThreshold/adaptiveK/adaptiveMargin/adaptiveCap/
+ *        adaptiveTMin/adaptiveEmaAlpha/adaptiveSnapDelta/adaptiveStride；缺键＝默认）
+ */
+struct AdaptiveThresholdParams {
+    bool  enabled = true;     ///< 总开关。261202 人工决定：默认开（261201 初版默认关，生产 config 开启需批准——已批准）
+    float k = 0.45f;          ///< 线峰比例：k·P99.9
+    float margin = 60.f;      ///< 背景余量（中位）：P50+margin
+    float marginHigh = 35.f;  ///< 背景余量（上沿）：P85+marginHigh。T_bg = max(P50+margin, P85+marginHigh)
+                              ///< （261202 批准：亮且不均匀背景的中位以上有长尾，P50+60 偏低 40~60 级——10-06 数据集
+                              ///<   Steger 点 −9%/−6%；最优 T 跟 P85~P90 走。标定帧线峰项仍主导，200 帧 T 不变）
+    float cap = 200.f;        ///< 常态上限（只限线峰项；背景项不受限——三组真机数据标记点均饱和 255）
+    float tMin = 40.f;        ///< 下限
+    float emaAlpha = 0.25f;   ///< 时域平滑系数（1.0＝无状态；标定链用 1.0）
+    float snapDelta = 40.f;   ///< 跳变直取门限（0＝每帧直取）
+    int   stride = 2;         ///< 子采样步长 [1,8]
+
+    void validate() const;
+    nlohmann::json toJson() const;
+    static AdaptiveThresholdParams fromJson(const nlohmann::json& j);
+};
+
+/// 一帧的自适应阈值统计（诊断/对拍；GPU 侧由分离算子 ReadAdaptiveThresholdDiag 回读）
+struct AdaptiveThresholdStats {
+    int p50 = 0;              ///< 平滑图 P50（≈背景中位）
+    int p85 = 0;              ///< 平滑图 P85（≈背景上沿）
+    int p999 = 0;             ///< 平滑图 P99.9（≈线峰）
+    unsigned samples = 0;     ///< 实际参与统计的样本数
+    float tRaw = 0.f;         ///< 公式值（未平滑）
+    float tSmoothed = 0.f;    ///< 平滑后
+    int threshold = 0;        ///< 本帧生效阈值 = floor(tSmoothed+0.5)
+};
+
+/// CPU 孪生的跨帧状态（每个调用序列一份；ema<0＝首帧）
+struct AdaptiveThresholdState {
+    float ema = -1.f;
+};
+
+// ---------------------------------------------------------------------------
+// 主机/设备共用纯函数
+// ---------------------------------------------------------------------------
+/// 定点高斯单权重（下标 0..4）
+AT_HD int atGaussWeight(int i) {
+    return (i == 0 || i == 4) ? 19 : ((i == 1 || i == 3) ? 66 : 100);
+}
+constexpr int kAtGaussScale = 72900;   ///< 270·270
+
+/// 定点 5×5 高斯（与分离算子第①步核同权重/同边界钳位）；step＝每行字节数（≥ width）
+AT_HD int atFixedBlurGray(const uint8_t* src, int width, int height, int step, int x, int y) {
+    int sum = 0;
+    for (int dy = -2; dy <= 2; ++dy) {
+        int yy = y + dy;
+        yy = yy < 0 ? 0 : (yy >= height ? height - 1 : yy);
+        const uint8_t* row = src + static_cast<size_t>(yy) * step;
+        const int wy = atGaussWeight(dy + 2);
+        for (int dx = -2; dx <= 2; ++dx) {
+            int xx = x + dx;
+            xx = xx < 0 ? 0 : (xx >= width ? width - 1 : xx);
+            sum += wy * atGaussWeight(dx + 2) * row[xx];
+        }
+    }
+    return sum / kAtGaussScale;
+}
+
+/// ceil(total·num/den)，整数运算
+AT_HD unsigned atCeilRatio(unsigned total, unsigned num, unsigned den) {
+    return static_cast<unsigned>((static_cast<unsigned long long>(total) * num + den - 1) / den);
+}
+
+/// 分位命中判据：bin b 是首个 cum ≥ target 的 bin（cumBefore=cum[b−1]，cumAt=cum[b]）
+AT_HD bool atBinIsPercentile(unsigned cumBefore, unsigned cumAt, unsigned total,
+                                    unsigned num, unsigned den) {
+    const unsigned target = atCeilRatio(total, num, den);
+    return cumBefore < target && cumAt >= target;
+}
+
+/// 公式：T_raw = max( min(k·P99.9, cap), max(P50+margin, P85+marginHigh) )，再 max(·, tMin)
+///   背景项优先（可超 cap）：P50 项管均匀背景，P85 项管中位以上有长尾的亮背景（261202 批准）
+AT_HD float atThresholdRaw(int p50, int p85, int p999, const AdaptiveThresholdParams& p) {
+    float t = p.k * static_cast<float>(p999);
+    if (t > p.cap) t = p.cap;
+    float lo = static_cast<float>(p50) + p.margin;
+    const float hi = static_cast<float>(p85) + p.marginHigh;
+    if (hi > lo) lo = hi;
+    if (t < lo) t = lo;
+    if (t < p.tMin) t = p.tMin;
+    return t;
+}
+
+/// 时域平滑：prev<0（首帧）或 |tRaw−prev| ≥ snapDelta → 直取；否则指数滑动
+AT_HD float atSmooth(float tRaw, float prev, const AdaptiveThresholdParams& p) {
+    if (!(p.emaAlpha > 0.f && p.emaAlpha < 1.f)) return tRaw;
+    if (prev < 0.f) return tRaw;
+    const float d = tRaw - prev;
+    if (d >= p.snapDelta || -d >= p.snapDelta) return tRaw;
+    return (1.f - p.emaAlpha) * prev + p.emaAlpha * tRaw;
+}
+
+/// 取整 floor(x+0.5)（x ≥ 0）
+AT_HD int atRound(float t) { return static_cast<int>(t + 0.5f); }
+
+/// 顺序扫描版分位（主机/单线程用）：首个 cum ≥ ceil(N·num/den) 的 bin；N=0 → 0
+AT_HD int atPercentileFromHist(const unsigned* hist, unsigned num, unsigned den) {
+    unsigned total = 0;
+    for (int b = 0; b < 256; ++b) total += hist[b];
+    unsigned cumBefore = 0;
+    for (int b = 0; b < 256; ++b) {
+        const unsigned cumAt = cumBefore + hist[b];
+        if (atBinIsPercentile(cumBefore, cumAt, total, num, den)) return b;
+        cumBefore = cumAt;
+    }
+    return 0;
+}
+
+// ---------------------------------------------------------------------------
+// CPU 孪生（adaptive_threshold.cpp）：标定链 ScanThreshold 前端与测试用。
+// 采样点、定点高斯、分位、公式与 GPU 例程完全同源 → 同一帧 T 逐位相同。
+// ---------------------------------------------------------------------------
+/// @param src   CV_8UC1 数据（行距 step 字节，step ≥ width）
+/// @param state 跨帧 EMA 状态（α=1 时无状态）
+AdaptiveThresholdStats computeAdaptiveThresholdHost(const uint8_t* src, int width, int height, int step,
+                                                    const AdaptiveThresholdParams& p,
+                                                    AdaptiveThresholdState& state);
+
+} // namespace calib

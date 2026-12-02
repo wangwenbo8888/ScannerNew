@@ -26,10 +26,18 @@ LaserMarkingSeparationCUDA::LaserMarkingSeparationCUDA(
 {
     CALIB_LOG_INFO("LaserMarkingSeparationCUDA initialized: threshold={}, "
                    "noiseErode={}, laserKill={}, markerKill={}, "
-                   "laserEdgeDilate={}, markingEdgeDilate={}",
+                   "laserEdgeDilate={}, markingEdgeDilate={}, adaptive={}",
                    params.threshold, params.noiseErodeSize, params.laserKillSize,
                    params.markerKillSize, params.laserEdgeDilateSize,
-                   params.markingEdgeDilateSize);
+                   params.markingEdgeDilateSize, params.adaptive.enabled);
+    if (params.adaptive.enabled)
+        CALIB_LOG_INFO("LaserMarkingSeparationCUDA adaptive: k={} margin={} marginHigh(P85)={} cap={} tMin={} emaAlpha={} snapDelta={} stride={}",
+                       params.adaptive.k, params.adaptive.margin, params.adaptive.marginHigh, params.adaptive.cap, params.adaptive.tMin,
+                       params.adaptive.emaAlpha, params.adaptive.snapDelta, params.adaptive.stride);
+}
+
+bool LaserMarkingSeparationCUDA::ReadAdaptiveThresholdDiag(AdaptiveThresholdStats& out) const {
+    return pImpl_->readAdaptiveDiag(out);
 }
 
 LaserMarkingSeparationCUDA::~LaserMarkingSeparationCUDA() = default;

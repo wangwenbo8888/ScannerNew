@@ -1,0 +1,333 @@
+/**
+ * @file test_adaptive_threshold.cpp
+ * @brief 激光分离阈值自适应 —— 主机/设备共用纯函数 + CPU 孪生 单元测试
+ *
+ * 覆盖（设计 docs/plans/2026-12-01-激光分离阈值自适应-design.md §3）：
+ * - 参数默认值/校验/JSON 往返与缺键容错
+ * - 定点高斯 atFixedBlurGray：与手算参考一致（含边界钳位、非紧致行距）
+ * - 分位整数定义 atPercentileFromHist / atBinIsPercentile（N=0、恰落在 bin 边界、q=0）
+ * - 公式 atThresholdRaw：线峰项 / 背景项 / cap / tMin / 背景项优先于 cap（含真机帧算例）
+ * - 平滑 atSmooth：首帧、α=1 无状态、跳变直取、指数滑动
+ * - CPU 孪生 computeAdaptiveThresholdHost：合成帧（亮背景亮线 / 暗背景暗线）的 T 符合公式；
+ *   stride 1 与独立参考（排序分位）逐位一致；stride 2 的 T 与 stride 1 相差 ≤1；EMA 跨帧演进；参数校验
+ */
+
+#include <gtest/gtest.h>
+#include <opencv2/core.hpp>
+#include <opencv2/imgproc.hpp>
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <vector>
+
+#include "common/adaptive_threshold.h"
+
+using namespace calib;
+
+namespace {
+// 手算参考：5×5 定点高斯（g={19,66,100,66,19}/72900，边界钳位）
+int refBlur(const std::vector<uint8_t>& img, int w, int h, int x, int y) {
+    static const int g[5] = {19, 66, 100, 66, 19};
+    long long sum = 0;
+    for (int dy = -2; dy <= 2; ++dy) {
+        int yy = y + dy; yy = yy < 0 ? 0 : (yy >= h ? h - 1 : yy);
+        for (int dx = -2; dx <= 2; ++dx) {
+            int xx = x + dx; xx = xx < 0 ? 0 : (xx >= w ? w - 1 : xx);
+            sum += (long long)g[dy + 2] * g[dx + 2] * img[(size_t)yy * w + xx];
+        }
+    }
+    return (int)(sum / 72900);
+}
+cv::Mat makeFrame(int w, int h, uint8_t bg, const std::vector<cv::Rect>& lines, uint8_t lineVal) {
+    cv::Mat m(h, w, CV_8UC1, cv::Scalar(bg));
+    for (const auto& r : lines) cv::rectangle(m, r, cv::Scalar(lineVal), -1);
+    return m;
+}
+// 独立参考分位：排序后首个 cum ≥ ceil(q·N) 的灰度（与直方图版定义相同、实现不同）
+int percentileRef(const std::vector<uint8_t>& blur, double q) {
+    std::vector<uint8_t> v = blur;
+    std::sort(v.begin(), v.end());
+    const long long N = (long long)v.size();
+    const long long target = (long long)std::ceil(q * (double)N);
+    long long cum = 0;
+    for (long long i = 0; i < N; ++i) {
+        ++cum;
+        if (cum >= target) return v[(size_t)i];
+    }
+    return 0;
+}
+} // namespace
+
+// ============================================================
+// 参数
+// ============================================================
+TEST(AdaptiveThreshold, DefaultsMatchDesign) {
+    AdaptiveThresholdParams p;
+    EXPECT_TRUE(p.enabled);             // 261202 人工决定：默认开
+    EXPECT_FLOAT_EQ(p.k, 0.45f);
+    EXPECT_FLOAT_EQ(p.margin, 60.f);
+    EXPECT_FLOAT_EQ(p.marginHigh, 35.f);   // 261202 批准：背景上沿项 P85+35
+    EXPECT_FLOAT_EQ(p.cap, 200.f);
+    EXPECT_FLOAT_EQ(p.tMin, 40.f);
+    EXPECT_FLOAT_EQ(p.emaAlpha, 0.25f);
+    EXPECT_FLOAT_EQ(p.snapDelta, 40.f);
+    EXPECT_EQ(p.stride, 2);             // 261201 大样本定档：2×2 子采样误差 ≤1 级
+    EXPECT_NO_THROW(p.validate());
+}
+
+TEST(AdaptiveThreshold, ValidateRejectsBadValues) {
+    AdaptiveThresholdParams p;
+    p.k = 1.2f;      EXPECT_THROW(p.validate(), std::invalid_argument);
+    p = {}; p.margin = -1.f;   EXPECT_THROW(p.validate(), std::invalid_argument);
+    p = {}; p.marginHigh = 300.f; EXPECT_THROW(p.validate(), std::invalid_argument);
+    p = {}; p.cap = 0.f;       EXPECT_THROW(p.validate(), std::invalid_argument);
+    p = {}; p.emaAlpha = 1.5f; EXPECT_THROW(p.validate(), std::invalid_argument);
+    p = {}; p.stride = 0;      EXPECT_THROW(p.validate(), std::invalid_argument);
+    p = {}; p.stride = 9;      EXPECT_THROW(p.validate(), std::invalid_argument);
+    p = {}; p.emaAlpha = 1.f; p.stride = 1; EXPECT_NO_THROW(p.validate());   // 边界合法
+}
+
+TEST(AdaptiveThreshold, JsonRoundtripAndMissingKeys) {
+    AdaptiveThresholdParams p;
+    p.enabled = false; p.k = 0.5f; p.margin = 55.f; p.marginHigh = 30.f; p.cap = 190.f; p.tMin = 35.f;
+    p.emaAlpha = 1.f; p.snapDelta = 30.f; p.stride = 4;
+    auto restored = AdaptiveThresholdParams::fromJson(p.toJson());
+    EXPECT_FALSE(restored.enabled);
+    EXPECT_FLOAT_EQ(restored.k, 0.5f);
+    EXPECT_FLOAT_EQ(restored.margin, 55.f);
+    EXPECT_FLOAT_EQ(restored.marginHigh, 30.f);
+    EXPECT_FLOAT_EQ(restored.cap, 190.f);
+    EXPECT_FLOAT_EQ(restored.tMin, 35.f);
+    EXPECT_FLOAT_EQ(restored.emaAlpha, 1.f);
+    EXPECT_FLOAT_EQ(restored.snapDelta, 30.f);
+    EXPECT_EQ(restored.stride, 4);
+    // 缺键＝默认（旧 config 容错）：261202 起默认开
+    auto d = AdaptiveThresholdParams::fromJson(nlohmann::json{{"threshold", 150}});
+    EXPECT_TRUE(d.enabled);
+    EXPECT_EQ(d.stride, 2);
+    EXPECT_FLOAT_EQ(d.marginHigh, 35.f);
+    // 部分键
+    auto part = AdaptiveThresholdParams::fromJson(nlohmann::json{{"adaptiveThreshold", false}, {"adaptiveK", 0.4}});
+    EXPECT_FALSE(part.enabled);
+    EXPECT_FLOAT_EQ(part.k, 0.4f);
+    EXPECT_FLOAT_EQ(part.margin, 60.f);
+    // 非法值经 fromJson 也抛
+    EXPECT_THROW(AdaptiveThresholdParams::fromJson(nlohmann::json{{"adaptiveStride", 16}}), std::invalid_argument);
+}
+
+// ============================================================
+// 定点高斯
+// ============================================================
+TEST(AdaptiveThreshold, FixedBlurMatchesReferenceInclBorder) {
+    const int w = 37, h = 23;
+    std::vector<uint8_t> img((size_t)w * h);
+    uint32_t s = 12345u;
+    for (auto& v : img) { s = s * 1664525u + 1013904223u; v = (uint8_t)(s >> 24); }
+    for (int y : {0, 1, 2, 3, h / 2, h - 3, h - 2, h - 1})
+        for (int x : {0, 1, 2, 3, w / 2, w - 3, w - 2, w - 1})
+            EXPECT_EQ(atFixedBlurGray(img.data(), w, h, w, x, y), refBlur(img, w, h, x, y))
+                << "x=" << x << " y=" << y;
+    // 非紧致行距：step > w 也能正确寻址
+    const int step = w + 3;
+    std::vector<uint8_t> padded((size_t)step * h, 77);
+    for (int y = 0; y < h; ++y)
+        std::copy(img.begin() + (size_t)y * w, img.begin() + (size_t)(y + 1) * w, padded.begin() + (size_t)y * step);
+    for (int y : {0, 5, h - 1}) for (int x : {0, 9, w - 1})
+        EXPECT_EQ(atFixedBlurGray(padded.data(), w, h, step, x, y), refBlur(img, w, h, x, y));
+    // 恒定图恒等：背景 88 → 88
+    std::vector<uint8_t> flat((size_t)w * h, 88);
+    EXPECT_EQ(atFixedBlurGray(flat.data(), w, h, w, 0, 0), 88);
+}
+
+// ============================================================
+// 分位（整数定义）
+// ============================================================
+TEST(AdaptiveThreshold, PercentileIntegerDefinition) {
+    unsigned hist[256] = {0};
+    EXPECT_EQ(atPercentileFromHist(hist, 1, 2), 0);      // N=0 → 0
+    hist[10] = 3; hist[20] = 5; hist[30] = 2;            // N=10：cum 10→3, 20→8, 30→10
+    EXPECT_EQ(atPercentileFromHist(hist, 1, 2), 20);     // ceil(5)=5 → 首个 cum≥5 = bin 20
+    EXPECT_EQ(atPercentileFromHist(hist, 999, 1000), 30);// ceil(9.99)=10 → bin 30
+    EXPECT_EQ(atPercentileFromHist(hist, 3, 10), 10);    // target 3 → bin 10 的 cum 恰 =3 → 命中
+    EXPECT_EQ(atPercentileFromHist(hist, 31, 100), 20);  // target 4 → bin 20
+    EXPECT_EQ(atPercentileFromHist(hist, 0, 1), 0);      // q=0 → target 0 → bin 0（空 bin 也算）
+    // atBinIsPercentile：恰一 bin 命中
+    EXPECT_TRUE(atBinIsPercentile(3, 8, 10, 1, 2));      // bin 20
+    EXPECT_FALSE(atBinIsPercentile(0, 3, 10, 1, 2));     // bin 10：cum 3 < 5
+    EXPECT_FALSE(atBinIsPercentile(8, 10, 10, 1, 2));    // bin 30：prev 8 已 ≥5 → 不是首个
+}
+
+// ============================================================
+// 公式
+// ============================================================
+TEST(AdaptiveThreshold, FormulaOnRealFrameStatistics) {
+    AdaptiveThresholdParams p;   // k .45 m 60 mHigh 35 cap 200 tMin 40
+    // 真机帧统计量（P50, P85, P99.9）：
+    //   石膏 L (88,118,255) / R (94,133,255)：背景上沿项胜 → 153 / 168（旧 P50 项给 148/154，右图偏低的根因）
+    EXPECT_FLOAT_EQ(atThresholdRaw(88, 118, 255, p), 153.f);
+    EXPECT_FLOAT_EQ(atThresholdRaw(94, 133, 255, p), 168.f);
+    //   10-06 亮而不均匀 L (85,145,255) / R (101,180,255)：旧规则 145/161 偏低 40~60 级 → 180 / 215
+    EXPECT_FLOAT_EQ(atThresholdRaw(85, 145, 255, p), 180.f);
+    EXPECT_FLOAT_EQ(atThresholdRaw(101, 180, 255, p), 215.f);
+    //   标定帧（暗背景，线峰项胜，与旧规则逐位同）：近站 T L (7,19,242) / R (5,14,210)；远站 V L (3,10,181) / R (2,9,142)
+    EXPECT_FLOAT_EQ(atThresholdRaw(7, 19, 242, p), 108.9f);
+    EXPECT_FLOAT_EQ(atThresholdRaw(5, 14, 210, p), 94.5f);
+    EXPECT_FLOAT_EQ(atThresholdRaw(3, 10, 181, p), 81.45f);
+    EXPECT_FLOAT_EQ(atThresholdRaw(2, 9, 142, p), 63.9f);
+    //   C 管远站右 (1,3,168)：75.6（线峰项）
+    EXPECT_FLOAT_EQ(atThresholdRaw(1, 3, 168, p), 75.6f);
+    // P50 项仍是下限：均匀背景（P85≈P50）时 P50+60 胜
+    EXPECT_FLOAT_EQ(atThresholdRaw(20, 21, 120, p), 80.f);
+}
+
+TEST(AdaptiveThreshold, FormulaCapTminAndBackgroundPriority) {
+    AdaptiveThresholdParams p;
+    EXPECT_FLOAT_EQ(atThresholdRaw(0, 0, 255, p), 114.75f);     // 线峰项 0.45·255，背景项 max(60,35)，tMin 40
+    p.k = 0.9f;  p.margin = 10.f; p.marginHigh = 10.f;
+    EXPECT_FLOAT_EQ(atThresholdRaw(0, 0, 255, p), 200.f);        // 229.5 → cap 200
+    p.cap = 150.f;
+    EXPECT_FLOAT_EQ(atThresholdRaw(120, 125, 255, p), 150.f);    // min(229.5,150)=150 ≥ max(130,135)
+    EXPECT_FLOAT_EQ(atThresholdRaw(0, 0, 255, p), 150.f);
+    p.margin = 100.f;
+    EXPECT_FLOAT_EQ(atThresholdRaw(120, 125, 255, p), 220.f);    // 背景项 220 > cap 150 → 背景项优先
+    p.margin = 0.f; p.marginHigh = 100.f;
+    EXPECT_FLOAT_EQ(atThresholdRaw(120, 125, 255, p), 225.f);    // 上沿项胜（125+100）
+    p = {};
+    EXPECT_FLOAT_EQ(atThresholdRaw(0, 0, 0, p), 60.f);           // 全零：max(0+60, 0+35)=60 > tMin
+    p.margin = 0.f;
+    EXPECT_FLOAT_EQ(atThresholdRaw(0, 0, 0, p), 40.f);           // max(0, 35)=35 → tMin 兜底
+    EXPECT_EQ(atRound(63.5f), 64);
+    EXPECT_EQ(atRound(63.49f), 63);
+    EXPECT_EQ(atRound(0.f), 0);
+}
+
+// ============================================================
+// 平滑
+// ============================================================
+TEST(AdaptiveThreshold, SmoothRules) {
+    AdaptiveThresholdParams p;                      // α .25 snap 40
+    EXPECT_FLOAT_EQ(atSmooth(95.f, -1.f, p), 95.f);         // 首帧
+    EXPECT_FLOAT_EQ(atSmooth(95.f, 90.f, p), 91.25f);        // 0.75·90 + 0.25·95
+    EXPECT_FLOAT_EQ(atSmooth(150.f, 90.f, p), 150.f);        // 跳变 ≥40 → 直取
+    EXPECT_FLOAT_EQ(atSmooth(50.f, 90.f, p), 50.f);          // 反向跳变（差 40）
+    EXPECT_FLOAT_EQ(atSmooth(129.9f, 90.f, p), 99.975f);     // 差 39.9 < 40 → 平滑
+    p.emaAlpha = 1.f;
+    EXPECT_FLOAT_EQ(atSmooth(95.f, 90.f, p), 95.f);          // α=1 无状态
+}
+
+// ============================================================
+// CPU 孪生
+// ============================================================
+TEST(AdaptiveThreshold, HostBrightBackgroundBrightLines) {
+    // 背景 88 + 两条宽 5 亮线 255 + 圆点：亮背景 → T 由背景项决定（88+60=148，固定 150 会切掉暗段）
+    cv::Mat f = makeFrame(400, 300, 88, {{100, 20, 5, 260}, {300, 20, 5, 260}}, 255);
+    cv::circle(f, cv::Point(200, 150), 17, cv::Scalar(255), -1);
+    AdaptiveThresholdParams p; p.enabled = true;
+    AdaptiveThresholdState st;
+    const auto s = computeAdaptiveThresholdHost(f.ptr<uint8_t>(), f.cols, f.rows, (int)f.step, p, st);
+    EXPECT_EQ(s.samples, 30000u);
+    EXPECT_EQ(s.p50, 88);
+    EXPECT_EQ(s.p85, 88);              // 背景均匀：上沿项 123 < 中位项 148 → T 仍由 P50 项定
+    EXPECT_GE(s.p999, 200);
+    EXPECT_FLOAT_EQ(s.tRaw, atThresholdRaw(s.p50, s.p85, s.p999, p));
+    EXPECT_FLOAT_EQ(s.tRaw, 148.f);
+    EXPECT_EQ(s.threshold, (int)(s.tRaw + 0.5f));
+    EXPECT_FLOAT_EQ(st.ema, s.tRaw);
+}
+
+TEST(AdaptiveThreshold, HostBrightNonUniformBackgroundUsesUpperTail) {
+    // 261202 批准的 P85 项：背景从 40 线性渐变到 140（中位 90），旧规则 P50+60=150 会被亮半边背景淹没；
+    // 新规则 P85+35 ≈ 125+35=160 > 150 → T 由上沿项决定
+    const int w = 400, h = 300;
+    cv::Mat f(h, w, CV_8UC1);
+    for (int x = 0; x < w; ++x) f.col(x).setTo(cv::Scalar(40 + 100 * x / (w - 1)));
+    AdaptiveThresholdParams p; p.enabled = true;
+    AdaptiveThresholdState st;
+    const auto s = computeAdaptiveThresholdHost(f.ptr<uint8_t>(), f.cols, f.rows, (int)f.step, p, st);
+    EXPECT_GE(s.p50, 85); EXPECT_LE(s.p50, 95);
+    EXPECT_GE(s.p85, 120); EXPECT_LE(s.p85, 130);
+    EXPECT_FLOAT_EQ(s.tRaw, (float)s.p85 + 35.f);   // 上沿项胜出
+    EXPECT_GT(s.tRaw, 150.f);
+    // 旧规则（marginHigh=0）会停在 P50+60
+    p.marginHigh = 0.f; AdaptiveThresholdState st2;
+    const auto s0 = computeAdaptiveThresholdHost(f.ptr<uint8_t>(), f.cols, f.rows, (int)f.step, p, st2);
+    EXPECT_FLOAT_EQ(s0.tRaw, (float)s0.p50 + 60.f);
+}
+
+TEST(AdaptiveThreshold, HostDimLinesOnDarkBackground) {
+    // 背景 4，线峰 120（暗线）：T 由背景项 4+60=64 决定（0.45·111=49.95 更小），远低于固定 150
+    cv::Mat f = makeFrame(400, 300, 4, {{100, 20, 5, 260}, {300, 20, 5, 260}}, 120);
+    AdaptiveThresholdParams p; p.enabled = true;
+    AdaptiveThresholdState st;
+    const auto s = computeAdaptiveThresholdHost(f.ptr<uint8_t>(), f.cols, f.rows, (int)f.step, p, st);
+    EXPECT_EQ(s.p50, 4);
+    EXPECT_EQ(s.p999, 111);          // 奇数列采样：窗含 1 列背景 → (19·4+251·120)/270
+    EXPECT_EQ(s.threshold, 64);
+}
+
+TEST(AdaptiveThreshold, HostStride1MatchesIndependentReference) {
+    // stride 1：与「参考高斯 → 排序分位 → 公式」逐位一致
+    const int w = 160, h = 120;
+    std::vector<uint8_t> img((size_t)w * h, 30);
+    for (int x = 20; x < 25; ++x) for (int y = 0; y < h; ++y) img[(size_t)y * w + x] = 200;
+    for (int x = 100; x < 104; ++x) for (int y = 0; y < h; ++y) img[(size_t)y * w + x] = 140;
+    AdaptiveThresholdParams p; p.enabled = true; p.stride = 1;
+    AdaptiveThresholdState st;
+    const auto s = computeAdaptiveThresholdHost(img.data(), w, h, w, p, st);
+    EXPECT_EQ(s.samples, (unsigned)(w * h));
+    std::vector<uint8_t> blur((size_t)w * h);
+    for (int y = 0; y < h; ++y) for (int x = 0; x < w; ++x)
+        blur[(size_t)y * w + x] = (uint8_t)refBlur(img, w, h, x, y);
+    const int r50 = percentileRef(blur, 0.5), r85 = percentileRef(blur, 0.85), r999 = percentileRef(blur, 0.999);
+    EXPECT_EQ(s.p50, r50);
+    EXPECT_EQ(s.p85, r85);
+    EXPECT_EQ(s.p999, r999);
+    EXPECT_FLOAT_EQ(s.tRaw, atThresholdRaw(r50, r85, r999, p));
+    EXPECT_EQ(s.threshold, atRound(s.tRaw));
+}
+
+TEST(AdaptiveThreshold, HostStride2ThresholdWithinOneLevel) {
+    // stride 2（默认）与 stride 1：T 相差 ≤1（细硬边线的 P99.9 对采样相位敏感是真实现象，
+    // 真机 758 图实测 T 偏差 ≤1，见设计 §3.6；此处背景项决定 T，与相位无关）
+    const int w = 400, h = 300;
+    cv::Mat f = makeFrame(w, h, 4, {{100, 20, 5, 260}, {120, 20, 5, 260}, {300, 20, 5, 260}}, 120);
+    AdaptiveThresholdParams p; p.enabled = true;
+    AdaptiveThresholdState st;
+    p.stride = 1; const auto s1 = computeAdaptiveThresholdHost(f.ptr<uint8_t>(), f.cols, f.rows, (int)f.step, p, st);
+    p.stride = 2; const auto s2 = computeAdaptiveThresholdHost(f.ptr<uint8_t>(), f.cols, f.rows, (int)f.step, p, st);
+    EXPECT_EQ(s1.samples, (unsigned)(w * h));
+    EXPECT_EQ(s2.samples, 30000u);
+    EXPECT_LE(std::abs(s2.threshold - s1.threshold), 1);
+    EXPECT_LE(std::abs(s2.p50 - s1.p50), 1);
+}
+
+TEST(AdaptiveThreshold, HostEmaEvolves) {
+    cv::Mat a = makeFrame(64, 64, 4, {{10, 0, 5, 64}}, 120);      // T_raw=64
+    cv::Mat b = makeFrame(64, 64, 4, {{10, 0, 5, 64}}, 200);      // 线更亮 → T_raw 更高，差 <40 → 平滑
+    AdaptiveThresholdParams p; p.enabled = true;
+    AdaptiveThresholdState st;
+    const auto s1 = computeAdaptiveThresholdHost(a.ptr<uint8_t>(), a.cols, a.rows, (int)a.step, p, st);
+    EXPECT_FLOAT_EQ(s1.tSmoothed, s1.tRaw);
+    EXPECT_FLOAT_EQ(st.ema, s1.tRaw);
+    const auto s2 = computeAdaptiveThresholdHost(b.ptr<uint8_t>(), b.cols, b.rows, (int)b.step, p, st);
+    EXPECT_GT(s2.tRaw, s1.tRaw);
+    EXPECT_LT(std::abs(s2.tRaw - s1.tRaw), 40.f);                 // 未触发跳变
+    EXPECT_FLOAT_EQ(s2.tSmoothed, 0.75f * s1.tRaw + 0.25f * s2.tRaw);
+    EXPECT_FLOAT_EQ(st.ema, s2.tSmoothed);
+    EXPECT_EQ(s2.threshold, (int)(s2.tSmoothed + 0.5f));
+    // α=1：无状态
+    p.emaAlpha = 1.f; AdaptiveThresholdState st2;
+    const auto t1 = computeAdaptiveThresholdHost(a.ptr<uint8_t>(), a.cols, a.rows, (int)a.step, p, st2);
+    const auto t2 = computeAdaptiveThresholdHost(b.ptr<uint8_t>(), b.cols, b.rows, (int)b.step, p, st2);
+    EXPECT_FLOAT_EQ(t1.tSmoothed, t1.tRaw);
+    EXPECT_FLOAT_EQ(t2.tSmoothed, t2.tRaw);
+}
+
+TEST(AdaptiveThreshold, HostRejectsBadArgs) {
+    AdaptiveThresholdParams p; p.enabled = true;
+    AdaptiveThresholdState st;
+    uint8_t buf[64] = {0};
+    EXPECT_THROW(computeAdaptiveThresholdHost(nullptr, 4, 4, 4, p, st), std::invalid_argument);
+    EXPECT_THROW(computeAdaptiveThresholdHost(buf, 0, 4, 4, p, st), std::invalid_argument);
+    EXPECT_THROW(computeAdaptiveThresholdHost(buf, 4, 4, 3, p, st), std::invalid_argument);   // step < w
+}

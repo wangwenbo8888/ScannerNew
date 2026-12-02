@@ -5,7 +5,7 @@
  * 按宽度域分离，两路二值掩膜输出。
  *
  * 算法流程（细激光形态 v2，2026-10-04 重设计）：
- * 1. 固定 5x5 高斯＋二值化（threshold）
+ * 1. 5x5 高斯＋二值化（threshold；261201 起可按帧自适应——params.adaptive，见 adaptive_threshold.h）
  * 2. 腐蚀(noiseErodeSize)：去小噪点，得全量结构图 X（各结构 -1px/边）
  * 3. 腐蚀(laserKillSize) → 融合[膨胀(kill+2)+减法]：
  *    laserRaw = X − 还原幸存者（激光线死透落入）；survivor = 标记点+中/大噪点
@@ -29,6 +29,7 @@
 #include "common/calib_types.h"
 #include "common/scanner_api.h"
 #include "common/version.h"
+#include "common/adaptive_threshold.h"   // 261201 自适应阈值（主机/设备共用定义）
 
 namespace cv { namespace cuda { class GpuMat; class Stream; } }
 
@@ -58,11 +59,19 @@ struct LaserMarkingSeparationParams {
     /// 调试开关：结果额外携带分步中间掩膜（GPU 克隆；生产保持 false）
     bool dumpAllSteps = false;
 
+    /// 261201 自适应阈值（设计 docs/plans/2026-12-01-激光分离阈值自适应-design.md；261202 人工决定默认开）：
+    /// enabled=true（默认）＝每帧在设备端按「定点高斯子采样直方图 → P50/P85/P99.9 → 公式 → 平滑」算 T
+    /// （2×2 子采样，全 GPU 无主机回读，+2 个图节点），二值化核读设备端 T；fixed threshold 此时仅作回退。
+    /// enabled=false ＝第①步用固定 threshold，行为与改前逐位一致、零额外开销。
+    /// 亮背景不再因降阈丢线、暗线不再被固定值切掉；标定链 CPU 孪生同源（逐位同 T）。
+    AdaptiveThresholdParams adaptive;
+
     void validate() const {
         if (threshold < 0 || threshold > 255)
             throw std::invalid_argument(
                 "LaserMarkingSeparationParams::threshold must be [0, 255], got "
                 + std::to_string(threshold));
+        adaptive.validate();
         constexpr int kMaxKernel = 63;   // CUDA kernel 模板上限 KHALF=31
         auto checkKernel = [&](int v, const char* name) {
             if (v < 1 || v % 2 == 0 || v > kMaxKernel)
@@ -97,7 +106,7 @@ struct LaserMarkingSeparationParams {
     }
 
     nlohmann::json toJson() const {
-        return {
+        nlohmann::json j = {
             {"threshold", threshold},
             {"noiseErodeSize", noiseErodeSize},
             {"laserKillSize", laserKillSize},
@@ -107,6 +116,10 @@ struct LaserMarkingSeparationParams {
             {"kernelShape", kernelShape},
             {"dumpAllSteps", dumpAllSteps}
         };
+        // 自适应阈值键与本节点平铺（adaptiveThreshold/adaptiveK/…），与 fivechain_operators.json 风格一致
+        const nlohmann::json a = adaptive.toJson();
+        for (auto it = a.begin(); it != a.end(); ++it) j[it.key()] = it.value();
+        return j;
     }
 
     static LaserMarkingSeparationParams fromJson(const nlohmann::json& j) {
@@ -119,6 +132,7 @@ struct LaserMarkingSeparationParams {
         if (j.contains("markingEdgeDilateSize"))  p.markingEdgeDilateSize  = j.at("markingEdgeDilateSize").get<int>();
         if (j.contains("kernelShape"))            p.kernelShape            = j.at("kernelShape").get<int>();
         if (j.contains("dumpAllSteps"))           p.dumpAllSteps           = j.at("dumpAllSteps").get<bool>();
+        p.adaptive = AdaptiveThresholdParams::fromJson(j);   // 缺键＝默认（enabled=false）
         p.validate();
         return p;
     }
@@ -168,9 +182,12 @@ struct LaserMarkingSeparationResult {
  * @brief 激光线与标记点掩膜分离算子（CUDA 实现�? *
  * 使用 pImpl 模式隔离 CUDA 类型�? * 线程安全约束�?MaskExtractCUDA：非线程安全，不得并发调用�? */
 // ===== 算子规范 §4 状态模型 =====
-// 状态类别: 无状态
+// 状态类别: 无状态（固定阈值路径）／实例内有界状态（仅 adaptive.enabled=true 时：设备端 1 个 float
+//           EMA 状态，按流内顺序演进，L/R、细线/宽带各一实例互不干扰）
 // 说明: Impl 仅持有每调用重置的 GPU 暂存缓冲；SetParams 缓存形态学核大小/阈值等只读配置，无跨调用累积。
-// 重置接口: N/A
+//       例外：自适应阈值的 EMA 状态与 256bin 直方图在构造时一次分配（地址固定，图可捕获），直方图由
+//       T 核读后自清零。
+// 重置接口: Warmup()/SetParams() 把 EMA 状态置回首帧（warmup 用全零图跑管线后必须重置，否则首帧被污染）
 // 并发策略: 每实例非线程安全（§1.4），多实例并行各自独占
 // ==============================
 class SCANNER_API LaserMarkingSeparationCUDA {
@@ -216,6 +233,11 @@ public:
 
     void SetParams(const LaserMarkingSeparationParams& params);
     const LaserMarkingSeparationParams& GetParams() const;
+
+    /// 【261201 诊断】最近一帧的自适应阈值统计（P50/P99.9/样本数/公式值/平滑值/生效阈值）。
+    /// 阻塞 D2H——仅测试/诊断用，勿在扫描热路径调用；调用前须保证该帧所在流已完成。
+    /// 返回 false＝adaptive 未开启（此时 out 不变）。
+    bool ReadAdaptiveThresholdDiag(AdaptiveThresholdStats& out) const;
 
 private:
     struct Impl;

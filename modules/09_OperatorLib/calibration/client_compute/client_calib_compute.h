@@ -38,7 +38,8 @@ struct ClientCalibComputeConfig {
     // 诊断：覆盖扫描链 Steger 口径（<0＝不覆盖，沿用 scanOperatorsJson/快照）
     float stegerSigmaOverride = -1.f, stegerLowOverride = -1.f, stegerMaxLineWidthOverride = -1.f;
     int sepKillOverrideL = -1, sepKillOverrideR = -1;   // 诊断：分离算子 laserKillSize 按侧覆盖
-    int sepThresholdOverride = -1;                      // 诊断：激光掩膜阈值覆盖（默认 150）
+    int sepThresholdOverride = -1;                      // 诊断：激光掩膜阈值覆盖（默认 150；给定即关闭自适应）
+    int sepAdaptiveOverride = -1;                       // 诊断：自适应阈值 0=关（沿用按侧定值）1=开；-1=不覆盖（默认开）
     double priorTolOverride = -1;                       // 诊断：先验归属容差覆盖 px（默认 6）
     bool cameraOnly = false;   // 诊断：只跑相机链（跳过激光/温表）
     // 诊断：把逐激光组逐物理线的 3D 点（矫正左相机系）导出到该目录（<组>.bin；空＝不导出）

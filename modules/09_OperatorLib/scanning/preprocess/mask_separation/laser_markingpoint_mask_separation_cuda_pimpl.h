@@ -64,6 +64,18 @@ struct LaserMarkingSeparationCUDA::Impl {
     cudaGraph_t graphDev_ = nullptr;
     cudaGraphExec_t graphExecDev_ = nullptr;
 
+    // 【261201 自适应阈值】设备端状态——构造时一次分配（地址固定 → 图可捕获；飞行中零分配）：
+    //   d_hist_ 256bin 直方图（T 核读后自清零，免 memset 节点）  d_ema_ 平滑状态（<0＝首帧）
+    //   d_T_ 本帧生效阈值（二值化核读）  d_diag_ [0]=P50 [1]=P99.9 [2]=P85（诊断回读）
+    unsigned int* d_hist_ = nullptr;
+    float* d_ema_ = nullptr;
+    int* d_T_ = nullptr;
+    int* d_diag_ = nullptr;
+    void allocAdaptive();                        // 分配＋初始化（构造；失败抛 runtime_error）
+    void freeAdaptive();
+    void resetAdaptiveState(cudaStream_t st);    // 直方图清零＋EMA 置首帧（流内发射；配置期/warmup 后调用）
+    bool readAdaptiveDiag(AdaptiveThresholdStats& out) const;   // 阻塞 D2H（诊断）
+
     LaserMarkingSeparationResult separate(const cv::Mat& grayImage,
                                           cv::cuda::Stream& stream);
 

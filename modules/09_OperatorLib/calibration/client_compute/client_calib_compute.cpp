@@ -124,7 +124,10 @@ ClientCalibComputeResult runClientCalibCompute(const std::string& sessionDir,
         if (cfg.sepThresholdOverride >= 0) {
             pc.laserCfg.sepThreshold = cfg.sepThresholdOverride;
             pc.laserCfg.scanParamsFromJson = false;       // 阈值覆盖优先于扫描链配置
+            pc.laserCfg.sepAdaptive = false;               // 显式定值 → 关自适应（261201）
         }
+        if (cfg.sepAdaptiveOverride >= 0)                  // 261201 --sep-adaptive 0/1（最后生效，可覆盖上一行）
+            pc.laserCfg.sepAdaptive = cfg.sepAdaptiveOverride != 0;
         pc.cameraOnly = cfg.cameraOnly;
         if (!cfg.externalCameraJson.empty()) {   // 261129 诊断：读厂家相机档
             std::ifstream fj(cfg.externalCameraJson);

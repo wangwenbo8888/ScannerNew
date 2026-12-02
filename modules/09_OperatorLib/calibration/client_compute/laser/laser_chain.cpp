@@ -35,6 +35,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <fstream>
 #include <set>
 
@@ -62,6 +63,12 @@ void applyScanOperatorJson(LaserChainConfig& cfg) {
             cfg.sepLaserKillSize = p.laserKillSize; cfg.sepMarkerKillSize = p.markerKillSize;
             cfg.sepLaserEdgeDilateSize = p.laserEdgeDilateSize;
             cfg.sepMarkingEdgeDilateSize = p.markingEdgeDilateSize; cfg.sepKernelShape = p.kernelShape;
+            // 261201 自适应阈值参数与扫描链同源（adaptive* 键缺省＝设计初值）；开关由标定链自己的
+            // sepAdaptive 决定（默认开，不跟随扫描链的 adaptiveThreshold——扫描链生产 config 开启须人工批准）；
+            // 标定链恒 α=1 无状态
+            cfg.sepAdaptiveParams = p.adaptive;
+            cfg.sepAdaptiveParams.enabled = cfg.sepAdaptive;
+            cfg.sepAdaptiveParams.emaAlpha = 1.f;
         }
         if (it->contains("steger_fast")) {
             const auto s = StegerParams::fromJson(it->at("steger_fast"));
@@ -75,10 +82,15 @@ void applyScanOperatorJson(LaserChainConfig& cfg) {
                 std::printf("[laser] 按侧阈值临时覆盖 CALIB_SEP_THRESHOLD_SIDE：左 %d 右 %d（缺省共用 %d）\n", tl, tr, cfg.sepThreshold);
             }
         }
-        std::printf("[laser] 扫描链算子配置 %s：分离 阈%d 腐蚀%d/%d/%d 膨胀%d/%d 核%d；Steger σ%.2f 低%.2f 线宽上限%.1f 去重%d\n",
-                    cfg.scanOperatorsJson.c_str(), cfg.sepThreshold, cfg.sepNoiseErodeSize, cfg.sepLaserKillSize,
+        std::printf("[laser] 扫描链算子配置 %s：分离 阈%s 腐蚀%d/%d/%d 膨胀%d/%d 核%d；Steger σ%.2f 低%.2f 线宽上限%.1f 去重%d\n",
+                    cfg.scanOperatorsJson.c_str(),
+                    cfg.sepAdaptive ? "自适应" : std::to_string(cfg.sepThreshold).c_str(), cfg.sepNoiseErodeSize, cfg.sepLaserKillSize,
                     cfg.sepMarkerKillSize, cfg.sepLaserEdgeDilateSize, cfg.sepMarkingEdgeDilateSize, cfg.sepKernelShape,
                     cfg.stegerSigmaScan, cfg.stegerLowThresholdScan, cfg.stegerMaxLineWidth, cfg.stegerDedupMode);
+        if (cfg.sepAdaptive)
+            std::printf("[laser] 自适应阈值（标定链 CPU 孪生，与扫描链 GPU 例程同源）：k=%.2f 背景余量=%.0f 上沿余量(P85)=%.0f 上限=%.0f 下限=%.0f 子采样=%d α=1（无状态）；定值对照臂 --sep-adaptive 0\n",
+                        cfg.sepAdaptiveParams.k, cfg.sepAdaptiveParams.margin, cfg.sepAdaptiveParams.marginHigh, cfg.sepAdaptiveParams.cap,
+                        cfg.sepAdaptiveParams.tMin, cfg.sepAdaptiveParams.stride);
     } catch (const std::exception&) {
         std::printf("[laser] 扫描链算子配置 %s 解析异常，沿用链内快照值\n", cfg.scanOperatorsJson.c_str());
     }
@@ -271,6 +283,7 @@ struct LaserFrontend::Impl {
     std::unique_ptr<LaserMarkingSeparationCUDA> sep[2];
     std::unique_ptr<StegerExtractorFast> stgScan[2];
     cv::cuda::Stream stream;
+    const bool atLog_ = std::getenv("CALIB_SEP_ADAPTIVE_LOG") != nullptr;   // 261201 诊断：逐帧打印自适应阈值
 
     explicit Impl(const LaserChainConfig& c) : cfg(c) {
         MaskExtractParams mp;
@@ -304,6 +317,8 @@ struct LaserFrontend::Impl {
             lp.laserKillSize = cfg.sepLaserKillSize; lp.markerKillSize = cfg.sepMarkerKillSize;
             lp.laserEdgeDilateSize = cfg.sepLaserEdgeDilateSize;
             lp.markingEdgeDilateSize = cfg.sepMarkingEdgeDilateSize; lp.kernelShape = cfg.sepKernelShape;
+            // 261201 自适应：对照臂的分离算子与 ScanThreshold 前端同一开关、同一参数（α 恒 1）
+            lp.adaptive = cfg.sepAdaptiveParams; lp.adaptive.enabled = cfg.sepAdaptive; lp.adaptive.emaAlpha = 1.f;
             StegerParams ss;
             ss.sigma = cfg.stegerSigmaScan; ss.lowThreshold = cfg.stegerLowThresholdScan;
             ss.maxLineWidth = cfg.stegerMaxLineWidth; ss.dedupMode = cfg.stegerDedupMode;
@@ -336,8 +351,20 @@ struct LaserFrontend::Impl {
             sp.d_laserMask->download(hMask, stream);
             stream.waitForCompletion();
         } else {
-            const int thr = cfg.sepThresholdSide[side] > 0 ? cfg.sepThresholdSide[side] : cfg.sepThreshold;
-            hMask = (gray >= thr);                   // CV_8U 0/255（按侧阈值：右图偏暗，见 LaserChainConfig 注）
+            int thr;
+            if (cfg.sepAdaptive) {
+                // 261201 自适应：CPU 孪生（common/adaptive_threshold.h，与扫描链 GPU 例程同源，同帧 T 逐位同）——
+                // 每帧每侧各算各的；α 恒 1 无状态（不随 sepAdaptiveParams.emaAlpha）
+                AdaptiveThresholdParams pa = cfg.sepAdaptiveParams; pa.emaAlpha = 1.f;
+                AdaptiveThresholdState st;
+                const auto s = computeAdaptiveThresholdHost(gray.ptr<uint8_t>(), gray.cols, gray.rows, (int)gray.step, pa, st);
+                thr = s.threshold;
+                if (atLog_) std::printf("[laser] 自适应阈值 side=%d P50=%d P99.9=%d T=%d（定值对照 L%d/R%d）\n",
+                                        side, s.p50, s.p999, s.threshold, cfg.sepThresholdSide[0], cfg.sepThresholdSide[1]);
+            } else {
+                thr = cfg.sepThresholdSide[side] > 0 ? cfg.sepThresholdSide[side] : cfg.sepThreshold;
+            }
+            hMask = (gray >= thr);                   // CV_8U 0/255（按侧定值：右图偏暗，见 LaserChainConfig 注；自适应时按帧）
         }
         if (!exclude.empty() && exclude.size() == hMask.size()) hMask.setTo(0, exclude > 0);   // ② 圆点盘扣除
         cv::cuda::GpuMat dGray, dMask;

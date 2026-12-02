@@ -16,7 +16,9 @@
 #include <gtest/gtest.h>
 #include <opencv2/core.hpp>
 #include <opencv2/core/cuda.hpp>
+#include <opencv2/core/cuda_stream_accessor.hpp>
 #include <opencv2/imgproc.hpp>
+#include <cuda_runtime.h>
 
 #include "../laser_markingpoint_mask_separation_cuda.h"
 #include "common/calib_warmup_config.h"
@@ -39,6 +41,7 @@ protected:
 TEST_F(LaserMarkingSepTest, DefaultParamsAreValid) {
     EXPECT_NO_THROW(params_.validate());
     EXPECT_EQ(params_.threshold, 80);
+    EXPECT_TRUE(params_.adaptive.enabled);   // 261202 人工决定：默认开
     EXPECT_EQ(params_.noiseErodeSize, 3);
     EXPECT_EQ(params_.laserKillSize, 9);
     EXPECT_EQ(params_.markerKillSize, 37);
@@ -340,5 +343,242 @@ TEST_F(LaserMarkingSepTest, SetInvalidParamsThrows) {
     LaserMarkingSeparationParams bad;
     bad.markerKillSize = 5;   // <= laserKillSize
     EXPECT_THROW(sep.SetParams(bad), std::invalid_argument);
+}
+
+// ============================================================
+// 261201 自适应阈值（设计 docs/plans/2026-12-01-激光分离阈值自适应-design.md）
+// ============================================================
+namespace {
+// 参考二值图：第①步核的精确语义——定点和 sum > T·72900（注意不是截断灰度 > T：
+// sum=150.x 的像素核判前景、截断后判背景），CPU 逐像素
+long long refBlurSum(const cv::Mat& gray, int x, int y) {
+    static const int g[5] = {19, 66, 100, 66, 19};
+    long long sum = 0;
+    for (int dy = -2; dy <= 2; ++dy) {
+        int yy = y + dy; yy = yy < 0 ? 0 : (yy >= gray.rows ? gray.rows - 1 : yy);
+        for (int dx = -2; dx <= 2; ++dx) {
+            int xx = x + dx; xx = xx < 0 ? 0 : (xx >= gray.cols ? gray.cols - 1 : xx);
+            sum += (long long)g[dy + 2] * g[dx + 2] * gray.at<uint8_t>(yy, xx);
+        }
+    }
+    return sum;
+}
+cv::Mat refBinary(const cv::Mat& gray, int T) {
+    cv::Mat b(gray.size(), CV_8UC1);
+    for (int y = 0; y < gray.rows; ++y)
+        for (int x = 0; x < gray.cols; ++x)
+            b.at<uint8_t>(y, x) = refBlurSum(gray, x, y) > (long long)T * 72900 ? 255 : 0;
+    return b;
+}
+// 两条竖直激光线（w=5）＋两个圆点 φ34
+cv::Mat laserScene(uint8_t bg, uint8_t lineVal) {
+    cv::Mat g(240, 320, CV_8UC1, cv::Scalar(bg));
+    cv::rectangle(g, cv::Rect(80, 20, 5, 200), cv::Scalar(lineVal), -1);
+    cv::rectangle(g, cv::Rect(230, 20, 5, 200), cv::Scalar(lineVal), -1);
+    cv::circle(g, cv::Point(160, 60), 17, cv::Scalar(lineVal), -1);
+    cv::circle(g, cv::Point(160, 190), 17, cv::Scalar(lineVal), -1);
+    return g;
+}
+// 跑一帧并取回第①步二值图（流完成后）
+cv::Mat runSep(LaserMarkingSeparationCUDA& sep, const cv::Mat& gray, cv::cuda::Stream& stream) {
+    auto r = sep.Execute(gray, stream);
+    stream.waitForCompletion();
+    EXPECT_TRUE(r.success) << r.message;
+    cv::Mat bin;
+    r.d_step1_binary->download(bin, stream);
+    stream.waitForCompletion();
+    return bin;
+}
+} // namespace
+
+TEST_F(LaserMarkingSepTest, AdaptiveKeysJsonRoundtripAndDefaultOn) {
+    EXPECT_TRUE(params_.adaptive.enabled);           // 261202 人工决定：默认开
+    auto j = params_.toJson();
+    EXPECT_EQ(j.at("adaptiveThreshold"), true);
+    EXPECT_EQ(j.at("adaptiveStride"), 2);
+    EXPECT_FLOAT_EQ(j.at("adaptiveK").get<float>(), 0.45f);
+    EXPECT_FLOAT_EQ(j.at("adaptiveMarginHigh").get<float>(), 35.f);
+    params_.adaptive.enabled = false; params_.adaptive.k = 0.5f; params_.adaptive.stride = 1; params_.adaptive.marginHigh = 30.f;
+    auto restored = LaserMarkingSeparationParams::fromJson(params_.toJson());
+    EXPECT_FALSE(restored.adaptive.enabled);
+    EXPECT_FLOAT_EQ(restored.adaptive.k, 0.5f);
+    EXPECT_EQ(restored.adaptive.stride, 1);
+    EXPECT_FLOAT_EQ(restored.adaptive.marginHigh, 30.f);
+    EXPECT_EQ(restored.threshold, params_.threshold);
+    // 旧 config（无 adaptive 键）→ 默认开；非法 stride 抛
+    auto old = LaserMarkingSeparationParams::fromJson(nlohmann::json{{"threshold", 150}});
+    EXPECT_TRUE(old.adaptive.enabled);
+    EXPECT_THROW(LaserMarkingSeparationParams::fromJson(nlohmann::json{{"adaptiveStride", 0}}), std::invalid_argument);
+}
+
+// 回归：adaptive=false 时第①步二值图 ＝ 定点高斯 > T·72900（改前核的数学定义，逐像素）
+TEST_F(LaserMarkingSepTest, FixedPathMatchesMathDefinition) {
+    LaserMarkingSeparationParams p; p.threshold = 150; p.adaptive.enabled = false;   // 显式关（261202 起默认开）
+    LaserMarkingSeparationCUDA sep(p);
+    cv::cuda::Stream stream;
+    const cv::Mat g = laserScene(88, 255);
+    EXPECT_EQ(cv::countNonZero(runSep(sep, g, stream) != refBinary(g, 150)), 0);
+}
+
+// 自适应 T 钉死在 150（tMin=cap=150）→ 第①步二值图与固定阈值 150 路径逐位一致
+TEST_F(LaserMarkingSepTest, AdaptiveForcedTEqualsFixedPath) {
+    const cv::Mat g = laserScene(88, 255);
+    cv::cuda::Stream stream;
+    LaserMarkingSeparationParams pf; pf.threshold = 150; pf.adaptive.enabled = false;
+    LaserMarkingSeparationCUDA sepF(pf);
+    const cv::Mat bf = runSep(sepF, g, stream);
+    LaserMarkingSeparationParams pa; pa.threshold = 150; pa.adaptive.enabled = true;
+    pa.adaptive.tMin = 150.f; pa.adaptive.cap = 150.f; pa.adaptive.emaAlpha = 1.f;
+    LaserMarkingSeparationCUDA sepA(pa);
+    const cv::Mat ba = runSep(sepA, g, stream);
+    EXPECT_EQ(cv::countNonZero(ba != bf), 0);
+    AdaptiveThresholdStats st;
+    ASSERT_TRUE(sepA.ReadAdaptiveThresholdDiag(st));
+    EXPECT_EQ(st.threshold, 150);
+    EXPECT_EQ(st.p50, 88);
+    EXPECT_EQ(st.p999, 255);              // 圆点内部满值（≥0.1% 像素）
+    EXPECT_FALSE(sepF.ReadAdaptiveThresholdDiag(st));   // 未开启 → false
+}
+
+// GPU 与 CPU 孪生逐位一致：多尺寸 / stride 1~4 / GpuMat 直输路径
+TEST_F(LaserMarkingSepTest, AdaptiveGpuMatchesCpuTwin) {
+    struct Case { int w, h; uint8_t bg, lv; int stride; };
+    const Case cases[] = {{320, 240, 88, 255, 2}, {320, 240, 4, 120, 2}, {321, 241, 4, 200, 1},
+                          {100, 60, 30, 180, 3}, {64, 64, 0, 90, 4}};
+    for (const auto& c : cases) {
+        cv::Mat g(c.h, c.w, CV_8UC1, cv::Scalar(c.bg));
+        cv::rectangle(g, cv::Rect(c.w / 4, 0, 5, c.h), cv::Scalar(c.lv), -1);
+        cv::rectangle(g, cv::Rect(2 * c.w / 4, 0, 5, c.h), cv::Scalar(c.lv), -1);
+        LaserMarkingSeparationParams p; p.threshold = 150; p.adaptive.enabled = true;
+        p.adaptive.stride = c.stride; p.adaptive.emaAlpha = 1.f;
+        LaserMarkingSeparationCUDA sep(p);
+        cv::cuda::Stream stream;
+        runSep(sep, g, stream);
+        AdaptiveThresholdStats gpu;
+        ASSERT_TRUE(sep.ReadAdaptiveThresholdDiag(gpu)) << "w=" << c.w;
+        AdaptiveThresholdState hs;
+        const auto cpu = computeAdaptiveThresholdHost(g.ptr<uint8_t>(), g.cols, g.rows, (int)g.step, p.adaptive, hs);
+        EXPECT_EQ(gpu.p50, cpu.p50) << "w=" << c.w << " stride=" << c.stride;
+        EXPECT_EQ(gpu.p85, cpu.p85) << "w=" << c.w << " stride=" << c.stride;
+        EXPECT_EQ(gpu.p999, cpu.p999) << "w=" << c.w << " stride=" << c.stride;
+        EXPECT_EQ(gpu.threshold, cpu.threshold) << "w=" << c.w << " stride=" << c.stride;
+        EXPECT_FLOAT_EQ(gpu.tRaw, cpu.tRaw);
+        EXPECT_FLOAT_EQ(gpu.tSmoothed, cpu.tSmoothed);
+        // GpuMat 直输路径同值
+        cv::cuda::GpuMat dGray; dGray.upload(g, stream);
+        auto r = sep.Execute(dGray, stream);
+        stream.waitForCompletion();
+        ASSERT_TRUE(r.success) << r.message;
+        AdaptiveThresholdStats gpu2;
+        ASSERT_TRUE(sep.ReadAdaptiveThresholdDiag(gpu2));
+        EXPECT_EQ(gpu2.threshold, cpu.threshold) << "GpuMat path w=" << c.w;
+        cv::Mat bin; r.d_step1_binary->download(bin, stream); stream.waitForCompletion();
+        EXPECT_EQ(cv::countNonZero(bin != refBinary(g, cpu.threshold)), 0) << "binary w=" << c.w;
+    }
+}
+
+// warmup 用全零图跑过管线，不得污染 EMA 状态：暗线场景 T_raw=64，若残留 prev=60 会平滑成 61
+TEST_F(LaserMarkingSepTest, AdaptiveWarmupDoesNotContaminateFirstFrame) {
+    LaserMarkingSeparationParams p; p.threshold = 150; p.adaptive.enabled = true;   // α=0.25 默认
+    LaserMarkingSeparationCUDA sep(p);
+    sep.Warmup(240, 320);
+    cv::cuda::Stream stream;
+    const cv::Mat dim = laserScene(4, 120);
+    runSep(sep, dim, stream);
+    AdaptiveThresholdStats st;
+    ASSERT_TRUE(sep.ReadAdaptiveThresholdDiag(st));
+    EXPECT_FLOAT_EQ(st.tRaw, 64.f);
+    EXPECT_FLOAT_EQ(st.tSmoothed, 64.f);
+    EXPECT_EQ(st.threshold, 64);
+}
+
+TEST_F(LaserMarkingSepTest, AdaptiveEmaAcrossFrames) {
+    // 序列 暗线 → 更亮（差<40 平滑）→ 再亮（继续逼近）→ 亮背景（跳变 ≥40 直取）；GPU 与 CPU EMA 同步演进
+    LaserMarkingSeparationParams p; p.threshold = 150; p.adaptive.enabled = true;
+    LaserMarkingSeparationCUDA sep(p);
+    cv::cuda::Stream stream;
+    AdaptiveThresholdState ref;
+    auto step = [&](const cv::Mat& g, const char* tag) -> AdaptiveThresholdStats {   // ASSERT_* 宏含 return; → 用 EXPECT
+        runSep(sep, g, stream);
+        AdaptiveThresholdStats st;
+        EXPECT_TRUE(sep.ReadAdaptiveThresholdDiag(st)) << tag;
+        const auto cpu = computeAdaptiveThresholdHost(g.ptr<uint8_t>(), g.cols, g.rows, (int)g.step, p.adaptive, ref);
+        EXPECT_FLOAT_EQ(st.tRaw, cpu.tRaw) << tag;
+        EXPECT_FLOAT_EQ(st.tSmoothed, cpu.tSmoothed) << tag;
+        EXPECT_EQ(st.threshold, cpu.threshold) << tag;
+        return st;
+    };
+    const auto s1 = step(laserScene(4, 120), "dim");       // T_raw=64（背景项 4+60 > 0.45·120）
+    const auto s2 = step(laserScene(4, 200), "brighter");  // T_raw=90（0.45·200），差 26<40 → 平滑 70.5
+    EXPECT_FLOAT_EQ(s1.tRaw, 64.f);
+    EXPECT_FLOAT_EQ(s2.tRaw, 90.f);
+    EXPECT_NE(s2.tSmoothed, s2.tRaw);                      // 发生了平滑
+    EXPECT_FLOAT_EQ(s2.tSmoothed, 70.5f);
+    step(laserScene(4, 200), "again");                     // 继续逼近（75.375）
+    const auto s4 = step(laserScene(120, 255), "jump");    // 亮背景 120+60=180，差 ≥40 → 直取
+    EXPECT_FLOAT_EQ(s4.tRaw, 180.f);
+    EXPECT_FLOAT_EQ(s4.tSmoothed, 180.f);
+}
+
+TEST_F(LaserMarkingSepTest, AdaptiveSetParamsResetsState) {
+    LaserMarkingSeparationParams p; p.threshold = 150; p.adaptive.enabled = true;
+    LaserMarkingSeparationCUDA sep(p);
+    cv::cuda::Stream stream;
+    runSep(sep, laserScene(4, 120), stream);
+    runSep(sep, laserScene(4, 200), stream);               // 状态＝平滑值（≠tRaw）
+    AdaptiveThresholdStats st;
+    ASSERT_TRUE(sep.ReadAdaptiveThresholdDiag(st));
+    EXPECT_NE(st.tSmoothed, st.tRaw);
+    sep.SetParams(p);                                      // 同参数重设 → 状态回首帧
+    runSep(sep, laserScene(4, 200), stream);
+    ASSERT_TRUE(sep.ReadAdaptiveThresholdDiag(st));
+    EXPECT_FLOAT_EQ(st.tSmoothed, st.tRaw);
+}
+
+// 功能：背景 4、线峰 120——固定 150 丢线（激光掩膜为空）；自适应 T=64 救回
+TEST_F(LaserMarkingSepTest, AdaptiveRescuesDimLineLostByFixed) {
+    const cv::Mat g = laserScene(4, 120);
+    cv::cuda::Stream stream;
+    LaserMarkingSeparationParams pf; pf.threshold = 150; pf.adaptive.enabled = false;
+    LaserMarkingSeparationCUDA sepF(pf);
+    auto rf = sepF.Execute(g, stream); stream.waitForCompletion();
+    ASSERT_TRUE(rf.success);
+    cv::Mat laserF; rf.d_laserMask->download(laserF, stream); stream.waitForCompletion();
+    EXPECT_EQ(cv::countNonZero(laserF), 0);
+    LaserMarkingSeparationParams pa; pa.threshold = 150; pa.adaptive.enabled = true; pa.adaptive.emaAlpha = 1.f;
+    LaserMarkingSeparationCUDA sepA(pa);
+    auto ra = sepA.Execute(g, stream); stream.waitForCompletion();
+    ASSERT_TRUE(ra.success);
+    cv::Mat laserA; ra.d_laserMask->download(laserA, stream); stream.waitForCompletion();
+    EXPECT_GT(laserA.at<uint8_t>(120, 82), 0);             // 线中心
+    EXPECT_GT(cv::countNonZero(laserA), 300);              // 两条线 × ~200 行
+}
+
+// 07 大图捕获路径：EmitPipelineBody 的核序列（含自适应两核）可被捕获进外层图并正确回放
+TEST_F(LaserMarkingSepTest, AdaptiveEmitPipelineBodyCapturable) {
+    LaserMarkingSeparationParams p; p.threshold = 150; p.adaptive.enabled = true; p.adaptive.emaAlpha = 1.f;
+    LaserMarkingSeparationCUDA sep(p);
+    sep.Warmup(240, 320);
+    const cv::Mat g = laserScene(4, 120);
+    cv::cuda::Stream stream;
+    cv::cuda::GpuMat dGray; dGray.upload(g, stream);
+    const cudaStream_t cs = cv::cuda::StreamAccessor::getStream(stream);
+    stream.waitForCompletion();
+    ASSERT_EQ(cudaStreamBeginCapture(cs, cudaStreamCaptureModeThreadLocal), cudaSuccess);
+    sep.EmitPipelineBody(dGray, stream);
+    cudaGraph_t graph = nullptr; cudaGraphExec_t exec = nullptr;
+    ASSERT_EQ(cudaStreamEndCapture(cs, &graph), cudaSuccess);
+    ASSERT_NE(graph, nullptr);
+    ASSERT_EQ(cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0), cudaSuccess);
+    ASSERT_EQ(cudaGraphLaunch(exec, cs), cudaSuccess);
+    ASSERT_EQ(cudaStreamSynchronize(cs), cudaSuccess);
+    AdaptiveThresholdStats st;
+    ASSERT_TRUE(sep.ReadAdaptiveThresholdDiag(st));
+    EXPECT_EQ(st.threshold, 64);
+    auto shell = sep.MakeShell();
+    ASSERT_TRUE(shell.success);
+    cv::Mat bin; shell.d_step1_binary->download(bin, stream); stream.waitForCompletion();
+    EXPECT_EQ(cv::countNonZero(bin != refBinary(g, 64)), 0);
+    cudaGraphExecDestroy(exec); cudaGraphDestroy(graph);
 }
 #endif // WITH_CUDA_TESTS

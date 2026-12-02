@@ -29,7 +29,21 @@
       "_c_kernelShape": "0=方形 1=圆形磁盘",
       "kernelShape": 1,
       "_c_dumpAllSteps": "携带分步中间掩膜",
-      "dumpAllSteps": false
+      "dumpAllSteps": false,
+      "_c_adaptiveThreshold": "【261202 人工批准·默认开】自适应二值化阈值：每帧每侧在 GPU 上按「定点高斯 2×2 子采样直方图 → P50/P85/P99.9 → T=max(min(k·P99.9,cap), max(P50+余量, P85+上沿余量)) → 时域平滑」算阈值，亮背景不丢线、暗线不被固定值切掉；true 时 threshold 仅作回退。默认 k=0.45 余量=60 上沿余量=35 上限=200 下限=40 α=0.25 跳变=40 子采样=2，可用键 adaptiveK/adaptiveMargin/adaptiveMarginHigh/adaptiveCap/adaptiveTMin/adaptiveEmaAlpha/adaptiveSnapDelta/adaptiveStride 覆盖；与标定链 CPU 孪生同源（同帧 T 逐位同）。设计 docs/plans/2026-12-01-激光分离阈值自适应-design.md",
+      "adaptiveThreshold": true
+    },
+    "mask_separation_fine": {
+      "_": "D 精细组（tubeIdx 3）分离参数。261202 起显式声明：基准组默认开自适应后，本组保持此前现状（固定 150、自适应关——线宽/亮度形态不同，参数待单独标定）；删除本节＝继承基准组（即也开自适应）",
+      "threshold": 150,
+      "noiseErodeSize": 3,
+      "laserKillSize": 9,
+      "markerKillSize": 37,
+      "laserEdgeDilateSize": 9,
+      "markingEdgeDilateSize": 7,
+      "kernelShape": 1,
+      "dumpAllSteps": false,
+      "adaptiveThreshold": false
     },
     "ccl": {
       "_": "预处理②·连通域分析（CUDA，吃标记点掩膜→圆点包围盒=标记点链 ROIs）",

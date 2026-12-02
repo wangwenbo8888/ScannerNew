@@ -17,6 +17,8 @@
 
 #include <opencv2/core.hpp>
 
+#include "common/adaptive_threshold.h"   // 261201 自适应阈值参数（标定链 CPU 孪生与扫描链 GPU 例程同源）
+
 #include <cmath>
 #include <cstdint>
 #include <map>
@@ -183,7 +185,15 @@ struct LaserChainConfig {
     // 右图仅 42~1964 点 vs 左 8600~9300）。定值 261129（会话 153431 实测）：左 150（饱和核心，与扫描链
     // 同）/ 右 80——右 80 时远站右图点数与左图持平（站 24 V 9243 vs 8643），V 组由 24 线恢复为 25 线
     //（厂家 #25 全对上），T/V/D 残差不变。环境变量 CALIB_SEP_THRESHOLD_SIDE="左,右" 可临时覆盖。
-    // ⚠ 扫描链（fivechain mask_separation）仍是左右共用 150：远距/右图暗线在扫描时可能同样丢，待查。
+    // ⚠ 扫描链（fivechain mask_separation）261201 起有自适应阈值选项（adaptiveThreshold，默认关；生产 config
+    //    开启须人工批准）——开启后两条链同源：GPU 例程与本链 CPU 孪生共用 common/adaptive_threshold.h，同帧 T 逐位同。
+    // 261201 自适应阈值（设计 docs/plans/2026-12-01-激光分离阈值自适应-design.md §5.2，已批准）：默认开——
+    // 每帧每侧按「定点高斯 2×2 子采样直方图 → P50/P99.9 → 公式」算阈值，替代上面的按侧定值 150/80；
+    // sepAdaptive=false 时沿用 sepThresholdSide/sepThreshold（对照臂）。参数取扫描链配置 operators.mask_separation
+    // 的 adaptive* 键（applyScanOperatorJson），缺省为设计初值；标定链恒 emaAlpha=1（无状态：每站每相位只几帧，
+    // 站间亮度差是真实差异不是噪声，跨站平滑会拖尾）。
+    bool sepAdaptive = true;
+    AdaptiveThresholdParams sepAdaptiveParams;   // enabled 字段无意义（开关＝sepAdaptive）；emaAlpha 强制 1
     int sepLaserKillSizeSide[2] = {-1, -1};   // 诊断：按侧覆盖 laserKillSize（<0＝用 sepLaserKillSize；0＝左 1＝右）
     float stegerSigmaScan = 4.0f, stegerLowThresholdScan = 0.5f, stegerMaxLineWidth = 16.0f;
     int stegerDedupMode = 1;

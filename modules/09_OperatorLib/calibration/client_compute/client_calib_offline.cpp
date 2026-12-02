@@ -15,7 +15,9 @@
 //         --prior-tol <px> 先验归属容差（默认 6）  --prior-dir <目录> 先验激光档目录（默认 config/；
 //           261130 诊断：用上一次输出当先验复跑，验证"保存后再标定"的稳定性）
 //   前端参数覆盖（默认取扫描链 fivechain_operators.json；--scanchain-mask 仅掩膜分离走扫描链口径）：
-//         --scan-operators <json>  --sep-threshold <灰度>  --sep-kill-l/-r <核>  --steger-sigma/-low/-maxw
+//         --scan-operators <json>  --sep-threshold <灰度>（给定即关自适应）  --sep-adaptive 0|1（默认 1＝自适应，0＝定值 150/80 对照臂）
+//         --sep-kill-l/-r <核>  --steger-sigma/-low/-maxw
+//         诊断：环境变量 CALIB_SEP_ADAPTIVE_LOG=1 逐帧打印自适应阈值（P50/P99.9/T）
 // 退出码：0=管线成功（门禁结论见摘要）｜1=管线失败｜2=参数错｜3=会话异常
 #include "client_calib_compute.h"
 
@@ -36,7 +38,7 @@ void usage(const char* argv0) {
         "  读取采集会话（capture.json ＋ station_XX/），运行客户端标定计算链（相机链＋激光链＋温表），\n"
         "  落盘 calibration.json ＋ verify_report.json（＋逐组温表），打印精度摘要。\n"
         "  对照臂：--no-right-term / --legacy-frontend / --no-intrinsic-select / --adopt-margin / --prior-tol\n"
-        "  前端覆盖：--scanchain-mask / --sep-threshold / --sep-kill-l / --sep-kill-r / --steger-sigma / --steger-low / --steger-maxw\n",
+        "  前端覆盖：--scanchain-mask / --sep-threshold / --sep-adaptive 0|1 / --sep-kill-l / --sep-kill-r / --steger-sigma / --steger-low / --steger-maxw\n",
         argv0);
 }
 
@@ -117,6 +119,7 @@ int main(int argc, char** argv) {
         else if (a == "--scanchain-mask") cfg.scanChainMask = true;
         else if (a == "--scan-operators") cfg.scanOperatorsJson = next("--scan-operators");
         else if (a == "--sep-threshold") cfg.sepThresholdOverride = std::atoi(next("--sep-threshold").c_str());
+        else if (a == "--sep-adaptive") cfg.sepAdaptiveOverride = std::atoi(next("--sep-adaptive").c_str());   // 261201：0=定值对照臂 1=自适应（默认）
         else if (a == "--steger-sigma") cfg.stegerSigmaOverride = static_cast<float>(std::atof(next("--steger-sigma").c_str()));
         else if (a == "--steger-low") cfg.stegerLowOverride = static_cast<float>(std::atof(next("--steger-low").c_str()));
         else if (a == "--steger-maxw") cfg.stegerMaxLineWidthOverride = static_cast<float>(std::atof(next("--steger-maxw").c_str()));

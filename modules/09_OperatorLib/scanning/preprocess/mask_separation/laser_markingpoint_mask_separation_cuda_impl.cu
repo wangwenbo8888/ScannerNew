@@ -17,11 +17,15 @@ constexpr int BH = 16;
 
 // ============================================================
 // Kernel: Fused Gaussian 5x5 + Threshold (Step 1)
+//   kAdaptive=false：阈值取标量参数（原路径，代码不变）
+//   kAdaptive=true ：阈值从设备端 dT 读（261201 自适应；全线程读同一地址→广播）
 // ============================================================
+template <bool kAdaptive>
 __global__ void fusedGaussianThresholdKernel(
     const uint8_t* __restrict__ src, uint8_t* __restrict__ dst,
-    int width, int height, int threshold)
+    int width, int height, int threshold, const int* __restrict__ dT)
 {
+    if constexpr (kAdaptive) threshold = dT[0];
     __shared__ uint8_t smem[BH + 4][BW + 4];
     int tx = threadIdx.x, ty = threadIdx.y;
 
@@ -47,6 +51,62 @@ __global__ void fusedGaussianThresholdKernel(
         for (int dx = -2; dx <= 2; ++dx)
             sum += g[dy+2] * g[dx+2] * smem[ty+2+dy][tx+2+dx];
     dst[y * width + x] = (sum > threshold * 72900) ? 255 : 0;
+}
+
+// ============================================================
+// 261201 自适应阈值（设计 docs/plans/2026-12-01-激光分离阈值自适应-design.md §4；
+// 口径定义在 common/adaptive_threshold.h，与标定链 CPU 孪生同源）
+// ============================================================
+constexpr int AT_BW = 16, AT_BH = 16;   // 直方图核块形（256 线程＝直方图 bin 数）
+
+// ① 子采样定点高斯（与上核同权重/同边界钳位）→ 块内共享内存直方图 → 非零 bin 原子累加到全局。
+//    每线程一个采样点：x=(bx·BW+tx)·stride+stride/2（CPU 孪生采样点集合严格相同）
+__global__ void adaptiveHistKernel(const uint8_t* __restrict__ src, int width, int height, int stride,
+                                   unsigned int* __restrict__ hist)
+{
+    __shared__ unsigned int sh[256];
+    const int t = threadIdx.y * AT_BW + threadIdx.x;
+    sh[t] = 0u;
+    __syncthreads();
+    const int x = (blockIdx.x * AT_BW + threadIdx.x) * stride + stride / 2;
+    const int y = (blockIdx.y * AT_BH + threadIdx.y) * stride + stride / 2;
+    if (x < width && y < height)
+        atomicAdd(&sh[atFixedBlurGray(src, width, height, width, x, y)], 1u);
+    __syncthreads();
+    if (sh[t]) atomicAdd(&hist[t], sh[t]);
+}
+
+// ② 单块 256 线程：前缀和 → P50/P99.9（atBinIsPercentile）→ 公式 → 平滑 → 设备端 T；
+//    顺手把直方图清零（下一帧从 0 起，免 memset 节点）
+__global__ void adaptiveThresholdKernel(unsigned int* __restrict__ hist, AdaptiveThresholdParams p,
+                                        float* __restrict__ ema, int* __restrict__ dT, int* __restrict__ diag)
+{
+    __shared__ unsigned int cum[256];
+    __shared__ int sP50, sP85, sP999;
+    const int i = threadIdx.x;
+    if (i == 0) { sP50 = 0; sP85 = 0; sP999 = 0; }   // N=0 / 无命中 → 保持 0（初始化在首个同步点前）
+    cum[i] = hist[i];
+    __syncthreads();
+    for (int off = 1; off < 256; off <<= 1) {     // Hillis–Steele 含前缀和（读→同步→写→同步）
+        const unsigned int add = (i >= off) ? cum[i - off] : 0u;
+        __syncthreads();
+        cum[i] += add;
+        __syncthreads();
+    }
+    const unsigned int total = cum[255];
+    const unsigned int prev = i ? cum[i - 1] : 0u;
+    if (atBinIsPercentile(prev, cum[i], total, 1u, 2u)) sP50 = i;        // 恰一线程命中
+    if (atBinIsPercentile(prev, cum[i], total, 17u, 20u)) sP85 = i;      // 261202：背景上沿
+    if (atBinIsPercentile(prev, cum[i], total, 999u, 1000u)) sP999 = i;
+    hist[i] = 0u;
+    __syncthreads();
+    if (i == 0) {
+        const float raw = atThresholdRaw(sP50, sP85, sP999, p);
+        const float sm = atSmooth(raw, ema[0], p);
+        ema[0] = sm;
+        dT[0] = atRound(sm);
+        diag[0] = sP50; diag[1] = sP999; diag[2] = sP85;
+    }
 }
 
 // ============================================================
@@ -830,14 +890,57 @@ LaserMarkingSeparationCUDA::Impl::Impl(const LaserMarkingSeparationParams& p) : 
     if (cv::cuda::getCudaEnabledDeviceCount() <= 0)
         throw std::runtime_error("No CUDA GPU");
     createEvents();
+    allocAdaptive();   // 261201 自适应阈值状态（无论是否开启都分配：1KB+12B，构造期一次；地址固定）
 }
 LaserMarkingSeparationCUDA::Impl::~Impl() {
     destroyEvents();
+    freeAdaptive();
     if (h_grayPin_) { cudaFreeHost(h_grayPin_); h_grayPin_ = nullptr; grayPinCap_ = 0; }
     if (graphExec_) { cudaGraphExecDestroy(graphExec_); graphExec_ = nullptr; }
     if (graph_) { cudaGraphDestroy(graph_); graph_ = nullptr; }
         if (graphExecDev_) { cudaGraphExecDestroy(graphExecDev_); graphExecDev_ = nullptr; }
         if (graphDev_) { cudaGraphDestroy(graphDev_); graphDev_ = nullptr; }
+}
+
+// ============================================================
+// 261201 自适应阈值：设备端状态（构造一次分配、地址固定 → 图可捕获；飞行中零分配零回读）
+// ============================================================
+void LaserMarkingSeparationCUDA::Impl::allocAdaptive() {
+    cudaError_t e = cudaMalloc(&d_hist_, 256 * sizeof(unsigned int));
+    if (e == cudaSuccess) e = cudaMalloc(&d_ema_, sizeof(float));
+    if (e == cudaSuccess) e = cudaMalloc(&d_T_, sizeof(int));
+    if (e == cudaSuccess) e = cudaMalloc(&d_diag_, 3 * sizeof(int));
+    if (e != cudaSuccess) {
+        freeAdaptive();
+        throw std::runtime_error(std::string("LaserMarkingSeparationCUDA: adaptive state alloc failed: ")
+                                 + cudaGetErrorString(e));
+    }
+    resetAdaptiveState(0);
+    cudaStreamSynchronize(0);   // 配置期：重置必须先于任何后续帧（默认流与算子的非阻塞流间无隐式同步）
+}
+void LaserMarkingSeparationCUDA::Impl::freeAdaptive() {
+    if (d_hist_) { cudaFree(d_hist_); d_hist_ = nullptr; }
+    if (d_ema_)  { cudaFree(d_ema_);  d_ema_ = nullptr; }
+    if (d_T_)    { cudaFree(d_T_);    d_T_ = nullptr; }
+    if (d_diag_) { cudaFree(d_diag_); d_diag_ = nullptr; }
+}
+void LaserMarkingSeparationCUDA::Impl::resetAdaptiveState(cudaStream_t st) {
+    if (!d_hist_) return;
+    static const float kFirst = -1.f;   // 静态存储期：异步 H2D 源在拷贝完成前恒有效
+    cudaMemsetAsync(d_hist_, 0, 256 * sizeof(unsigned int), st);
+    cudaMemcpyAsync(d_ema_, &kFirst, sizeof(float), cudaMemcpyHostToDevice, st);
+}
+bool LaserMarkingSeparationCUDA::Impl::readAdaptiveDiag(AdaptiveThresholdStats& out) const {
+    if (!params_.adaptive.enabled || !d_T_) return false;
+    int T = 0, d[3] = {0, 0, 0};
+    float ema = 0.f;
+    if (cudaMemcpy(&T, d_T_, sizeof(int), cudaMemcpyDeviceToHost) != cudaSuccess) return false;
+    if (cudaMemcpy(d, d_diag_, sizeof(d), cudaMemcpyDeviceToHost) != cudaSuccess) return false;
+    if (cudaMemcpy(&ema, d_ema_, sizeof(float), cudaMemcpyDeviceToHost) != cudaSuccess) return false;
+    out.p50 = d[0]; out.p999 = d[1]; out.p85 = d[2]; out.tSmoothed = ema; out.threshold = T;
+    out.tRaw = atThresholdRaw(out.p50, out.p85, out.p999, params_.adaptive);   // 纯函数重算，与核内逐位同
+    out.samples = 0;
+    return true;
 }
 
 void LaserMarkingSeparationCUDA::Impl::createEvents() {
@@ -880,9 +983,20 @@ void LaserMarkingSeparationCUDA::Impl::executePipeline(
     // 濞夘煉绱癳vent_start_ 閻㈣精鐨熼悽銊︽煙閿涘澃eparate/warmup閿涘婀稉濠佺炊閸撳秷顔囪ぐ鏇椻偓鏂衡偓鏃€顒濇径鍕瑝闁插秴缍嶉敍?
     // 閸氾箑鍨?upload_ms 閻ㄥ嫬灏梻纾嬫崳閻愯娅勬禍搴ｇ矒閻愮櫢绱橦istorical bug閿涙碍娴橀崷銊︻劃闁插秴缍嶉懛?upload_ms 閹帟绀嬮敍?
 
-    // 閳?Fused Gaussian + Threshold
-    fusedGaussianThresholdKernel<<<gridSz(w,h),dim3(BW,BH),0,cs>>>(
-        gp(d_inputBuffer), gp(d_binary), w, h, params_.threshold);
+    // ① Fused Gaussian + Threshold
+    //    261201 自适应：先在设备端算本帧 T（子采样直方图核 → 分位/公式/平滑核，+2 个图节点，
+    //    零主机回读、零分配），二值化核读设备端 T；关闭时走原标量路径（代码与改前一致）
+    if (params_.adaptive.enabled) {
+        const int s = params_.adaptive.stride;
+        dim3 gH((w + AT_BW * s - 1) / (AT_BW * s), (h + AT_BH * s - 1) / (AT_BH * s));
+        adaptiveHistKernel<<<gH, dim3(AT_BW, AT_BH), 0, cs>>>(gp(d_inputBuffer), w, h, s, d_hist_);
+        adaptiveThresholdKernel<<<1, 256, 0, cs>>>(d_hist_, params_.adaptive, d_ema_, d_T_, d_diag_);
+        fusedGaussianThresholdKernel<true><<<gridSz(w,h),dim3(BW,BH),0,cs>>>(
+            gp(d_inputBuffer), gp(d_binary), w, h, params_.threshold, d_T_);
+    } else {
+        fusedGaussianThresholdKernel<false><<<gridSz(w,h),dim3(BW,BH),0,cs>>>(
+            gp(d_inputBuffer), gp(d_binary), w, h, params_.threshold, nullptr);
+    }
     if (recordEvents) cudaEventRecord(event_step1_done_, cs);
 
     // 閳?閸樿鐨崳顏嗗仯閼垫劘娈?閳?閸忋劑鍣虹紒鎾寸€崶?X閿涘牆鎮囩紒鎾寸€?-1px/鏉堢櫢绱?
@@ -965,6 +1079,9 @@ void LaserMarkingSeparationCUDA::Impl::warmup(int rows, int cols) {
     cudaEventRecord(event_start_, cv::cuda::StreamAccessor::getStream(s));
     d_inputBuffer.upload(z, s);
     executePipeline(s, t);
+    // 261201 自适应：warmup 用全零图跑过管线，会把 EMA 状态从首帧(-1)污染成 60（P50+margin）——
+    // 必须重置，否则真实首帧若 |T_raw−60|<40 会被错误平滑
+    resetAdaptiveState(cv::cuda::StreamAccessor::getStream(s));
 #ifndef NDEBUG
     cudaError_t err = cudaDeviceSynchronize();
     if (err != cudaSuccess)
@@ -983,6 +1100,8 @@ void LaserMarkingSeparationCUDA::Impl::setParams(const LaserMarkingSeparationPar
     if (graph_) { cudaGraphDestroy(graph_); graph_ = nullptr; }
         if (graphExecDev_) { cudaGraphExecDestroy(graphExecDev_); graphExecDev_ = nullptr; }
         if (graphDev_) { cudaGraphDestroy(graphDev_); graphDev_ = nullptr; }
+    resetAdaptiveState(0);   // 261201 自适应：参数变了 → 平滑状态回首帧（配置期，不在飞行中——C2）
+    cudaStreamSynchronize(0);
     ++paramsEpoch_;   // 【N-6】SetParams——形态学参数/阈值烧值变化（自图已毁＋1a 大图签名失配）
 }
 
