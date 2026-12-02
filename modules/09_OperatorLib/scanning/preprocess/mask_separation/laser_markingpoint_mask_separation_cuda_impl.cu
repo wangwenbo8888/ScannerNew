@@ -104,7 +104,7 @@ __global__ void adaptiveThresholdKernel(unsigned int* __restrict__ hist, Adaptiv
         const float raw = atThresholdRaw(sP50, sP85, sP999, p);
         const float sm = atSmooth(raw, ema[0], p);
         ema[0] = sm;
-        dT[0] = atRound(sm);
+        dT[0] = atFinalThreshold(sm);
         diag[0] = sP50; diag[1] = sP999; diag[2] = sP85;
     }
 }

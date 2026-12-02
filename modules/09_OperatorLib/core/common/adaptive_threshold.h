@@ -132,6 +132,12 @@ AT_HD float atSmooth(float tRaw, float prev, const AdaptiveThresholdParams& p) {
 /// 取整 floor(x+0.5)（x ≥ 0）
 AT_HD int atRound(float t) { return static_cast<int>(t + 0.5f); }
 
+/// 最终生效阈值＝取整后钳到 [0,255]（背景项优先可超 255——如全饱和帧 P50+60=315——语义为"无前景"，与 255 等价）
+AT_HD int atFinalThreshold(float tSmoothed) {
+    const int T = atRound(tSmoothed);
+    return T > 255 ? 255 : T;
+}
+
 /// 顺序扫描版分位（主机/单线程用）：首个 cum ≥ ceil(N·num/den) 的 bin；N=0 → 0
 AT_HD int atPercentileFromHist(const unsigned* hist, unsigned num, unsigned den) {
     unsigned total = 0;

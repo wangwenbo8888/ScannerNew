@@ -4392,3 +4392,43 @@ TEST(FcReplay, DumpSeparationOnline) {
     fprintf(stderr, "[CMP] 可视化已保存到 %s\n", sepDir.c_str());
     SUCCEED();
 }
+
+// ============================================================================
+// 261202 产线 config 分组装载口径（harness 分组装载语义：基准组 mask_separation、精细组
+// mask_separation_fine 缺节则继承基准）：基准组自适应开（缺键回设计默认）、精细组显式关且阈值 150。
+// 纯 JSON→Params 解析，不构造算子；config 缺席则 SKIP。
+// ============================================================================
+TEST(FcReplay, ProductionConfigSepGroupLoading) {
+    const fs::path cfgPath = fs::path(__FILE__).parent_path().parent_path().parent_path()
+                                 .parent_path() / "config" / "fivechain_operators.json";
+    if (!fs::exists(cfgPath)) GTEST_SKIP() << "config 缺席: " << cfgPath.string();
+    json cfg;
+    {
+        std::ifstream f(cfgPath);
+        ASSERT_TRUE(f) << cfgPath.string();
+        f >> cfg;
+    }
+    ASSERT_TRUE(cfg.contains("operators")) << "operators 节缺席";
+    scr::ScrConfigCompat fc;                      // harness 分组装载用的配置类型（含 operators/opParams）
+    fc.operators = cfg.at("operators");
+    ASSERT_TRUE(fc.operators.contains("mask_separation"));
+    const auto base = calib::LaserMarkingSeparationParams::fromJson(fc.opParams("mask_separation"));
+    EXPECT_TRUE(base.adaptive.enabled);
+    EXPECT_FLOAT_EQ(base.adaptive.k, 0.45f);
+    EXPECT_FLOAT_EQ(base.adaptive.margin, 60.f);
+    EXPECT_FLOAT_EQ(base.adaptive.marginHigh, 35.f);
+    EXPECT_EQ(base.adaptive.stride, 2);
+    ASSERT_TRUE(fc.operators.contains("mask_separation_fine"))
+        << "D 精细组须显式声明（否则继承基准组的自适应开）";
+    const auto fine = calib::LaserMarkingSeparationParams::fromJson(fc.opParams("mask_separation_fine"));
+    EXPECT_FALSE(fine.adaptive.enabled);
+    EXPECT_EQ(fine.threshold, 150);
+    EXPECT_EQ(fine.laserKillSize, base.laserKillSize);
+    EXPECT_EQ(fine.markerKillSize, base.markerKillSize);
+    // 缺节时 opParams 返回空对象（harness 以 sepFine_ = sepBase_ 继承，不走 fromJson(空)）
+    json onlyBase = cfg.at("operators");
+    onlyBase.erase("mask_separation_fine");
+    scr::ScrConfigCompat fc2;
+    fc2.operators = onlyBase;
+    EXPECT_TRUE(fc2.opParams("mask_separation_fine").empty());
+}

@@ -101,7 +101,7 @@ AdaptiveThresholdStats computeAdaptiveThresholdHost(const uint8_t* src, int widt
     o.tRaw = atThresholdRaw(o.p50, o.p85, o.p999, p);
     o.tSmoothed = atSmooth(o.tRaw, state.ema, p);
     state.ema = o.tSmoothed;
-    o.threshold = atRound(o.tSmoothed);
+    o.threshold = atFinalThreshold(o.tSmoothed);
     return o;
 }
 

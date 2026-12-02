@@ -331,3 +331,43 @@ TEST(AdaptiveThreshold, HostRejectsBadArgs) {
     EXPECT_THROW(computeAdaptiveThresholdHost(buf, 0, 4, 4, p, st), std::invalid_argument);
     EXPECT_THROW(computeAdaptiveThresholdHost(buf, 4, 4, 3, p, st), std::invalid_argument);   // step < w
 }
+
+// 261202 边界帧与收尾钳位
+TEST(AdaptiveThreshold, HostEdgeFramesAllZeroAndSaturated) {
+    const int w = 160, h = 120;
+    std::vector<uint8_t> zero((size_t)w * h, 0), sat((size_t)w * h, 255);
+    AdaptiveThresholdParams p; p.enabled = true;
+    AdaptiveThresholdState st;
+    const auto z = computeAdaptiveThresholdHost(zero.data(), w, h, w, p, st);   // 全零：P50=P85=P99.9=0 → max(60,35)=60
+    EXPECT_EQ(z.p50, 0); EXPECT_EQ(z.p85, 0); EXPECT_EQ(z.p999, 0);
+    EXPECT_FLOAT_EQ(z.tRaw, 60.f);
+    EXPECT_EQ(z.threshold, 60);
+    const auto s = computeAdaptiveThresholdHost(sat.data(), w, h, w, p, st);    // 全饱和：背景项 315 > 255 → 钳 255（无前景）
+    EXPECT_EQ(s.p50, 255); EXPECT_EQ(s.p85, 255);
+    EXPECT_FLOAT_EQ(s.tRaw, 315.f);                 // 背景项优先，可超 cap 与 255
+    EXPECT_EQ(s.threshold, 255);                    // 最终阈值钳到灰度范围
+    EXPECT_EQ(atFinalThreshold(315.f), 255);
+    EXPECT_EQ(atFinalThreshold(149.5f), 150);
+    EXPECT_EQ(atFinalThreshold(0.f), 0);
+}
+
+// P85 跨子采样步长一致性（stride 1 vs 2 vs 4）：渐变背景＋两条线，分位差 ≤1
+TEST(AdaptiveThreshold, HostP85ConsistentAcrossStrides) {
+    const int w = 400, h = 300;
+    cv::Mat f(h, w, CV_8UC1);
+    for (int x = 0; x < w; ++x) f.col(x).setTo(cv::Scalar(40 + 140 * x / (w - 1)));
+    cv::rectangle(f, cv::Rect(100, 20, 5, 260), cv::Scalar(255), -1);
+    cv::rectangle(f, cv::Rect(300, 20, 5, 260), cv::Scalar(255), -1);
+    AdaptiveThresholdParams p; p.enabled = true;
+    int p85[3] = {-1, -1, -1}, T[3] = {-1, -1, -1}, i = 0;
+    for (int stride : {1, 2, 4}) {
+        p.stride = stride; AdaptiveThresholdState st;
+        const auto s = computeAdaptiveThresholdHost(f.ptr<uint8_t>(), f.cols, f.rows, (int)f.step, p, st);
+        p85[i] = s.p85; T[i] = s.threshold; ++i;
+    }
+    for (int k = 1; k < 3; ++k) {
+        EXPECT_LE(std::abs(p85[k] - p85[0]), 1) << "stride " << (1 << k);
+        EXPECT_LE(std::abs(T[k] - T[0]), 1) << "stride " << (1 << k);
+    }
+    EXPECT_GE(T[0], 196); EXPECT_LE(T[0], 198);      // 线占 2.2% 像素 → 背景 85% 分位≈162 → 上沿项 162+35=197（±1）
+}
