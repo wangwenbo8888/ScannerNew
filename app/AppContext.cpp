@@ -1297,7 +1297,8 @@ void AppContext::shutdown() {
 // ClientCaptureSession（门控→3/5 滑窗截获→帧组后台落盘＋manifest）→ 08 帧流
 // （预览链＋会话喂帧）→ 08 标定灯序（两帧制：每相位首帧 settle 丢弃）。
 // 线程：会话 feed 在相机帧回调线程串行执行（契约：单帧流串行喂入）；门控读数/日志
-// 经互斥快照累积，UI 线程以 QTimer 轮询 clientCalibSnapshot()。
+// 经互斥快照累积；UI 事件驱动刷新（261202：快照写后持锁触发 setClientCalibNotifyCallback
+// 注册的通知，UI 合并排队到 UI 线程；QTimer 1s 仅作帧流停看门狗）。
 // 会话输出：<工作目录>/calib_sessions/capture_<时间戳>/{capture.json, station_XX/}
 // ============================================================================
 namespace {
@@ -1407,6 +1408,7 @@ Scanner::Result AppContext::startClientCalibration() {
             const auto& st = session->currentStation();
             s.targetZ = st.zMm; s.targetTilt = st.tiltDeg; s.targetAz = st.azimuthDeg;
         }
+        notifyClientCalibLocked();                 // 261202 事件驱动 UI
     };
     // 261128 标记帧回调（UI 实时画面：帧＋编号成功的点）——帧 Mat 引用计数共享零拷贝
     session->onMarker = [this](const Scanner::calibration::ClientCaptureFrame& f,
@@ -1417,6 +1419,7 @@ Scanner::Result AppContext::startClientCalibration() {
         clientCalibSnap_.dotAnchorIdx = g.dotAnchorIdx;
         clientCalibSnap_.dotCol = g.dotCol;
         clientCalibSnap_.dotRow = g.dotRow;
+        notifyClientCalibLocked();                 // 261202 事件驱动 UI
     };
     session->onLog = [this](const std::string& line) {
         {
@@ -1434,10 +1437,12 @@ Scanner::Result AppContext::startClientCalibration() {
             clientCalibSnap_.targetZ = st.zMm; clientCalibSnap_.targetTilt = st.tiltDeg;
             clientCalibSnap_.targetAz = st.azimuthDeg;
         }
+        notifyClientCalibLocked();                 // 261202 事件驱动 UI
     };
     session->onSummary = [this](const std::string&) {
         std::lock_guard<std::mutex> lock(clientCalibMtx_);
         clientCalibSnap_.done = true;
+        notifyClientCalibLocked();                 // 261202 事件驱动 UI
     };
     // 3) 帧流（单槽：后注册生效）：预览链＋会话喂帧
     clientCalibFeeding_.store(true, std::memory_order_release);
@@ -1503,6 +1508,7 @@ Scanner::Result AppContext::stopClientCalibration() {
     {
         std::lock_guard<std::mutex> lock(clientCalibMtx_);
         clientCalibSnap_.running = false;
+        notifyClientCalibLocked();     // 261202 事件驱动 UI：UI 侧见 running=false 即停看门狗
     }
     JMW_LOG_INFO("app-AppContext", "[ClientCalib] 客户端标定会话停止（已采数据保留）");
     return Scanner::Result::ok();
@@ -1539,6 +1545,11 @@ void AppContext::setClientCalibProgressCallback(
 void AppContext::setClientCalibDoneCallback(std::function<void()> cb) {
     std::lock_guard<std::mutex> lock(clientCalibMtx_);
     clientCalibDoneCb_ = std::move(cb);
+}
+
+void AppContext::setClientCalibNotifyCallback(std::function<void()> cb) {
+    std::lock_guard<std::mutex> lock(clientCalibMtx_);
+    clientCalibNotifyCb_ = std::move(cb);   // 持锁替换：与 notifyClientCalibLocked 的在途调用互斥
 }
 
 bool AppContext::clientCalibComputeResult(Scanner::calibration::ClientCalibComputeResult& out) const {

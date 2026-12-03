@@ -12,6 +12,7 @@
 #include <QPaintEvent>
 #include <QMoveEvent>    // 261017 表盘跟随主窗移动（moveEvent 声明）
 #include <QElapsedTimer>   // 261128 客户端标定会话帧流停判
+#include <atomic>          // 261202 客户端标定 UI 事件驱动合并标志
 #include <cstdint>
 #include <QSlider>
 #include <QSvgRenderer>
@@ -92,8 +93,9 @@ private slots:
     void onPhotogramProgress(int percent, const QString& stage);
     void onPhotogramFinished(bool ok);
     void onCalibDeviceClicked();
-    /// 261128 客户端标定会话 UI 轮询（250ms）：门控读数→状态栏引导＋左右/前后彩条；
-    /// 帧流停（M 键停采等）或全部站完成自动收口
+    /// 261128 客户端标定会话 UI 刷新：门控读数→状态栏引导＋左右/前后彩条；帧流停
+    /// （M 键停采等）或全部站完成自动收口。261202 起事件驱动（requestClientCalibUiUpdate，
+    /// 快照每次变更即合并排队到 UI 线程）＋ QTimer 1s 看门狗兜底（判帧流停）
     void updateClientCalibUi();
     /// 261128 客户端标定计算流程：进度框刷新／计算完成弹精度（逐项对照厂家标定）
     /// → 确认保存后更新标定参数（旧档备份）
@@ -230,8 +232,13 @@ void startPostProcessUi(const QString& path);    // 261121 后处理统一 UI �
     QWidget *m_integrateTestDialog;
     CalibDialog *m_calibDialog;
     // 261128 客户端标定会话（校准设备按钮→AppContext::startClientCalibration）
+    // 261202 刷新改事件驱动：AppContext 快照变更通知（帧回调线程）→ requestClientCalibUiUpdate
+    // 合并排队（已有排队则不再投递——排队中的那次必读到最新快照）；定时器退为 1s 看门狗
+    // （帧流计数 3s 不变→帧流已停收口），不再承担刷新
     QTimer *m_clientCalibTimer = nullptr;
-    uint64_t m_clientCalibLastTick = 0;      // 上次轮询的帧流计数（判帧流是否已停）
+    std::atomic<bool> m_clientCalibUpdatePending{false};   // 已有排队未执行的 UI 刷新
+    void requestClientCalibUiUpdate();                     // 任意线程入口：合并排队 updateClientCalibUi
+    uint64_t m_clientCalibLastTick = 0;      // 上次看到的帧流计数（判帧流是否已停）
     QElapsedTimer m_clientCalibTickAt;       // 计数最近一次变化的时刻
     bool m_clientCalibDoneHandled = false;   // 完成收口只做一次
     QProgressBar *m_calibProgress = nullptr;   // 261128 标定姿态进度条（视图底部第四根条）

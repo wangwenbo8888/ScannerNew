@@ -1,5 +1,6 @@
 // 261128 同步自沙盒 sandbox/sandbox_client_calib（新标准板/PnP 消歧/单判据容差真机验证版）
 // ——仅 include 路径与命名空间适配；算法与沙盒逐字一致
+// 261202 主仓增量（未同步沙盒）：feed 的 wrap 帧兼做下一站首帧门控（见 feed 内 guideFrame 注）
 // capture_session.cpp -- 采集编排核心实现（B3；状态机与落盘契约见头注）
 //
 // 实现要点：门控只在 Guiding 态相位0帧做；触发帧即 p0（免重采）；wrap 相位0
@@ -101,61 +102,71 @@ void ClientCaptureSession::feed(const ClientCaptureFrame& f, int lightPhase) {
     drainPendingLogs();   // 261128：后台落盘日志上屏（Done 态也要排空）
     if (state_ == State::Done) return;
 
-    if (lightPhase == 0) {
-        if (state_ == State::Guiding) {
-            // 261122 教训存档：曾加"中位亮度<25 丢弃"的黑帧门——实机标记帧为暗底亮斑，
-            // 正常帧中位亮度仅 5-8，该门误杀全部帧（0 读数）。已移除。
-            const scal::GateReading g =
-                scal::gateStation(f.leftGray, cfg_.spec, cfg_.stations[static_cast<size_t>(idx_)],
-                                  cfg_.K0, cfg_.rect);
-            // 261122 过渡帧甄别（161615 会话分析：~18% 失败帧全部是灯切换过渡——
-            // MCU 写线程负载高时 N10 晚于触发脉冲，帧仍是旧灯态：暗场或激光打回反板
-            // 的单个大亮团，dots=0）。静默跳过：不清表盘（免 "--" 闪烁）、不喂到站
-            // 判定、不落盘。真失败（检出部分点但编号失败）仍正常报告。
-            if (!g.ok && g.dotsUsed == 0) return;
-            // ---- 261122 门控调试 log（实机通道排查）＋【全量存帧】（用户指令：脱机调试） ----
-            // 每帧打印：站位上下文 + 板法向（校正系三分量）+ 绝对角 + 三偏差；
-            // 全部 gate 帧 PNG 落盘（ok/fail 分前缀，会话 outDir）——脱机可用
-            // calib_gate_replay 复盘完整链路。
-            if (cfg_.saveGateDebugFrames) {   // 门控调试存帧＋逐帧打印（沙盒脱机排障用；产品缺省关）
-                const auto& st = cfg_.stations[static_cast<size_t>(idx_)];
-                static int dbgOk = 0, dbgFail = 0;
-                if (g.ok) {
-                    const cv::Matx31d n =
-                        cfg_.rect.Q * cv::Matx31d(g.R(0,2), g.R(1,2), g.R(2,2));
-                    std::printf("[gate] OK st#%d(t%.0f/a%.0f/z%.0f) dots=%d | n=(%+.3f,%+.3f,%+.3f) "
-                                "abs(y/p/r)=%+.1f/%+.1f/%+.0f | d=(%+.0fmm,%+.1f,%+.1f) dXY=(%+.0f,%+.0f)\n",
-                                st.id, st.tiltDeg, st.azimuthDeg, st.zMm, g.dotsUsed,
-                                n(0), n(1), n(2), g.yawDeg, g.pitchDeg, g.rollDeg,
-                                g.dDistMm, g.dYawDeg, g.dPitchDeg, g.dXMm, g.dYMm);
+    // 【261202 主仓增量，未同步沙盒】Guiding 态标记帧处理：门控→过渡帧甄别→调试存帧→UI 回调→
+    // 到站判定。两个调用点：① Guiding 态的每个相位 0 帧；② 站收口的 wrap 相位 0 帧——兼做
+    // 下一站首帧门控。原实现 wrap 帧只收口不门控，下一站首个读数要再等一个完整灯序周期
+    // （两帧制五态＝10 帧 ≈160ms），期间表盘无更新；板未动时 wrap 帧就是下一站的首个达标
+    // 样本，到站判定整体提前一周期。acceptor 刚 reset，wrap 帧最多记 1 次达标（need≥2 时
+    // 不会在本帧触发；need=1 时本帧即为下一站合法 p0，语义自洽）。
+    const auto guideFrame = [&](const ClientCaptureFrame& frame) {
+        // 261122 教训存档：曾加"中位亮度<25 丢弃"的黑帧门——实机标记帧为暗底亮斑，
+        // 正常帧中位亮度仅 5-8，该门误杀全部帧（0 读数）。已移除。
+        const scal::GateReading g =
+            scal::gateStation(frame.leftGray, cfg_.spec, cfg_.stations[static_cast<size_t>(idx_)],
+                              cfg_.K0, cfg_.rect);
+        // 261122 过渡帧甄别（161615 会话分析：~18% 失败帧全部是灯切换过渡——
+        // MCU 写线程负载高时 N10 晚于触发脉冲，帧仍是旧灯态：暗场或激光打回反板
+        // 的单个大亮团，dots=0）。静默跳过：不清表盘（免 "--" 闪烁）、不喂到站
+        // 判定、不落盘。真失败（检出部分点但编号失败）仍正常报告。
+        if (!g.ok && g.dotsUsed == 0) return;
+        // ---- 261122 门控调试 log（实机通道排查）＋【全量存帧】（用户指令：脱机调试） ----
+        // 每帧打印：站位上下文 + 板法向（校正系三分量）+ 绝对角 + 三偏差；
+        // 全部 gate 帧 PNG 落盘（ok/fail 分前缀，会话 outDir）——脱机可用
+        // calib_gate_replay 复盘完整链路。
+        if (cfg_.saveGateDebugFrames) {   // 门控调试存帧＋逐帧打印（沙盒脱机排障用；产品缺省关）
+            const auto& st = cfg_.stations[static_cast<size_t>(idx_)];
+            static int dbgOk = 0, dbgFail = 0;
+            if (g.ok) {
+                const cv::Matx31d n =
+                    cfg_.rect.Q * cv::Matx31d(g.R(0,2), g.R(1,2), g.R(2,2));
+                std::printf("[gate] OK st#%d(t%.0f/a%.0f/z%.0f) dots=%d | n=(%+.3f,%+.3f,%+.3f) "
+                            "abs(y/p/r)=%+.1f/%+.1f/%+.0f | d=(%+.0fmm,%+.1f,%+.1f) dXY=(%+.0f,%+.0f)\n",
+                            st.id, st.tiltDeg, st.azimuthDeg, st.zMm, g.dotsUsed,
+                            n(0), n(1), n(2), g.yawDeg, g.pitchDeg, g.rollDeg,
+                            g.dDistMm, g.dYawDeg, g.dPitchDeg, g.dXMm, g.dYMm);
+                char p[512];
+                std::snprintf(p, sizeof(p), "%s/gate_ok_%04d.png", cfg_.outDir.c_str(), dbgOk++);
+                pngWriter_.enqueue(p, frame.leftGray);   // 异步落盘（UI 线程免编码阻塞）
+            } else {
+                std::printf("[gate] FAIL st#%d dots=%d | %s\n",
+                            st.id, g.dotsUsed, g.message.c_str());
+                // 261122 采样存盘：FAIL 帧每 10 张存 1 张（灯切换过渡帧高度重复，
+                // 留样本足够诊断；OK 帧仍全量）——单会话体积 ~1/4
+                const int fidx = dbgFail++;
+                if (fidx % 10 == 0) {
                     char p[512];
-                    std::snprintf(p, sizeof(p), "%s/gate_ok_%04d.png", cfg_.outDir.c_str(), dbgOk++);
-                    pngWriter_.enqueue(p, f.leftGray);   // 异步落盘（UI 线程免编码阻塞）
-                } else {
-                    std::printf("[gate] FAIL st#%d dots=%d | %s\n",
-                                st.id, g.dotsUsed, g.message.c_str());
-                    // 261122 采样存盘：FAIL 帧每 10 张存 1 张（灯切换过渡帧高度重复，
-                    // 留样本足够诊断；OK 帧仍全量）——单会话体积 ~1/4
-                    const int fidx = dbgFail++;
-                    if (fidx % 10 == 0) {
-                        char p[512];
-                        std::snprintf(p, sizeof(p), "%s/gate_fail_%04d.png", cfg_.outDir.c_str(), fidx);
-                        pngWriter_.enqueue(p, f.leftGray);
-                    }
+                    std::snprintf(p, sizeof(p), "%s/gate_fail_%04d.png", cfg_.outDir.c_str(), fidx);
+                    pngWriter_.enqueue(p, frame.leftGray);
                 }
             }
-            if (onGate) onGate(g);
-            if (onMarker) onMarker(f, g);   // 261128 UI 实时显示：标记帧＋检测点
-            if (acceptor_.feed(g)) {
-                slots_[0] = f;
-                have_ = {};
-                have_[0] = true;
-                measured_ = g;
-                state_ = State::Capturing;
-                log(onLog, "站 #" + std::to_string(cfg_.stations[static_cast<size_t>(idx_)].id) +
-                               " 连续 " + std::to_string(acceptor_.need) +
-                               " 帧达标——截获六态帧组（本帧=p0）");
-            }
+        }
+        if (onGate) onGate(g);
+        if (onMarker) onMarker(frame, g);   // 261128 UI 实时显示：标记帧＋检测点
+        if (acceptor_.feed(g)) {
+            slots_[0] = frame;
+            have_ = {};
+            have_[0] = true;
+            measured_ = g;
+            state_ = State::Capturing;
+            log(onLog, "站 #" + std::to_string(cfg_.stations[static_cast<size_t>(idx_)].id) +
+                           " 连续 " + std::to_string(acceptor_.need) +
+                           " 帧达标——截获六态帧组（本帧=p0）");
+        }
+    };
+
+    if (lightPhase == 0) {
+        if (state_ == State::Guiding) {
+            guideFrame(f);
         } else {  // Capturing：wrap 相位0 → 本站闭合
             saveStation();
             ++idx_;
@@ -173,6 +184,7 @@ void ClientCaptureSession::feed(const ClientCaptureFrame& f, int lightPhase) {
                                std::to_string(static_cast<int>(st.zMm)) + "mm tilt=" +
                                std::to_string(static_cast<int>(st.tiltDeg)) + "° az=" +
                                std::to_string(static_cast<int>(st.azimuthDeg)) + "°）");
+                guideFrame(f);   // 【261202】wrap 帧兼做下一站首帧门控（见 guideFrame 注）
             }
         }
         return;

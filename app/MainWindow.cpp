@@ -247,6 +247,9 @@ MainWindow::MainWindow(AppContext* appCtx, QWidget *parent) : QMainWindow(parent
         m_appCtx->setClientCalibDoneCallback([this]() {
             QMetaObject::invokeMethod(this, [this]() { onClientCalibComputeDone(); }, Qt::QueuedConnection);
         });
+        // 261202 客户端标定 UI 事件驱动：快照每次变更（帧回调线程持锁触发）→ 合并排队到 UI
+        // 线程刷新。回调只做合并排队（requestClientCalibUiUpdate），不碰控件；析构先注销（见 ~MainWindow）
+        m_appCtx->setClientCalibNotifyCallback([this]() { requestClientCalibUiUpdate(); });
         // 261017 后处理完成 → 「三角面 001」计数刷新（用户口径：点云三角化在后
         // 处理——计数随 STL 产物刷新，导入网格仅外部来源）。回调在 postThread_
         // 后台线程 → queued 切 UI
@@ -723,6 +726,9 @@ void MainWindow::startPostProcessUi(const QString& path)
 }
 
 MainWindow::~MainWindow() {
+    // 261202 客户端标定快照通知捕获 this：window 先于 appCtx 析构（main.cpp 声明顺序），
+    // 帧回调线程可能仍在触发——先注销（与在途调用互斥，返回后不再被调用），再退订其他
+    if (m_appCtx) m_appCtx->setClientCalibNotifyCallback(nullptr);
     // 退订生命周期：window 先于 appCtx 析构（main.cpp 声明顺序）——退订时 bus 必存活
     if (m_stateChangedSubId_ && m_appCtx) {
         if (auto* bus = m_appCtx->eventBus())
@@ -1245,9 +1251,10 @@ void MainWindow::onCalibDeviceClicked()
             m_clientCalibDoneHandled = false;
             m_clientCalibLastTick = 0;
             m_clientCalibTickAt.start();
+            m_clientCalibUpdatePending.store(false);   // 新会话：合并标志归零（首刷来自首个快照通知）
             if (!m_clientCalibTimer) {
                 m_clientCalibTimer = new QTimer(this);
-                m_clientCalibTimer->setInterval(250);
+                m_clientCalibTimer->setInterval(1000);   // 261202 看门狗：帧流计数 3s 不变→收口（刷新已事件驱动）
                 connect(m_clientCalibTimer, &QTimer::timeout, this, &MainWindow::updateClientCalibUi);
             }
             m_clientCalibTimer->start();
@@ -1264,13 +1271,24 @@ void MainWindow::onCalibDeviceClicked()
     }
 }
 
-// 261128 客户端标定 UI 轮询（250ms）：读数来自 AppContext 互斥快照（相机帧回调线程写）
+// 261202 客户端标定 UI 事件驱动入口（任意线程）：AppContext 快照变更通知（相机帧回调线程，
+//   持快照锁内触发——此处只做合并排队，不碰控件、不回取 AppContext 锁）。已有排队则不再投递：
+//   排队中的那次执行时必然读到最新快照（标志在 updateClientCalibUi 入口清零——清零先于读快照，
+//   清零后到达的通知会再排一次，不丢更新）。原 250ms QTimer 轮询：读数平均滞后 125ms/最大 250ms
+void MainWindow::requestClientCalibUiUpdate() {
+    if (m_clientCalibUpdatePending.exchange(true, std::memory_order_acq_rel)) return;
+    QMetaObject::invokeMethod(this, [this]() { updateClientCalibUi(); }, Qt::QueuedConnection);
+}
+
+// 261128 客户端标定 UI 刷新：读数来自 AppContext 互斥快照（相机帧回调线程写）
+//   261202 起触发源＝requestClientCalibUiUpdate 排队（快照每次变更）＋ QTimer 1s 看门狗
 //   ① 底部进度条：已采站数 / 总站   ② 三根条：左远近（rangeSlider）/上左右/右前后——
 //   偏差为正＝远/右/前，满量程距离 ±60mm、角度 ±20°（方向口径待真机走查）
 //   ③ 左侧面板：第 N 个姿态＋目标＋持机提示＋三项读数＋标记帧与检测点
 //   ④ 右侧棋盘：本帧检出的标志点标绿（未检出红）
 //   帧流停（如 M 键停采）或全部站完成自动收口
 void MainWindow::updateClientCalibUi() {
+    m_clientCalibUpdatePending.store(false, std::memory_order_release);   // 先清合并标志再读快照（见 requestClientCalibUiUpdate）
     if (!m_appCtx) { if (m_clientCalibTimer) m_clientCalibTimer->stop(); return; }
     const auto s = m_appCtx->clientCalibSnapshot();
     if (!s.running) { if (m_clientCalibTimer) m_clientCalibTimer->stop(); return; }

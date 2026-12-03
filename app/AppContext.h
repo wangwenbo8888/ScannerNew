@@ -156,7 +156,7 @@ public:
     Scanner::Result stopClientCalibration();
     /// 会话是否正在进行（正在向采集会话喂帧）
     bool clientCalibRunning() const { return clientCalibFeeding_.load(); }
-    /// UI 线程轮询的状态快照（QTimer 驱动；logs 取走即清）
+    /// UI 线程读的状态快照（事件驱动刷新：setClientCalibNotifyCallback；logs 取走即清）
     ClientCalibSnapshot clientCalibSnapshot();
     /// 最近一次启动成功的客户端标定会话所用板定义（config/client_board.json 装载结果；
     /// UI 按真实板画棋盘用——UI 线程读，start 写）
@@ -169,6 +169,12 @@ public:
         std::function<void(const std::string& stage, double fraction, const std::string& detail)> cb);
     /// 计算完成回调（工作线程触发；结果经 clientCalibComputeResult() 取）
     void setClientCalibDoneCallback(std::function<void()> cb);
+    /// 【261202】客户端标定快照变更通知（事件驱动 UI，替代 250ms 轮询）：门控读数/标记帧/
+    /// 站进度/完成/停止写入快照后立即在帧回调线程触发（持 clientCalibMtx_ 内调用——回调须
+    /// 轻量：只做 queued 投递 UI 线程，不得再取本锁、不得直接碰控件）。
+    /// 传 nullptr 注销：注销与在途调用互斥（注销返回后回调不再被调用）——window 先于
+    /// appCtx 析构（main.cpp 声明顺序），UI 析构须先注销。回调期间快照已写完，读到即最新
+    void setClientCalibNotifyCallback(std::function<void()> cb);
     /// 采完全部站位后启动计算（相机链＋激光链＋温表；产物落会话目录）。
     /// 失败返回原因（无会话/未采完/计算进行中/采集仍在进行）
     Scanner::Result startClientCalibCompute();
@@ -292,7 +298,8 @@ private:
     std::function<void(bool, const calib::PhotogramResult&)> photogramFinishedCb_;  // photogramMtx_ 保护
     mutable std::mutex photogramMtx_;
 
-    // —— 261128 客户端标定会话（对象在此创建＝组合根；帧回调线程串行喂帧，UI 线程轮询快照）——
+    // —— 261128 客户端标定会话（对象在此创建＝组合根；帧回调线程串行喂帧；UI 事件驱动读快照
+    //    ——261202 起 QTimer 1s 看门狗兜底判帧流停）——
     // 生命周期：start 建；stop 只停喂帧＋停采（会话对象保留到下次 start 或 closeAll——
     // 在途帧回调经 clientCalibFeeding_ 旗标短路，不碰已释放对象）
     std::unique_ptr<Scanner::calibration::ClientCaptureSession> clientSession_;
@@ -309,7 +316,10 @@ private:
     std::atomic<bool> clientCalibComputeRunning_{false};
     std::function<void(const std::string&, double, const std::string&)> clientCalibProgressCb_;   // clientCalibMtx_ 保护
     std::function<void()> clientCalibDoneCb_;                                                // clientCalibMtx_ 保护
+    std::function<void()> clientCalibNotifyCb_;                                              // 261202 快照变更通知；clientCalibMtx_ 保护
     std::shared_ptr<Scanner::calibration::ClientCalibComputeResult> clientCalibResult_;         // clientCalibMtx_ 保护
+    // 261202 快照写后、解锁前调用（调用方须持 clientCalibMtx_——与注销互斥，保证注销返回后无在途调用）
+    void notifyClientCalibLocked() { if (clientCalibNotifyCb_) clientCalibNotifyCb_(); }
 
     // 自检清单（ScannerWindow 线程回调与查询并发防护）
     struct SelfCheck {
