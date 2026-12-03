@@ -16,6 +16,7 @@
 #include <future>
 #include <initializer_list>
 #include <memory>
+#include <mutex>
 #include <set>
 #include <thread>
 #include <vector>
@@ -101,11 +102,32 @@ struct FakeSceneFeed : ISceneFeed {
     void notifyFreeze(bool) override {}
 };
 
+// —— 入簿账本（线程安全）：eFinalize 在多条 lane 上并发调用（PosturePipeline.h 明示
+// pushPostureView 可并发；ConfirmTable 按多 lane 并发 report 设计）——主线程同时在
+// waitUntil 里读 size()/count()。261202 前为裸 std::set：并发 insert 写坏红黑树，表现为
+// 全量 ctest 卡 #20 17min（3 lane 自旋）＋单跑 1/10 次 0xC0000374 堆损坏——加互斥根治
+struct SeenLog {
+    std::mutex mu;
+    std::set<uint64_t> ids;
+    void insert(uint64_t id) {
+        std::lock_guard<std::mutex> lk(mu);
+        ids.insert(id);
+    }
+    size_t size() {
+        std::lock_guard<std::mutex> lk(mu);
+        return ids.size();
+    }
+    size_t count(uint64_t id) {
+        std::lock_guard<std::mutex> lk(mu);
+        return ids.count(id);
+    }
+};
+
 // —— 假链：gpuChain 复刻 frame_filter 判定（maskRatio<阈 → false 销毁整周期，
 //    不调 frontReady——走 runtime 兜底提交路径，同 A 模式）；pChain 产占位标记点；
 //    eFinalize 给 pose_estimate 等效输出（cycle k 报目标 (k/5)），report 后逐帧推送 ——
 PosturePipeline::Hooks fakeHooks(PosturePipeline& pipe, FakeSceneFeed* feed,
-                                 std::shared_ptr<std::set<uint64_t>> seen = nullptr) {
+                                 std::shared_ptr<SeenLog> seen = nullptr) {
     PosturePipeline::Hooks h;
     h.gpuChain = [](sched::GpuSlotService::SlotGuard&,
                     const std::shared_ptr<const CycleUnit>& frame, PostureFront&,
@@ -186,7 +208,7 @@ TEST(PosturePipelineTest, CollectAllAndAutoClose) {
     PosturePipeline pipe;
     pipe.attachRing(ring);
     pipe.attachTargets(targets, kTargets);
-    auto seen = std::make_shared<std::set<uint64_t>>();
+    auto seen = std::make_shared<SeenLog>();
     FakeAcq acq;
     FakeSceneFeed feed;
     pipe.attachTestHooks(fakeHooks(pipe, &feed, seen));
@@ -247,7 +269,7 @@ TEST(PosturePipelineTest, LaserFrameCycleDestroyed) {
     PosturePipeline pipe;
     pipe.attachRing(ring);
     pipe.attachTargets(targets, kTargets);
-    auto seen = std::make_shared<std::set<uint64_t>>();
+    auto seen = std::make_shared<SeenLog>();
     pipe.attachTestHooks(fakeHooks(pipe, nullptr, seen));
     ASSERT_TRUE(pipe.configure(PipelineDeps{}).success);
     ASSERT_TRUE(pipe.start().success);
@@ -309,7 +331,7 @@ TEST(PosturePipelineTest, StopBeforeComplete) {
     PosturePipeline pipe;
     pipe.attachRing(ring);
     pipe.attachTargets(targets, kTargets);
-    auto seen = std::make_shared<std::set<uint64_t>>();
+    auto seen = std::make_shared<SeenLog>();
     FakeAcq acq;
     pipe.attachTestHooks(fakeHooks(pipe, nullptr, seen));
 
