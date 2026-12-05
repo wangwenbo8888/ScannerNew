@@ -19,7 +19,7 @@
 - 硬件总门面·唯一入口 DeviceManager：达成｜DeviceManager 门面编排域（open/close 一条龙）；CameraFactory 收实现细节＋铁规不漏零件指针（MCUDriver/KeySemantics 仅前向声明）
 - 相机：达成｜IScannerCamera.h 双目契约＋CameraControl（Galaxy SDK，Line2 硬触发）＋CameraFactory＋时间戳配对（EMA α=1/16、帧号回退计数）
 - 相机手动增益设置（默认 10dB）：达成｜CameraControl.cpp 补手动设置（Gain/GainRaw/GainAbs 自适应，env JMW_CAM_GAIN 可调）——原上电默认增益几乎全黑（261102 在线调参修复）
-- 亮度梯 B/L/曝光重设：达成｜B=t×40、L=t×60、曝光档10=2ms、默认档=10；对比度增强 L=90/R=80→0/0 直通（261102 在线调参）
+- 亮度梯 B/L/曝光重设：达成｜B=t×40、L=t×60、曝光档10=2ms；亮度档＝设置（261205 用户定「变成设置」：账本 device_params.txt 的 brightLadder，界面/按键调一次即记住，启动与每次扫描会话沿用；首次无账本的初始档＝DeviceManager::kDefaultBrightnessLadder=3）；对比度增强 L=90/R=80→0/0 直通（261102 在线调参）
 - 面片模式仅发左斜：达成｜laserC=0（V1C0，261102 在线调参）
 - 下位机（260831 协议）：达成｜IMCU.h typed N10–N16＋MCUDriver（自动搜口/写线程有界 flush）＋serial/ 4 对（SerialPort/FrameCodec/McuFrame/CommandChannel）
 - 按键：达成｜KeySemantics 四类门禁＋12 槽转移表→16 出口＋MenuLogic 两层菜单＋PresetLadder.h 档位梯＋LadderTxn 三段聚合确认
@@ -39,6 +39,7 @@
 
 ## 3. 问题与方法
 
+- 〔待定〕问题：采流中相机 USB 控制命令失败（GenICam -1010 `TL Error:Failed to send command:0x16`）——261205 现场：换档事务 exposure 段左相机 3×3 连败回弹（09:39:23~28 四次换档全败）、停采时右相机 AcquisitionStop 三连败；同日 09:16/09:51/09:55 的换档又都一次成功＝间歇拥塞。拓扑实证：两相机同挂一个「通用 SuperSpeed USB 集线器」（Port_#0002/Port_#0004），Intel USB 3.20 xHCI；130fps×2.36MB×2≈614MB/s 压满上行，控制传输与图像流抢链路｜方法：换档失败多轮退避重试；降帧率或留链路余量；两相机分控制器/集线器；现场规避＝停采后换档｜提出 261205｜解决 —
 - 〔待定〕问题：按键链 U 键走查未做｜方法：菜单/游标/③④工作流/视点缩放逐项走查｜提出 261102｜解决 —
 - 〔待定〕问题：按键映射未成文定版｜方法：现行映射表已考证，待落《按键操作卡》；六个预留手势定级；View 语义确认；第五键确认；档位梯定表｜提出 261102｜解决 —
 - 〔待定〕问题：CH343 慢写未根治（写线程＋有界 flush 仅缓解）｜方法：驱动/串口线/PCIe 卡更换排查｜提出 261102｜解决 —
@@ -49,6 +50,7 @@
 
 ## 4. 日志
 
+- 261205｜亮度档改为设置（现场人工指令：先「扫描的时候默认为 7 档」→ 当日「退回 3」→「变成设置」）：①DeviceManager.h 新增 `kDefaultBrightnessLadder`（首次无账本的构造缺省，现 3；历史 10→3→7→3）；②构造缺省值与主程序原两处写死的扫描预设同源化，随后按人工裁定**删除主程序强制套用**（见 app 说明）——档位完全走账本；③测试默认档断言改引用常量（N10 期望串随档值：档 3＝B4/L12）。现场实证 7 档对白色亮面近距物体过曝（左相机 35% 像素饱和，激光线/标志点提不出），且采流中换档撞 USB 拥塞失败被卡在过曝档｜验证：08 用例集 13/13；全量 ctest 未跑（现场占用设备）｜人工触发·AI 实施｜规范 §2.3
 - 261129｜键盘态同步（docs/plans/2026-11-29-实体键与虚拟键状态同步-design.md §3.1）：受理判据单一事实源（keyGateOpen 等 5 个判据，动作 lambda 与掩码共用）＋15 位可用掩码 keypadMask→UserDefined p1=119（仅变化时发，首拍必发）＋手势到达 118／门禁拦下 120,7＋MenuLogic::setModeCursor（界面模式键反向同步游标）；不改按键布局｜验证：tests/test_device_manager.cpp 新增 T27/T27b/T28/T29/T30/T31，08 测试 39/39＋14/14 绿；真机未验（AI 纪律）｜人工触发·AI 实施｜规范 §2.3
 - 261129｜标定采集档增益分置＋灯序停采收口：CalibLightProfile 增 gainDbL/gainDbR（按 dB 设，左右分置——真机 10dB 下左相机反光圆片 100% 饱和、右相机激光线不可再暗）；IScannerCamera 增 setGainDb/gainDb，CameraControl 抽 applyGainDbSide 与 open() 共用；标定灯序停采改"退相位→等落定→N11 H0→应答后补发"（真机实证灭灯帧被紧贴的开灯帧盖掉，激光器停在亮态）｜验证：DeviceManager 构建绿＋真机标定采集 25/25 站（11-29）｜人工反馈·AI 实施｜规范 §2.3
 - 261128｜客户端标定会话接入「校准设备」按钮（沙盒验证链同步主仓）（08 侧）：新增标定灯序两帧制开关 `setCalibTwoFrameMode`＋`calibTwoFrame_/calibSubFrame_` 原子（帧回调线程推进、逻辑线程启动置 1——同 calibPhase_ 无锁模式；atomic 直写同 setCalibCaptureArmed 先例）｜验证：DeviceManager 构建绿；真机未验｜人工指令·AI 实施｜规范 §2.3

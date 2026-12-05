@@ -3090,18 +3090,22 @@ QWidget *MainWindow::createToolBar()
                     }
                     if (wasSelf || !sr.success) return;   // 本键＝纯关闭；他键落下启新
                 }
-                if (mode == Scanner::ScanMode::MarkerOnly) {
-                    // 261017 恢复推荐预设套用（261004 曾撤——当日口径「沿用当前档」；
-                    // 261017 排障确认补光卡低档（档3=B31）后用户裁定恢复，仅新启会话套用）
-                    applyMarkerPreset();
+                if (mode == Scanner::ScanMode::MarkerOnly
+                    || mode == Scanner::ScanMode::MarkerPlusLaser) {
+                    // 【261205 用户定「变成设置」】扫描开始不再强制套用推荐档——亮度档完全走账本
+                    //（界面上调一次即记住；启动与每次新会话沿用账本档位，开扫时刻不发换档命令）。
+                    // 历史：261002 P-5 推荐预设（档 10）→ 261004 撤（「沿用当前档」）→ 261017
+                    // 恢复强制套用（补光卡低档排障）→ 261205 改设置（现场：7 档对白色亮面物体
+                    // 过曝，且采流中换档撞 USB 控制通道拥塞失败，被卡在过曝档）。
+                    auto* dm = m_appCtx->deviceManager();
                     statusBar()->showMessage(
-                        QStringLiteral("标点扫描就绪（已套推荐亮度档 3/20）"), 3000);
-                } else if (mode == Scanner::ScanMode::MarkerPlusLaser) {
-                    applyMeshPreset();
-                    statusBar()->showMessage(
-                        QStringLiteral("面片扫描就绪（已套推荐亮度档 3/20）"), 3000);
+                        (mode == Scanner::ScanMode::MarkerOnly
+                             ? QStringLiteral("标点扫描就绪（亮度沿用当前档 %1/%2）")
+                             : QStringLiteral("面片扫描就绪（亮度沿用当前档 %1/%2）"))
+                            .arg(dm ? dm->presetLadderIndex() : 0)
+                            .arg(dm ? dm->presetLadderSize() : 20), 3000);
                 }
-                // 精细/深孔：P-5 收敛后无独立预设（保持当前亮度档——待真机标定预设）
+                // 精细/深孔：无独立预设（保持当前亮度档）
                 m_laserSessionLatched = false; // 新会话：激光仓库基线待重锁（260912c）
                 // 260927 就绪流程（用户口径）：UI 模式键只备会话（模式/帧流/工作流），
                 // 不启采——正式开扫由设备 M 键触发（captureToggle→N10 四管掩码）
@@ -3814,22 +3818,10 @@ void MainWindow::updateToolbarEditGate() {
     }
 }
 
-void MainWindow::applyMeshPreset() {
-    auto* dm = m_appCtx ? m_appCtx->deviceManager() : nullptr;
-    if (!dm) return;
-    dm->setBrightnessLadderIndex(3);           // 261107 用户改 10→6（下午环境光过曝）
-    statusBar()->showMessage(
-        QStringLiteral("面片扫描推荐参数已套用（亮度档 3/20）"), 3000);
-}
-
-// 标点扫描推荐预设（P-5 收敛 261002）：档3＝下午环境光适配
-// （L 在标点模式实发恒 0 由 effectiveN10 强制，账本值占位）；仅新启会话套用
-void MainWindow::applyMarkerPreset() {
-    auto* dm = m_appCtx ? m_appCtx->deviceManager() : nullptr;
-    if (!dm) return;
-    dm->setBrightnessLadderIndex(3);           // 261107 用户改 10→6
-    statusBar()->showMessage(QStringLiteral("标点扫描推荐参数已套用（亮度档 3/20）"), 3000);
-}
+// 【261205 用户定「变成设置」】原 applyMeshPreset()/applyMarkerPreset()（新启扫描会话强制套用
+// 写死的推荐亮度档）已删除——亮度档完全走账本：界面上调一次即记住，启动与每次新会话沿用
+// 账本档位，开扫时刻不再发换档命令（现场：采流中换档撞 USB 控制通道拥塞失败，被卡在过曝档）。
+// 首次无账本时的初始档＝DeviceManager::kDefaultBrightnessLadder。
 
 QWidget *MainWindow::createInfoSection()
 {

@@ -106,7 +106,8 @@ ScannerWindow::ScannerWindow(AppContext* appCtx, QWidget *parent)
         m_ladderSlider->setRange(1, 20);
         m_ladderSlider->setValue(
             m_appCtx && m_appCtx->deviceManager()
-                ? m_appCtx->deviceManager()->presetLadderIndex() : 3);
+                ? m_appCtx->deviceManager()->presetLadderIndex()
+                : Scanner::device::DeviceManager::kDefaultBrightnessLadder);
         m_ladderLbl = new QLabel(row);
         lay->addWidget(nameLbl);
         lay->addWidget(m_ladderSlider, 1);

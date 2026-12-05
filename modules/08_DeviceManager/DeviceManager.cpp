@@ -46,7 +46,7 @@ std::vector<ParamSpec> makeParamSpecs(double expMinMs) {  // 参数字段定义�
         {"freqHz", 130.0, 1.0, 130.0},        // N10 H 拍照频率（261110 用户定版 130——相机问题：现最大
                                               // 采集帧率 130〔默认即上限，协议域原 200，相机恢复后回放〕；
                                               // 前史：160 带宽饱和杀全链 261107/261108 双实证）
-        {"bgLight", 30.0, 0.0, 100.0},        // N10 B 补光（默认档3≈30——boot 后由梯覆写；261107 用户改档30→6）
+        {"bgLight", 30.0, 0.0, 100.0},        // N10 B 补光（构造期占位——open 后由亮度梯当前档覆写）
         {"laserLevel", 47.0, 0.0, 100.0},     // N10 L 激光强度（≈档30 中位均分值——boot 后由梯覆写）
     };
 }
@@ -152,9 +152,10 @@ DeviceManager::DeviceManager(DeviceConfig cfg, GateQuery gate, infra::EventBus* 
     // 261004 曝光档值表化（camera.json brightnessLadder.exposureMs 20 元数组）：
     // 梯表整体换＋账本钳制域取表内最小值（非法表回退内置均匀 0.5~5——函数自防）
     ladder_.setSteps(builtinBrightnessLadder20(brightnessExposureMs, brightnessLaserLevel, brightnessBgLight));
-    // 261107 用户改默认档 10→6（下午环境光下 10 过曝；原 10 匹配标定采集条件）
-    ladder_.setIndex(3);
-    ladderIndexSnap_.store(3, std::memory_order_relaxed);   // 构造期即同步（UI 构建时能读到正确档号）
+    // 初始亮度档取 kDefaultBrightnessLadder（头文件常量）；仅账本无档号时生效——有账本则
+    // 「重启保工作档」，见 open 的 bootstrap 段（261205：档位改为设置，主程序扫描预设已撤）
+    ladder_.setIndex(kDefaultBrightnessLadder);
+    ladderIndexSnap_.store(kDefaultBrightnessLadder, std::memory_order_relaxed);   // 构造期即同步（UI 构建时能读到正确档号）
     double tblMin = 0.5;
     if (brightnessExposureMs.size() == 20)
         tblMin = *std::min_element(brightnessExposureMs.begin(),

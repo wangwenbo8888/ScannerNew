@@ -199,10 +199,9 @@ protected:
     std::vector<cv::Point3f> m_laserBasePts;
     bool m_laserSessionLatched = false;
     size_t m_laserDispPts = 0;          // 261018 增量帽锚：当前显示激光点数（全量路径重置）
-    void applyMarkerPreset();                 // 标点扫描推荐预设（261002 P-5：档10
-                                              //   B=40 成功基线；续采不套用）
-    void applyMeshPreset();                   // 面片扫描推荐预设（261002 P-5：档10
-                                              //   {3ms,40,10} 梯上精确点）
+    // 261205：原 applyMarkerPreset()/applyMeshPreset()（新启会话强制套推荐亮度档）已删——
+    //   亮度档走账本（设置），扫描沿用当前档；首次无账本的初始档见
+    //   DeviceManager::kDefaultBrightnessLadder
 
     OSGWidget *m_3dView;
     QWidget *m_3dViewArea;

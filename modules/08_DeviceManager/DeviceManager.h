@@ -183,6 +183,13 @@ public:
         return lastCaptureMode_.load(std::memory_order_relaxed);   // 原子——任意线程可读，
     }                                                               // app 帧回调随帧透传给 07）
     MenuState menuState() const;                // 菜单账本快照（UI 常显）
+    /// 亮度梯初始档——仅在账本无档号时作构造缺省（首次运行）。档位本身是【设置】：账本
+    /// config/device_params.txt 的 brightLadder（界面/按键调一次即记住），启动与每次扫描会话
+    /// 都沿用账本档位（261205 用户定「变成设置」：主程序新启会话强制套推荐档的预设已撤）。
+    /// 历史：261003 定版 10（匹配标定采集条件）→ 261107 改 3（下午环境光下 10 过曝）
+    /// → 261205 上午现场改 7 → 当日退回 3（7 档＝曝光 1.4ms/激光 38/补光 13 对白色亮面
+    /// 近距物体过曝：左相机 35% 像素饱和、激光线与标志点均提不出，现场裁定「退回 3」）。
+    static constexpr int kDefaultBrightnessLadder = 3;
     int presetLadderIndex() const { return ladderIndexSnap_.load(std::memory_order_relaxed); }
     int presetLadderSize() const { return ladderSizeSnap_.load(std::memory_order_relaxed); }
     /// 261002 档位四快照（UI 档位面板读——显示远近/体素密度/景深；快照随

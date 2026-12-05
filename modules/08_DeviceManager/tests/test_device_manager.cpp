@@ -412,7 +412,7 @@ TEST(DeviceManager, T6_MenuTraversalFourKeysThreeGestures) {
     kit.shortPress('R');                                       // 显示远近档 1→2（p1=112；参数不动）
     kit.doublePress('L');                                      // 对象回亮度
     EXPECT_EQ(st().adjustCtx, MenuState::AdjustCtx::Brightness);
-    // 均分梯默认档10起步——先回档1再测步进（261003 均分版）
+    // 均分梯从默认档起步（DeviceManager::kDefaultBrightnessLadder）——先回档1再测步进（261003 均分版）
     dm.setBrightnessLadderIndex(1);
     dm.logicTick(); dm.logicTick();
     kit.shortPress('R');                                       // 亮度档 1→2：三参＝档2 均分值
@@ -1108,7 +1108,7 @@ TEST(DeviceManager, T23_KeyStateGateInjection) {
     dm.logicTick(); dm.logicTick();
     EXPECT_EQ(dm.captureMode(), Scanner::ScanMode::MarkerPlusLaser);   // 模式未切
     EXPECT_EQ(dm.menuState().layer, 1);                               // 未进菜单
-    EXPECT_EQ(dm.presetLadderIndex(), 3);                             // 档位未动（261107 起默认档 3）
+    EXPECT_EQ(dm.presetLadderIndex(), DeviceManager::kDefaultBrightnessLadder);   // 档位未动（默认档常量）
     EXPECT_EQ(rec.userParam(114), 0);                                 // 景深事件未发
 
     // 逃生类（261004 暂时停用）：M/H、U/H 手势丢弃留痕——无动作无崩溃
@@ -1183,7 +1183,7 @@ TEST(DeviceManager, T19_PresetLadderAdjust) {
     mock.dm = &dm;
     ASSERT_TRUE(dm.open().success);
     dm.setScanReady(true);   // 261004 矩阵对齐：主层按键（启停/调节/切模式）测试布防就绪凭据
-    dm.setBrightnessLadderIndex(1);              // 均分梯默认档10——T19 从档1 测步进
+    dm.setBrightnessLadderIndex(1);              // 均分梯（默认档见常量）——T19 从档1 测步进
     dm.logicTick(); dm.logicTick();
 
     auto expectParams = [&](double exp, double laser, double bg) {
@@ -1292,10 +1292,11 @@ TEST(DeviceManager, T21_ParamPersistDebounceAndBoot) {
         EXPECT_EQ(saved.find("exposure="), std::string::npos);
         EXPECT_EQ(saved.find("laserLevel="), std::string::npos);
         EXPECT_EQ(saved.find("bgLight="), std::string::npos);
-        EXPECT_NE(saved.find("brightLadder=3"), std::string::npos);    // 默认档 3 入档（261107 起默认档 3）
+        EXPECT_NE(saved.find("brightLadder=" + std::to_string(DeviceManager::kDefaultBrightnessLadder)),
+                  std::string::npos);                  // 默认档入档（值见 DeviceManager::kDefaultBrightnessLadder）
 
         dm.setBrightnessLadderIndex(12);                // 换档（事务提交后档号入档；
-        dm.logicTick(); dm.logicTick();                 //   默认档 3——须换不同档才是真变更）
+        dm.logicTick(); dm.logicTick();                 //   目标档≠默认档——才是真变更）
         sleepMs(2100);
         dm.close();                                     // close 兜底（无条件冲）
         EXPECT_EQ(saveCalls, 2);
@@ -1383,14 +1384,13 @@ TEST(DeviceManager, T24_LadderTxnCommitRollbackLastWins) {
 
         const int64_t evt111_0 = rec.userParam(111);
         const int64_t evt120_0 = rec.userParam(120);
-        dm.setBrightnessLadderIndex(12);                // 事务开表 → 曝光段即败（默认 3，换 12 真变更）
+        dm.setBrightnessLadderIndex(12);                // 事务开表 → 曝光段即败（12≠默认档，真变更）
         dm.logicTick(); dm.logicTick();
-        EXPECT_EQ(dm.presetLadderIndex(), 3);           // 档号从未移动＝天然回弹
-                                                            //（261107 起默认档 3）
+        EXPECT_EQ(dm.presetLadderIndex(), DeviceManager::kDefaultBrightnessLadder);   // 档号从未移动＝天然回弹
         EXPECT_EQ(rec.userParam(111), evt111_0);        // 无 111（未提交）
         EXPECT_EQ(rec.userParam(120), evt120_0 + 1);    // 120 拒因恰一条
-        EXPECT_NEAR(dm.getParam("exposure").value,      // 参数账保旧值（默认档 3 投影）
-                    PresetLadder::builtinLadder()[2].exposureMs, 1e-9);
+        EXPECT_NEAR(dm.getParam("exposure").value,      // 参数账保旧值（默认档投影）
+                    PresetLadder::builtinLadder()[DeviceManager::kDefaultBrightnessLadder - 1].exposureMs, 1e-9);
     }
 }
 
