@@ -163,3 +163,177 @@ TEST(CloudWarehouse, ExportEmptyOk) {
     fs::remove(ply);
     fs::remove(json);
 }
+
+// ============================================================================
+// 261205 编辑删除落库（人工裁定：扫描中途删除操作一结束即真删——之后继续扫描或直接
+// 做全局优化，导出都不得再含被删点）。契约见 PointCloudBuffer.h syncEditExclusions
+// ============================================================================
+namespace {
+
+std::vector<float> xyzOf(std::initializer_list<cv::Point3f> pts) {
+    std::vector<float> v;
+    for (const auto& p : pts) { v.push_back(p.x); v.push_back(p.y); v.push_back(p.z); }
+    return v;
+}
+
+std::vector<cv::Point3f> snapshotPoints(const PointCloudBuffer& buf) {
+    uint64_t v = 0;
+    std::vector<cv::Point3f> pts;
+    std::vector<cv::Vec3b> cols;
+    buf.getSnapshot(v, pts, cols);
+    return pts;
+}
+
+bool hasPoint(const std::vector<cv::Point3f>& pts, const cv::Point3f& p) {
+    for (const auto& q : pts)
+        if (cv::norm(q - p) < 1e-3f) return true;
+    return false;
+}
+
+const cv::Point3f kA(0.f, 0.f, 0.f);
+const cv::Point3f kB(10.f, 0.f, 0.f);
+const cv::Point3f kC(20.f, 0.f, 0.f);
+const cv::Point3f kD(30.f, 0.f, 0.f);
+const cv::Point3f kE(40.f, 0.f, 0.f);
+constexpr float kTol = 0.5f;
+
+} // namespace
+
+// —— 7. 同步已删位置：仓库内对应的点被移出，其余保留 ——
+TEST(CloudWarehouse, EditExclusionRemovesDeletedPoints) {
+    PointCloudBuffer buf;
+    buf.pushSessionCloud(xyzOf({kA, kB, kC}));
+    ASSERT_EQ(buf.getTotalPointCount(), 3);
+    EXPECT_EQ(buf.syncEditExclusions({kB}, kTol), 1u);
+    EXPECT_EQ(buf.getTotalPointCount(), 2);
+    const auto pts = snapshotPoints(buf);
+    EXPECT_FALSE(hasPoint(pts, kB));
+    EXPECT_TRUE(hasPoint(pts, kA));
+    EXPECT_TRUE(hasPoint(pts, kC));
+}
+
+// —— 8. 之后的全量/增量推送都自动滤掉已删位置（继续扫描不会把被删点带回） ——
+TEST(CloudWarehouse, EditExclusionSurvivesLaterPushes) {
+    PointCloudBuffer buf;
+    buf.pushSessionCloud(xyzOf({kA, kB, kC}));
+    ASSERT_EQ(buf.syncEditExclusions({kB}, kTol), 1u);
+    buf.pushSessionCloud(xyzOf({kA, kB, kC, kD}));     // 全量推送（融合云仍含被删点）
+    EXPECT_EQ(buf.getTotalPointCount(), 3);
+    buf.appendSessionCloud(xyzOf({kB, kE}));           // 增量推送
+    EXPECT_EQ(buf.getTotalPointCount(), 4);
+    const auto pts = snapshotPoints(buf);
+    EXPECT_FALSE(hasPoint(pts, kB));
+    EXPECT_TRUE(hasPoint(pts, kD));
+    EXPECT_TRUE(hasPoint(pts, kE));
+}
+
+// —— 9. 撤销（已删位置集清空）：暂存点放回 ——
+TEST(CloudWarehouse, EditExclusionUndoRestoresPoints) {
+    PointCloudBuffer buf;
+    buf.pushSessionCloud(xyzOf({kA, kB, kC}));
+    ASSERT_EQ(buf.syncEditExclusions({kB}, kTol), 1u);
+    EXPECT_EQ(buf.syncEditExclusions({}, kTol), 0u);
+    EXPECT_EQ(buf.getTotalPointCount(), 3);
+    EXPECT_TRUE(hasPoint(snapshotPoints(buf), kB));
+}
+
+// —— 10. 部分撤销：只放回不再被删的，仍在集合里的继续排除 ——
+TEST(CloudWarehouse, EditExclusionPartialUndoRestoresOnlyReleased) {
+    PointCloudBuffer buf;
+    buf.pushSessionCloud(xyzOf({kA, kB, kC}));
+    ASSERT_EQ(buf.syncEditExclusions({kB, kC}, kTol), 2u);
+    buf.syncEditExclusions({kC}, kTol);
+    EXPECT_EQ(buf.getTotalPointCount(), 2);
+    const auto pts = snapshotPoints(buf);
+    EXPECT_TRUE(hasPoint(pts, kB));
+    EXPECT_FALSE(hasPoint(pts, kC));
+}
+
+// —— 11. 容差：0.5mm 内的算被删，0.6mm 的保留 ——
+TEST(CloudWarehouse, EditExclusionToleranceIsHalfMm) {
+    PointCloudBuffer buf;
+    const cv::Point3f near(10.4f, 0.f, 0.f), far(10.6f, 0.f, 0.f);
+    buf.pushSessionCloud(xyzOf({kA, kB, near, far}));
+    EXPECT_EQ(buf.syncEditExclusions({kB}, kTol), 2u);   // kB 与 near(0.4mm)
+    const auto pts = snapshotPoints(buf);
+    EXPECT_FALSE(hasPoint(pts, near));
+    EXPECT_TRUE(hasPoint(pts, far));
+}
+
+// —— 12. 跨格界的容差命中（负坐标、格界两侧）——查询只查本格，靠邻格登记 ——
+TEST(CloudWarehouse, EditExclusionHitsAcrossCellBoundary) {
+    PointCloudBuffer buf;
+    const cv::Point3f p1(-0.3f, 1.9f, -2.2f), p2(0.2f, 2.1f, -1.9f);   // 相距 0.62mm
+    const cv::Point3f q1(-0.1f, 2.0f, -2.0f), q2(0.1f, 2.3f, -1.8f);    // q1 离 p1 0.30mm；q2 离 p1 0.69mm
+    buf.pushSessionCloud(xyzOf({p1, p2, q1, q2}));
+    EXPECT_EQ(buf.syncEditExclusions({p1}, kTol), 2u);   // p1 与 q1
+    const auto pts = snapshotPoints(buf);
+    EXPECT_FALSE(hasPoint(pts, q1));
+    EXPECT_TRUE(hasPoint(pts, p2));
+    EXPECT_TRUE(hasPoint(pts, q2));
+}
+
+// —— 13. 新会话清空记忆：重扫到的被删位置可正常入仓 ——
+TEST(CloudWarehouse, EditExclusionResetsOnNewSession) {
+    PointCloudBuffer buf;
+    buf.pushSessionCloud(xyzOf({kA, kB, kC}));
+    ASSERT_EQ(buf.syncEditExclusions({kB}, kTol), 1u);
+    buf.beginCloudSession();                              // 基线 {A,C}
+    buf.pushSessionCloud(xyzOf({kA, kB}));
+    EXPECT_EQ(buf.getTotalPointCount(), 4);
+    EXPECT_TRUE(hasPoint(snapshotPoints(buf), kB));
+}
+
+// —— 14. 基线里的点被删：基线计数随之减，后续全量推送不误伤 ——
+TEST(CloudWarehouse, EditExclusionShrinksBaselineCount) {
+    PointCloudBuffer buf;
+    buf.pushSessionCloud(xyzOf({kA, kB}));
+    buf.beginCloudSession();                              // 基线 {A,B}
+    buf.pushSessionCloud(xyzOf({kC}));
+    ASSERT_EQ(buf.syncEditExclusions({kA}, kTol), 1u);
+    EXPECT_EQ(buf.cloudBaselineCount(), 1u);
+    buf.pushSessionCloud(xyzOf({kC, kD}));               // 截回基线（B）再写会话层
+    EXPECT_EQ(buf.getTotalPointCount(), 3);
+    const auto pts = snapshotPoints(buf);
+    EXPECT_FALSE(hasPoint(pts, kA));
+    EXPECT_TRUE(hasPoint(pts, kB));
+    EXPECT_TRUE(hasPoint(pts, kC));
+    EXPECT_TRUE(hasPoint(pts, kD));
+}
+
+// —— 15. 会话法线随点同步剔除，保持逐点对齐 ——
+TEST(CloudWarehouse, EditExclusionKeepsSessionNormalsAligned) {
+    PointCloudBuffer buf;
+    buf.pushSessionCloud(xyzOf({kA, kB, kC}));
+    buf.setSessionCloudNormals({1.f, 0.f, 0.f, 0.f, 1.f, 0.f, 0.f, 0.f, 1.f});   // A:+x B:+y C:+z
+    ASSERT_EQ(buf.syncEditExclusions({kB}, kTol), 1u);
+    std::vector<float> n;
+    ASSERT_TRUE(buf.snapshotSessionNormals(n));
+    ASSERT_EQ(n.size(), 6u);
+    EXPECT_FLOAT_EQ(n[0], 1.f);   // A 的法线
+    EXPECT_FLOAT_EQ(n[5], 1.f);   // C 的法线
+}
+
+// —— 16. 导出口径＝仓库口径：导出文件里没有已删点 ——
+TEST(CloudWarehouse, EditExclusionExportMatchesWarehouse) {
+    PointCloudBuffer buf;
+    buf.pushSessionCloud(xyzOf({kA, kB, kC}));
+    ASSERT_EQ(buf.syncEditExclusions({kB}, kTol), 1u);
+    auto path = tempFile("jmw_cloud_warehouse_edit.ply").string();
+    ASSERT_TRUE(buf.exportCloud(path));
+    std::vector<cv::Point3f> out;
+    ASSERT_TRUE(fio::importPLY(path, out));
+    EXPECT_EQ(out.size(), 2u);
+    EXPECT_FALSE(hasPoint(out, kB));
+    fs::remove(path);
+}
+
+// —— 17. 重复同步同一集合：幂等（不重复移出、不丢点） ——
+TEST(CloudWarehouse, EditExclusionResyncIsIdempotent) {
+    PointCloudBuffer buf;
+    buf.pushSessionCloud(xyzOf({kA, kB, kC}));
+    ASSERT_EQ(buf.syncEditExclusions({kB}, kTol), 1u);
+    EXPECT_EQ(buf.syncEditExclusions({kB}, kTol), 0u);
+    EXPECT_EQ(buf.getTotalPointCount(), 2);
+    EXPECT_FALSE(hasPoint(snapshotPoints(buf), kB));
+}

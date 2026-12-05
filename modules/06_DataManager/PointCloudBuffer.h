@@ -11,6 +11,7 @@
 #include <atomic>
 #include <cstdint>
 #include <shared_mutex>
+#include <unordered_map>
 
 namespace Scanner::data {
 
@@ -57,6 +58,15 @@ public:
     /// 快照会话法线（仅基线为空＝全量即会话层时有效；否则 false）
     bool snapshotSessionNormals(std::vector<float>& out) const;
 
+    // —— 261205 编辑删除落库（人工裁定：扫描中途删除操作一结束即真删——之后继续扫描
+    //    或直接做全局优化，导出都不得再含被删点）——
+    /// 让仓库的「已删位置集」＝deletedPositions（三维视图撤销历史里的激光已删位置）：
+    /// 新进集合的位置 → 仓库内 tolMm 内的点移出（暂存备撤销）；已不在集合里的（撤销）
+    /// → 暂存点放回。此后每次 pushSessionCloud/appendSessionCloud 自动滤掉已删位置附近的
+    /// 新点（五链融合云不做物理移除，全量推送会把被删点带回）。beginCloudSession()/
+    /// clear() 清空记忆（新会话重扫的区域可正常入仓）。返回本次移出的点数；写锁内完成。
+    size_t syncEditExclusions(const std::vector<cv::Point3f>& deletedPositions, float tolMm);
+
     // 人工按需导出（02-D5 唯一出口）：锁内拷贝后走 fileio，扩展名分派 ply/pcd/xyz
     // markers 导出 globalId 不落盘（标志点格式只有坐标），续扫基准走内存通道
     bool exportCloud(const std::string& path);
@@ -71,6 +81,20 @@ private:
     size_t cloudBaseCount_ = 0;   // 会话基线前缀长（beginCloudSession 折叠；
                                   // pushSessionCloud 覆写其后＝会话层）
     std::vector<float> sessionNormals_;   // 261121 会话法线（可选；基线为空时有效）
+    // 261205 编辑删除：已删位置粗格哈希（2mm 格；查询只查本格一次——位置离格界 ≤容差
+    // 时同时登记进邻格）＋被移出点暂存（撤销放回）。均受 rwlock_ 保护
+    std::unordered_map<int64_t, std::vector<cv::Point3f>> editExclBuckets_;
+    float editExclTol2_ = 0.25f;
+    struct EditQuarantine {
+        cv::Point3f pos;
+        cv::Vec3b color;
+        cv::Vec3f nrm;
+        bool hasColor = false;
+        bool hasNrm = false;
+    };
+    std::vector<EditQuarantine> editQuarantine_;
+    void rebuildEditExclusion(const std::vector<cv::Point3f>& positions, float tolMm);   // 调用方持写锁
+    bool isEditExcluded(const cv::Point3f& p) const;                                     // 调用方持锁
 
     mutable std::shared_mutex markerRwlock_;
     std::vector<MarkerRecord> markers_;
