@@ -31,6 +31,8 @@
 
 ## 4. 日志
 
+- 261205｜`OSGWidget::forgetDeleteHistory()`（人工裁定：关闭会话＝激光删除定案）：清空激光删除撤销历史 `m_deleteHistory` 与待物理化下标账本 `m_pendingCloudDel`（软删计数归零；标志点账本不动）——被删点已在 06 仓库真删（app 同步），会话结束后 3D 由仓库快照重载；旧下标若带进新会话会按「全局点下标」误隐藏新会话的点。app 在关闭会话的 materializeEdits 里调用｜验证：纯清账方法无单测；构建绿；真机待人工｜人工触发·AI 实施｜规范 §2.3
+- 261205｜激光点头灯着色（视线法线——人工定义法线＝激光点与左相机光心连线）：方块点顶点着色器加 `aNrm`（通用属性 9）与 `uShadeMode`/`uShadeAmb`，眼空间 `shade=amb+(1−amb)·|n·v|`（零长法线=未知不着色；仓库快照/导入云不挂 uShadeMode＝不着色——OSG 对当前几何未用的顶点属性惰性禁用，`Geometry.cpp` lazyDisablingOfVertexAttributes，拿常量 (0,0,0)）；`LaserChunk` 加 `normals`（`Vec3sArray` 归一化短整型 24B/点；`VertexArrayState` 按 `array->getNormalize()` 传 glVertexAttribPointer）；`loadLaserPoints`/`appendLaserPoints` 加可空 normals 参数（重灌/追加同写，缺省 nullptr＝原行为）。开关：env `JMW_LASER_SHADE=0` 或运行目录空文件 `config/laser_shade_off.flag`｜验证：独立离屏工具（`%TEMP%\opencode\osg_shade_test`，同源着色器＋同绑定方式，pbuffer 读像素）NVIDIA GL4.6 PASS——朝相机点原色、垂直点 shade 0.457 与公式逐值一致、未知法线不着色、关闭模式全原色、glError=0；构建绿；真机目视待人工｜人工触发·AI 实施｜规范 §2.3
 - 261103｜激光点云分块几何落地（64K 点/块，追加只重传当前块；两轮审查＋dirtyBound 收尾）——显示刷新结构性瓶颈根治，30Hz 定档达成｜人工触发｜规范 §2.3
 
 - 261102｜现状改目标达成对照制（对象级细节精简，证据留真名）｜规范 §2.3

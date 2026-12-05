@@ -7,6 +7,8 @@
 #include <atomic>
 #include <cmath>
 #include <unordered_set>  // 261018 圈选删除去重（软删计数口径）
+#include <cstdlib>        // 261205 getenv（JMW_LASER_SHADE 头灯着色开关）
+#include <filesystem>      // 261205 config/laser_shade_off.flag（现场免环境变量开关）
 
 #include <spdlog/spdlog.h>
 #include "jmw_logging.h"
@@ -378,6 +380,12 @@ const char* kSquarePointVs =
     "uniform float uPixPerMm;\n"
     "uniform vec3 uCamRight;\n"
     "uniform vec3 uCamUp;\n"
+    // 261205 头灯着色（视线法线）：uShadeMode 0=不着色（缺省——仓库快照/导入云
+    // 不挂此 uniform）、1=按「法线·视线」算明暗；uShadeAmb=环境光下限（明暗 amb..1）；
+    // aNrm=逐点法线（通用属性 9；未启用/零长=(0,0,0)＝未知→该点不着色）
+    "uniform float uShadeMode;\n"
+    "uniform float uShadeAmb;\n"
+    "attribute vec3 aNrm;\n"
     "attribute vec2 aCorner;\n"
     "varying vec2 vCorner;\n"
     "void main() {\n"
@@ -391,7 +399,19 @@ const char* kSquarePointVs =
     "  world.xyz += (uCamRight * aCorner.x + uCamUp * aCorner.y) * halfW;\n"
     "  vCorner = aCorner;\n"
     "  gl_Position = gl_ProjectionMatrix * gl_ModelViewMatrix * world;\n"
-    "  gl_FrontColor = gl_Color;\n"
+    // 261205 头灯着色：眼空间法线 nE 与视线（眼→点）夹角——正对亮、斜视渐暗
+    //（取 abs：法线朝向无关）。mv0=扩边前的点心眼空间坐标
+    "  float shade = 1.0;\n"
+    "  if (uShadeMode > 0.5) {\n"
+    "    vec3 nE = gl_NormalMatrix * aNrm;\n"
+    "    float l2 = dot(nE, nE);\n"
+    "    float vl = length(mv0.xyz);\n"
+    "    if (l2 > 1e-6 && vl > 1e-3) {\n"
+    "      float ndv = abs(dot(nE, mv0.xyz)) / (sqrt(l2) * vl);\n"
+    "      shade = uShadeAmb + (1.0 - uShadeAmb) * ndv;\n"
+    "    }\n"
+    "  }\n"
+    "  gl_FrontColor = vec4(gl_Color.rgb * shade, gl_Color.a);\n"
     "}\n";
 // 261017 方块点软边抗锯齿（片元）：角空间距边做 smoothstep 渐隐——MSAA 对该
 // 路径无效（实测硬边锯齿），软边带=25% 半宽（5px 方块≈0.6px/24px≈3px 渐隐），
@@ -419,6 +439,7 @@ void OSGWidget::applySquarePointState(osg::StateSet* ss, osg::Node* cbHost)
     if (!m_sqProg) {
         m_sqProg = new osg::Program;
         m_sqProg->addBindAttribLocation("aCorner", 8);
+        m_sqProg->addBindAttribLocation("aNrm", 9);   // 261205 逐点法线（激光块绑定；其它几何不绑→常量 0）
         osg::ref_ptr<osg::Shader> vs = new osg::Shader(osg::Shader::VERTEX, kSquarePointVs);
         osg::ref_ptr<osg::Shader> fs = new osg::Shader(osg::Shader::FRAGMENT, kSquarePointFs);
         m_sqProg->addShader(vs.get());
@@ -2287,6 +2308,16 @@ void OSGWidget::undoDelete()
     purge(m_pendingMarkerDel, undoMarkerIdx);
     purge(m_pendingCloudDel, undoCloudIdx);
 }
+
+// 261205 关闭会话＝激光删除定案：清空激光撤销历史与待物理化下标账本（标志点账本
+// m_pendingMarkerDel 不在此清——标志点删除的物理化在五链里另有缺口，未动）
+void OSGWidget::forgetDeleteHistory() {
+    JMW_LOG_INFO("03-OSGWidget", "[OSGWidget] forgetDeleteHistory: 清空激光删除撤销历史 {} 条／待物理化下标 {} 个（关闭会话＝删除定案）",
+                 m_deleteHistory.size(), m_pendingCloudDel.size());
+    m_deleteHistory.clear();
+    m_pendingCloudDel.clear();
+    m_laserSoftDeleted = 0;
+}
 // ---- 圈选命中收集（高亮/删除共用；含栏3 对象类型过滤与视图向深度）----
 void OSGWidget::createCenterOverlay()
 {
@@ -2874,6 +2905,43 @@ void OSGWidget::setLaserPointWorldSize(float worldMm)
         worldMm, worldMm > 0.0f ? 12.0 * std::sqrt(static_cast<double>(worldMm)) * 1900.0 / 800.0 : 4.0);
 }
 
+namespace {
+
+// 261205 头灯着色开关（缺省开）：env JMW_LASER_SHADE=0 或运行目录存在空文件
+// config/laser_shade_off.flag 即关——07 侧同名开关同时停发法线
+bool osgLaserShadeOn() {
+    static const bool on = [] {
+        if (const char* e = std::getenv("JMW_LASER_SHADE"); e != nullptr && e[0] == '0') return false;
+        std::error_code ec;
+        return !std::filesystem::exists(std::filesystem::path("config") / "laser_shade_off.flag", ec);
+    }();
+    return on;
+}
+constexpr float kOsgLaserShadeAmb = 0.35f;   // 环境光下限：明暗范围 35%~100%
+
+// 点法线（单位向量，与点等长）→ 归一化短整型（aNrm）。越界/零长/非有限→(0,0,0)
+//（着色器判为未知→该点不着色）
+osg::Vec3s osgPackLaserNormal(const std::vector<osg::Vec3>* normals, size_t i) {
+    if (normals == nullptr || i >= normals->size()) return osg::Vec3s(0, 0, 0);
+    const osg::Vec3& n = (*normals)[i];
+    const float l = n.length();
+    if (!std::isfinite(l) || l < 1e-6f) return osg::Vec3s(0, 0, 0);
+    auto q = [l](float v) {
+        const float t = v / l * 32767.0f;
+        return static_cast<short>(t > 32767.0f ? 32767 : (t < -32767.0f ? -32767 : t));
+    };
+    return osg::Vec3s(q(n.x()), q(n.y()), q(n.z()));
+}
+
+// 激光块的法线属性绑定（aNrm＝通用属性 9，与 applySquarePointState 的
+// addBindAttribLocation 同值；BIND_PER_VERTEX）
+void osgBindLaserNormals(osg::Geometry* geom, osg::Vec3sArray* normals) {
+    geom->setVertexAttribArray(9, normals);
+    geom->setVertexAttribBinding(9, osg::Geometry::BIND_PER_VERTEX);
+}
+
+} // namespace
+
 // ============================================================================
 // 261103 激光分块几何辅助：块创建/归属/基址/重灌/块尾补点
 // ============================================================================
@@ -2887,16 +2955,22 @@ OSGWidget::LaserChunk OSGWidget::laserNewChunk()
     ch.coords = new osg::Vec3Array;
     ch.corners = new osg::Vec2Array;
     ch.colors = new osg::Vec4ubArray;
+    // 261205 逐点法线：归一化短整型（VertexArrayState 按 array->getNormalize() 传
+    // glVertexAttribPointer——着色器 aNrm 直接得 [-1,1]）
+    ch.normals = new osg::Vec3sArray;
+    ch.normals->setNormalize(true);
     // 容量一次到位：后续 resize 只到已填数×4（OSG 按数组**当前长度**上传
     // VBO——块半满只传半块；容量内增长零再分配）
     ch.coords->reserve(kLaserChunkPts * 4);
     ch.corners->reserve(kLaserChunkPts * 4);
     ch.colors->reserve(kLaserChunkPts * 4);
+    ch.normals->reserve(kLaserChunkPts * 4);
     ch.geom->setVertexArray(ch.coords.get());
     // aCorner 绑定 8（与 applySquarePointState 的 addBindAttribLocation 同值）
     // ＋BIND_PER_VERTEX——缺角属性绑定＝4 顶点重合零面积（激光不显示旧根因）
     ch.geom->setVertexAttribArray(8, ch.corners.get());
     ch.geom->setVertexAttribBinding(8, osg::Geometry::BIND_PER_VERTEX);
+    osgBindLaserNormals(ch.geom.get(), ch.normals.get());   // 261205 aNrm＝9
     ch.geom->setColorArray(ch.colors.get(), osg::Array::BIND_PER_VERTEX);
     ch.geom->addPrimitiveSet(new osg::DrawArrays(osg::DrawArrays::QUADS, 0, 0));
     m_laserGeode->addDrawable(ch.geom.get());
@@ -2930,7 +3004,8 @@ size_t OSGWidget::laserChunkBase(const LaserChunk* target) const
 // 全量按块重灌（loadLaserPoints 主体）：块对象**复用不销毁**（撤销账本持块
 // 几何裸指针，销毁＝悬垂）；点数缩小时多余块清零保留（count=0 不画），再
 // 增长时原对象续用。重灌按满块顺序打包——除尾块外恒满，全局点序与融合云一致
-void OSGWidget::laserRebuildChunks(const std::vector<osg::Vec3>& laser)
+void OSGWidget::laserRebuildChunks(const std::vector<osg::Vec3>& laser,
+                                   const std::vector<osg::Vec3>* normals)
 {
     const size_t n = laser.size();
     const size_t nChunks = (n + kLaserChunkPts - 1) / kLaserChunkPts;
@@ -2949,22 +3024,27 @@ void OSGWidget::laserRebuildChunks(const std::vector<osg::Vec3>& laser)
         ch.coords->resize(cnt * 4);
         ch.corners->resize(cnt * 4);
         ch.colors->assign(cnt * 4, kLaserColor);   // 默认＝导入点云色（LeadScan 浅蓝）
+        ch.normals->assign(cnt * 4, osg::Vec3s(0, 0, 0));   // 261205 法线（与 coords 等长）
         for (size_t i = 0; i < cnt; ++i) {
             const auto& p = laser[base + i];
+            const osg::Vec3s nn = osgPackLaserNormal(normals, base + i);
             for (int c = 0; c < 4; ++c) {
                 (*ch.coords)[i * 4 + c] = p;
                 (*ch.corners)[i * 4 + c] = kQuadCorner[c];
+                (*ch.normals)[i * 4 + c] = nn;
             }
         }
         // 重灌后块内三数组即权威（编辑链曾以副本替换绑定——统一重拴成员数组）
         ch.geom->setVertexArray(ch.coords.get());
         ch.geom->setVertexAttribArray(8, ch.corners.get());
         ch.geom->setVertexAttribBinding(8, osg::Geometry::BIND_PER_VERTEX);
+        osgBindLaserNormals(ch.geom.get(), ch.normals.get());
         ch.geom->setColorArray(ch.colors.get(), osg::Array::BIND_PER_VERTEX);
         // 260915：同指针 setVertexArray 早退不重传 VBO——原地改必须显式 dirty
         ch.coords->dirty();
         ch.corners->dirty();
         ch.colors->dirty();
+        ch.normals->dirty();
         // 261103 质量审查建议 1/2：包围盒随重灌刷新＋DrawArrays 原地改 count
         ch.geom->dirtyBound();
         if (auto* da = dynamic_cast<osg::DrawArrays*>(ch.geom->getPrimitiveSet(0)))
@@ -2990,7 +3070,7 @@ void OSGWidget::laserRebuildChunks(const std::vector<osg::Vec3>& laser)
 // 块尾补点（追加路径主体）：resize 到已填数×4 后写值并 dirty——只标脏本块，
 // OSG 仅重传本块 VBO（分块根治整幅重传的关键路径）
 void OSGWidget::laserAppendRange(LaserChunk& ch, const std::vector<osg::Vec3>& add,
-                                 size_t from, size_t cnt)
+                                 const std::vector<osg::Vec3>* normals, size_t from, size_t cnt)
 {
     static const osg::Vec2 kQ[4] = {osg::Vec2(-1.f, -1.f), osg::Vec2(1.f, -1.f),
                                     osg::Vec2(1.f, 1.f), osg::Vec2(-1.f, 1.f)};
@@ -2999,18 +3079,22 @@ void OSGWidget::laserAppendRange(LaserChunk& ch, const std::vector<osg::Vec3>& a
     ch.coords->resize(v0 + cnt * 4);
     ch.corners->resize(v0 + cnt * 4);
     ch.colors->resize(v0 + cnt * 4, kLaserColor);
+    ch.normals->resize(v0 + cnt * 4);   // 261205（零填充=(0,0,0)，下方逐点覆写）
     for (size_t i = 0; i < cnt; ++i) {
         const auto& p = add[from + i];
+        const osg::Vec3s nn = osgPackLaserNormal(normals, from + i);   // 261205 视线法线
         for (int c = 0; c < 4; ++c) {
             (*ch.coords)[v0 + i * 4 + c] = p;
             (*ch.corners)[v0 + i * 4 + c] = kQ[c];
             (*ch.colors)[v0 + i * 4 + c] = kLaserColor;
+            (*ch.normals)[v0 + i * 4 + c] = nn;
         }
     }
     ch.pts += cnt;
     ch.coords->dirty();
     ch.corners->dirty();
     ch.colors->dirty();
+    ch.normals->dirty();
     // 261103 质量审查建议 1/2：包围盒随追加刷新（防扫描移区后新点被视锥剔除
     // 藏掉）＋DrawArrays 原地改 count（免每追加一次小对象分配）
     ch.geom->dirtyBound();
@@ -3026,10 +3110,11 @@ void OSGWidget::laserAppendRange(LaserChunk& ch, const std::vector<osg::Vec3>& a
 // 重传量从整幅（200 万点≈192MB/次）降到单块（≈6.3MB）。老段坐标/角/色
 // 零重建（消费线程增量推送「只渲染增加的点」口径不变；UI 线程百万级重建
 // 循环与整幅 VBO 重传全免）。显示总点数由 MainWindow 帽控
-void OSGWidget::appendLaserPoints(const std::vector<osg::Vec3>& add) {
+void OSGWidget::appendLaserPoints(const std::vector<osg::Vec3>& add,
+                                  const std::vector<osg::Vec3>* normals) {
     if (add.empty()) return;
     if (!m_laserRoot || m_laserRoot->getNumParents() == 0 || m_laserChunks.empty()) {
-        loadLaserPoints(add);   // 未建几何＝首推，走全量路径
+        loadLaserPoints(add, normals);   // 未建几何＝首推，走全量路径
         return;
     }
     m_laserRoot->setNodeMask(m_laserVisible ? ~0u : 0u);
@@ -3042,12 +3127,13 @@ void OSGWidget::appendLaserPoints(const std::vector<osg::Vec3>& add) {
             continue;
         }
         const size_t take = std::min(kLaserChunkPts - ch.pts, n - done);
-        laserAppendRange(ch, add, done, take);
+        laserAppendRange(ch, add, normals, done, take);
         done += take;
     }
 }
 
-void OSGWidget::loadLaserPoints(const std::vector<osg::Vec3>& laser)
+void OSGWidget::loadLaserPoints(const std::vector<osg::Vec3>& laser,
+                                const std::vector<osg::Vec3>* normals)
 {
     if (laser.empty()) return;
     if (!m_laserRoot || m_laserRoot->getNumParents() == 0) {
@@ -3073,11 +3159,17 @@ void OSGWidget::loadLaserPoints(const std::vector<osg::Vec3>& laser)
         osg::ref_ptr<osg::BlendFunc> lbf = new osg::BlendFunc;
         lbf->setFunction(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
         m_laserRoot->getOrCreateStateSet()->setAttribute(lbf);
+        // 261205 头灯着色（视线法线）：只给激光根挂 uShadeMode（仓库快照/导入云
+        // 不挂＝缺省 0 不着色）；env JMW_LASER_SHADE=0 关
+        m_laserRoot->getOrCreateStateSet()->addUniform(
+            new osg::Uniform("uShadeMode", osgLaserShadeOn() ? 1.0f : 0.0f));
+        m_laserRoot->getOrCreateStateSet()->addUniform(
+            new osg::Uniform("uShadeAmb", kOsgLaserShadeAmb));
     }
     m_laserRoot->setNodeMask(m_laserVisible ? ~0u : 0u);      // 重建后承袭开关
     // 261103 分块重灌：坐标重复 4 份/点＋角属性＋逐顶点色（默认 LeadScan 浅
     // 蓝；待物理化删除点 alpha=0）——重灌细节见 laserRebuildChunks
-    laserRebuildChunks(laser);
+    laserRebuildChunks(laser, normals);
     static std::atomic<uint64_t> s_laserLoadCnt{0};
     if (const auto k = s_laserLoadCnt.fetch_add(1); k % 30 == 0) {
         JMW_LOG_INFO("03-OSGWidget",

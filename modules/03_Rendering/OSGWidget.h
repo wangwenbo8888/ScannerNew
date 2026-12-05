@@ -10,6 +10,7 @@
 #include <osgViewer/GraphicsWindow>
 #include <osgViewer/Viewer>
 #include <osg/Group>
+#include <osg/Array>     // 261205 Vec3sArray（激光法线属性——归一化短整型）
 #include <osgGA/TrackballManipulator>
 
 #include <osg/MatrixTransform>
@@ -60,11 +61,15 @@ public:
     // LeadScan 移植：加载标志点（点精灵版——无法线数据时的回退）
     void loadMarkerPoints(const std::vector<osg::Vec3>& markers,
                           const osg::Vec4& color = osg::Vec4(1.0f, 0.0f, 0.0f, 1.0f));
-    void loadLaserPoints(const std::vector<osg::Vec3>& laser);   // 激光点云（青色小点，host 块直推）
+    /// 261205 normals（可空）：与 laser 等长的单位法线（人工定义＝采集视线），逐点
+    /// 同下标；非空时方块点着色器按「法线·视线」算明暗（头灯）。(0,0,0)=该点未知→不着色
+    void loadLaserPoints(const std::vector<osg::Vec3>& laser,
+                         const std::vector<osg::Vec3>* normals = nullptr);   // 激光点云（青色小点，host 块直推）
     /// 261018 增量追加（用户口径：只渲染增加的点）：几何未建时回退全量路径；
     /// 已建则在尾部补 4 顶点/点（老段零重建——OSG dirty 整幅 VBO 重传仍在，
     /// 但 UI 线程的重建循环/色数组全免）。显示总点数由 MainWindow 帽控
-    void appendLaserPoints(const std::vector<osg::Vec3>& add);
+    void appendLaserPoints(const std::vector<osg::Vec3>& add,
+                           const std::vector<osg::Vec3>* normals = nullptr);
     /// 261018 软删计数：激光显示级已删点数（applyLassoDelete 增/undoDelete 减/
     /// 全量重建清零）——统计栏「删除即变少」口径（仓库真值随物理化对齐）
     size_t laserSoftDeleted() const { return m_laserSoftDeleted; }
@@ -163,6 +168,10 @@ public:
     /// 显示级删除的激光融合云下标（05 P4b 激光侧物理化口）
     std::vector<uint32_t> pendingCloudDeleteIndices() const { return m_pendingCloudDel; }
     void clearPendingCloudDeletes() { m_pendingCloudDel.clear(); }
+    /// 【261205】关闭会话＝激光删除定案（app 在已删位置同步进点云仓库之后调用）：清空
+    /// 激光撤销历史与待物理化下标账本——被删点已在仓库真删，会话结束后 3D 由仓库快照
+    /// 重载；旧账本若带进新会话，其「全局点下标」会按编号误隐藏新会话的点
+    void forgetDeleteHistory();
     void deleteSelectedPoints();
     void undoDelete();
 
@@ -464,6 +473,9 @@ private:
         osg::ref_ptr<osg::Vec3Array> coords;    // 坐标（每点 4 顶点）
         osg::ref_ptr<osg::Vec2Array> corners;   // 方块四角属性（aCorner）
         osg::ref_ptr<osg::Vec4ubArray> colors;  // 逐顶点色（软删 alpha=0）
+        // 261205 逐顶点法线（通用属性 9＝aNrm；归一化短整型→着色器得 [-1,1]；
+        // 与 coords 等长，(0,0,0)=未知不着色）——头灯着色原料
+        osg::ref_ptr<osg::Vec3sArray> normals;
         size_t pts = 0;                         // 块内已填点数（≤kLaserChunkPts）
     };
     static constexpr size_t kLaserChunkPts = 65536;  // 块容量（点）：≈6.3MB/块 VBO
@@ -477,9 +489,11 @@ private:
     LaserChunk* laserChunkOf(osg::Geometry* g);          // 几何→块（非激光块 nullptr）
     const LaserChunk* laserChunkOf(const osg::Geometry* g) const;
     size_t laserChunkBase(const LaserChunk* ch) const;   // 块基址（全局点下标＝Σ前块点数）
-    void laserRebuildChunks(const std::vector<osg::Vec3>& laser);  // 全量按块重灌
+    void laserRebuildChunks(const std::vector<osg::Vec3>& laser,
+                            const std::vector<osg::Vec3>* normals = nullptr);  // 全量按块重灌
     void laserAppendRange(LaserChunk& ch,                // 块尾补点（只标脏本块）
-                          const std::vector<osg::Vec3>& add, size_t from, size_t cnt);
+                          const std::vector<osg::Vec3>& add,
+                          const std::vector<osg::Vec3>* normals, size_t from, size_t cnt);
     float m_laserPointWorldMm = 0.0f;               // 261017 方块点：体素边长 mm
                                                     //   （存原值，0=固定 4px 口径；
                                                     //   屏幕边长=着色器 √档值×12 平方
