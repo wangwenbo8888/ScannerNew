@@ -1372,6 +1372,18 @@ Scanner::Result AppContext::startClientCalibration() {
     cfg.phaseCount = 5;                 // 08 标定灯序五态：补光/左斜/右斜/精细/深孔
     cfg.acceptorNeed = 3;               // 3/5 滑窗截获
     cfg.outDir = "calib_sessions/capture_" + clientCalibStamp();
+    // 【261205 现场指令「标定的图像都保存下来，我好做算法对照」】JMW_CALIB_SAVE_GATE_FRAMES=1 或标志文件
+    // config/client_calib_save_all.flag 存在（工作目录 bin）任一成立即开：整个会话的标记相位帧左右目
+    // 全量落盘（会话目录 gate_ok_/gate_fail_ 前缀，含未识别出板的帧）；两者皆无＝产品原行为
+    //（每站只存截获的 p0..p4 × L/R 共 10 张，落 station_XX/）。标志文件对 F5/双击/启动器三种启动方式一致
+    {
+        const char* e = std::getenv("JMW_CALIB_SAVE_GATE_FRAMES");
+        std::error_code fec;
+        cfg.saveGateDebugFrames = (e && std::atoi(e) != 0)
+                                  || std::filesystem::exists("config/client_calib_save_all.flag", fec);
+        if (cfg.saveGateDebugFrames)
+            JMW_LOG_INFO("app-AppContext", "[ClientCalib] 标记帧全量落盘已开：会话目录 gate_ok_/gate_fail_ 前缀（左右目）");
+    }
     cfg.info.mode = "live";
     cfg.info.device = "LeadScannerK2";
     cfg.info.stationsKind = stationsSpec;

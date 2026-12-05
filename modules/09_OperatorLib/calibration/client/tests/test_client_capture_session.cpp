@@ -252,3 +252,38 @@ TEST(ClientCaptureSession, WrapFrameTriggersWhenNeedIsOne) {
     session.waitAllSaved();
     EXPECT_EQ(session.capturedCount(), 2);
 }
+
+// 261205 全量存帧（现场指令「标定的图像都保存下来，我好做算法对照」）：saveGateDebugFrames=true 时
+// 标记相位每一帧左右目都落盘——达标帧 gate_ok_NNNN[/_R].png，未达标帧 gate_fail_NNNN[/_R].png，
+// 含零检出帧（黑帧：板不在视野/过渡帧），且存帧不影响门控语义（黑帧仍不上报 onGate）。
+TEST(ClientCaptureSession, SavesAllGateFramesWhenEnabled) {
+    TmpDir tmp("jmw_test_client_capture_session_saveframes");
+    const scal::BoardSpec spec = newBoard();
+    const scal::CameraIntrinsics K(1500.0, 1500.0, 844.0, 700.0);
+    const cv::Matx33d R = tiltX15();
+    const cv::Mat img = renderMarker(spec, K, R, {0.0, 0.0, 400.0});
+    cv::Mat laser(kH / 4, kW / 4, CV_8UC1, cv::Scalar(3));
+    ClientCaptureSessionConfig cfg = twoStationCfg(tmp.p, spec, K, R, 400.0, 400.0, /*need*/ 3);
+    cfg.saveGateDebugFrames = true;
+    cv::Mat black(kH, kW, CV_8UC1, cv::Scalar(0));
+    {
+        ClientCaptureSession session(cfg);
+        Obs o;
+        hook(session, o);
+        const auto feed = [&](const cv::Mat& L, const cv::Mat& Rr, int phase) {
+            ClientCaptureFrame f; f.leftGray = L; f.rightGray = Rr;
+            session.feed(f, phase);
+        };
+        feed(black, black, 0);                 // 零检出：不上报、不触发，但存 gate_fail
+        EXPECT_EQ(o.gateCalls, 0);
+        EXPECT_EQ(session.state(), ClientCaptureSession::State::Guiding);
+        feed(img, img, 0);                     // 达标：存 gate_ok（左右目同名 _R 后缀）
+        ASSERT_EQ(o.gateCalls, 1);
+        feed(laser, laser, 1);
+    }   // 析构＝异步 PNG 写线程排空（调试帧队列无公开等待口；产品路径同此——会话对象
+        // 在下次启动/closeAll 时析构，帧全落盘）
+    const fs::path d = tmp.p;
+    for (const char* n : {"gate_fail_0000.png", "gate_fail_0000_R.png", "gate_ok_0000.png", "gate_ok_0000_R.png"})
+        EXPECT_TRUE(fs::exists(d / n)) << "缺 " << n;
+    EXPECT_FALSE(fs::exists(d / "gate_ok_0001.png")) << "只喂了一张达标标记帧";
+}

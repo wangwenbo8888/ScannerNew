@@ -117,16 +117,20 @@ void ClientCaptureSession::feed(const ClientCaptureFrame& f, int lightPhase) {
         // 261122 过渡帧甄别（161615 会话分析：~18% 失败帧全部是灯切换过渡——
         // MCU 写线程负载高时 N10 晚于触发脉冲，帧仍是旧灯态：暗场或激光打回反板
         // 的单个大亮团，dots=0）。静默跳过：不清表盘（免 "--" 闪烁）、不喂到站
-        // 判定、不落盘。真失败（检出部分点但编号失败）仍正常报告。
-        if (!g.ok && g.dotsUsed == 0) return;
-        // ---- 261122 门控调试 log（实机通道排查）＋【全量存帧】（用户指令：脱机调试） ----
-        // 每帧打印：站位上下文 + 板法向（校正系三分量）+ 绝对角 + 三偏差；
-        // 全部 gate 帧 PNG 落盘（ok/fail 分前缀，会话 outDir）——脱机可用
-        // calib_gate_replay 复盘完整链路。
-        if (cfg_.saveGateDebugFrames) {   // 门控调试存帧＋逐帧打印（沙盒脱机排障用；产品缺省关）
+        // 判定、不落盘（截获帧组）。真失败（检出部分点但编号失败）仍正常报告。
+        const bool transition = !g.ok && g.dotsUsed == 0;
+        // ---- 调试存帧（cfg_.saveGateDebugFrames；产品缺省关）＋逐帧打印 ----
+        // 【261205 主仓增量，未同步沙盒｜现场指令「标定的图像都保存下来，我好做算法对照」】
+        // 开关打开时标记相位每一帧左右目全量落盘：gate_ok_NNNN.png（左，文件名沿沙盒
+        // calib_gate_replay 口径）＋ gate_ok_NNNN_R.png（右）；未达标帧 gate_fail_NNNN[_R].png
+        // ——含零检出帧（过渡帧/板不在视野），故置于过渡帧甄别之前。原「FAIL 帧每 10 张存
+        // 1 张、只存左目」采样取消。异步落盘（AsyncPngWriter 队列 64 满即丢，不阻塞回调）。
+        if (cfg_.saveGateDebugFrames) {
             const auto& st = cfg_.stations[static_cast<size_t>(idx_)];
             static int dbgOk = 0, dbgFail = 0;
-            if (g.ok) {
+            const bool ok = g.ok;
+            const int fidx = ok ? dbgOk++ : dbgFail++;
+            if (ok) {
                 const cv::Matx31d n =
                     cfg_.rect.Q * cv::Matx31d(g.R(0,2), g.R(1,2), g.R(2,2));
                 std::printf("[gate] OK st#%d(t%.0f/a%.0f/z%.0f) dots=%d | n=(%+.3f,%+.3f,%+.3f) "
@@ -134,22 +138,18 @@ void ClientCaptureSession::feed(const ClientCaptureFrame& f, int lightPhase) {
                             st.id, st.tiltDeg, st.azimuthDeg, st.zMm, g.dotsUsed,
                             n(0), n(1), n(2), g.yawDeg, g.pitchDeg, g.rollDeg,
                             g.dDistMm, g.dYawDeg, g.dPitchDeg, g.dXMm, g.dYMm);
-                char p[512];
-                std::snprintf(p, sizeof(p), "%s/gate_ok_%04d.png", cfg_.outDir.c_str(), dbgOk++);
-                pngWriter_.enqueue(p, frame.leftGray);   // 异步落盘（UI 线程免编码阻塞）
             } else {
                 std::printf("[gate] FAIL st#%d dots=%d | %s\n",
                             st.id, g.dotsUsed, g.message.c_str());
-                // 261122 采样存盘：FAIL 帧每 10 张存 1 张（灯切换过渡帧高度重复，
-                // 留样本足够诊断；OK 帧仍全量）——单会话体积 ~1/4
-                const int fidx = dbgFail++;
-                if (fidx % 10 == 0) {
-                    char p[512];
-                    std::snprintf(p, sizeof(p), "%s/gate_fail_%04d.png", cfg_.outDir.c_str(), fidx);
-                    pngWriter_.enqueue(p, frame.leftGray);
-                }
             }
+            char base[512];
+            std::snprintf(base, sizeof(base), "%s/gate_%s_%04d", cfg_.outDir.c_str(),
+                          ok ? "ok" : "fail", fidx);
+            pngWriter_.enqueue(std::string(base) + ".png", frame.leftGray);
+            if (!frame.rightGray.empty())
+                pngWriter_.enqueue(std::string(base) + "_R.png", frame.rightGray);
         }
+        if (transition) return;
         if (onGate) onGate(g);
         if (onMarker) onMarker(frame, g);   // 261128 UI 实时显示：标记帧＋检测点
         if (acceptor_.feed(g)) {

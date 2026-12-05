@@ -4539,3 +4539,99 @@ TEST(FcReplay, CaptureStreamsNonBlocking) {
     ex->requestStop();
     ex.reset();
 }
+
+// ============================================================================
+// 【261203 噪声调查】JMW_FC_NOISEDUMP=<目录>：回放→融合点云＋逐帧统计落盘（纯导出，无断言口径）
+//   fused_f32.bin  融合点云 float32 xyz × M（世界系 mm；LaserCloudFuseCuda 体素哈希直出＝界面所见）
+//   frames.csv     逐帧 c,tube,regSource,regMatched,laserMatched,laserPoints3D,dispMedPx,flowMatched,
+//                  flowRmse,R(9),T(3)（R/T＝本帧融合所用位姿；regSource∈{first,flow,fuse} 的帧才入融合）
+//   K.csv          左目矫正系 K1c(9)/R1(9)/P1(12)（孤立点溯源重投影用）
+//   JMW_FC_NOISEDUMP_N=<n>            限定帧数（缺省全量）
+//   JMW_FC_NOISEDUMP_PROBE=f1,f2,...  1 起帧号→FrameProbe 命中帧全套中间结果落 <目录>/fc_probe/
+// ============================================================================
+TEST(FcReplay, NoiseDump) {
+    const char* outEnv = getenv("JMW_FC_NOISEDUMP");
+    if (!outEnv) GTEST_SKIP() << "JMW_FC_NOISEDUMP=<目录> 未设——噪声调查显式启用";
+    const fs::path sb = locateSandbox();
+    ASSERT_FALSE(sb.empty()) << "沙盒根未定位（JMW_FC_SANDBOX 或 CWD 向上搜索）";
+    const fs::path out(outEnv);
+    std::error_code ec;
+    fs::create_directories(out, ec);
+    ReplayRig rig;
+    std::string err;
+    ASSERT_TRUE(buildRig(sb, rig, err)) << err;
+    auto* h = rig.h.get();
+    int n = rig.total;
+    if (const char* e = getenv("JMW_FC_NOISEDUMP_N")) n = std::min(n, std::max(1, std::atoi(e)));
+    h->outDir_ = out.string();
+
+    jmw::probe::ProbeConfig pc;
+    if (const char* e = getenv("JMW_FC_NOISEDUMP_PROBE")) {
+        std::string s(e);
+        size_t p = 0;
+        while (p < s.size()) {
+            size_t q = s.find(',', p);
+            if (q == std::string::npos) q = s.size();
+            const long f = std::atol(s.substr(p, q - p).c_str());
+            if (f >= 1) pc.frames.insert(f);
+            p = q + 1;
+        }
+        if (!pc.frames.empty()) { pc.enabled = true; pc.dir = (out / "fc_probe").string(); }
+    }
+    jmw::probe::FrameProbe probe;
+    probe.configure(pc);
+    auto ex = std::make_unique<scr::fc::FiveChainExecutor>(*h, 0, n, pc.enabled ? &probe : nullptr);
+
+    std::ofstream fr((out / "frames.csv").string(), std::ios::binary);
+    ASSERT_TRUE(fr);
+    fr << "c,tube,regSource,regMatched,laserMatched,laserPoints3D,dispMedPx,flowMatched,flowRmse,"
+          "R00,R01,R02,R10,R11,R12,R20,R21,R22,Tx,Ty,Tz\n";
+    int fusedFrames = 0;
+    long long fusedPts = 0;
+    for (int c = 0; c < n; ++c) {
+        CycleProducts prod;
+        std::string cerr;
+        ASSERT_TRUE(ex->collect(c, prod, cerr)) << "collect 失败 c=" << c << " " << cerr;
+        const int tube = rig.src.cyclesStatic[static_cast<size_t>(c)].tubeIdx;
+        const bool fused = prod.regSource == "first" || prod.regSource == "flow" || prod.regSource == "fuse";
+        if (fused) { ++fusedFrames; fusedPts += prod.laserPoints3D; }
+        fr << c << ',' << tube << ',' << prod.regSource << ',' << prod.regMatched << ','
+           << prod.laserMatched << ',' << prod.laserPoints3D << ',' << fmtVal(prod.dispMedPx, 4) << ','
+           << prod.flowMatchedDiag << ',' << fmtVal(prod.flowRmseDiag, 4);
+        fr << std::setprecision(10);
+        for (int i = 0; i < 9; ++i) fr << ',' << prod.R[i];
+        for (int i = 0; i < 3; ++i) fr << ',' << prod.T[i];
+        fr << '\n';
+    }
+    fr.close();
+    ex.reset();   // 收尾：末帧 Finish 落地、线程 join
+
+    auto& fuse = rig.adapter->fuse();
+    const size_t m = fuse.GetFusedPointCount();
+    {
+        auto ctx = fuse.GetDeviceContext();
+        ASSERT_EQ(ctx.fusedPointCount, m);
+        cv::cuda::GpuMat g(static_cast<int>(m), 1, CV_32FC3, const_cast<float*>(ctx.d_fusedXyz));
+        cv::Mat host;
+        g.download(host);
+        std::ofstream of((out / "fused_f32.bin").string(), std::ios::binary);
+        ASSERT_TRUE(of);
+        of.write(reinterpret_cast<const char*>(host.data),
+                 static_cast<std::streamsize>(m) * 3 * sizeof(float));
+    }
+    {
+        std::ofstream k((out / "K.csv").string());
+        k << std::setprecision(17);
+        for (int r = 0; r < 3; ++r) for (int c = 0; c < 3; ++c) k << (r || c ? " " : "") << rig.tc.K1c.at<double>(r, c);
+        k << '\n';
+        for (int r = 0; r < 3; ++r) for (int c = 0; c < 3; ++c) k << (r || c ? " " : "") << rig.tc.R1.at<double>(r, c);
+        k << '\n';
+        for (int r = 0; r < 3; ++r) for (int c = 0; c < 4; ++c) k << (r || c ? " " : "") << rig.tc.P1.at<double>(r, c);
+        k << '\n' << rig.tc.W << ' ' << rig.tc.H << '\n';
+        if (!rig.tc.Q.empty()) {   // Q 4×4：match 对→3D 重算，用于 laser3d（门后压缩数组）与 L4-match 逐点对齐
+            for (int r = 0; r < 4; ++r) { for (int c = 0; c < 4; ++c) k << (c ? " " : "") << rig.tc.Q.at<double>(r, c); k << '\n'; }
+        }
+    }
+    std::printf("## NoiseDump: frames %d  fusedFrames %d  fusedInputPts %lld  fusedVoxels %zu  → %s\n",
+                n, fusedFrames, fusedPts, m, out.string().c_str());
+}

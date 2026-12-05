@@ -32,6 +32,11 @@
 
 ## 3. 问题与方法
 
+- 〔待定〕问题：扫描融合云「粗鬼影」——错配簇占帧多数时两道门一起弃好保坏（261203 10-06 回放实证：c314/c350 两帧贡献 98% 的离面>10mm 点；双峰深度正确簇 ~320mm/鬼影簇 ~270mm、鬼影占 63~70%，帧中位落在鬼影上→视差门 ±65px 与帧平面门 15mm 均按帧中位/帧 PCA 取向；位姿本身正确）｜方法：融合前加「与已融合体素贴合率」一致性门（该两帧贴合率 8~29%、正常帧 >99%），或视差门改按轨迹/地图预期深度取中位；需真机复验｜提出 261203｜解决 —
+- 〔待定〕问题：扫描融合云「细晕」——离面 3~10mm 体素占 2.2%，93% 来自 fuse 兜底帧、集中在中后段，沿线成连续段（段内视差平滑、段界 uR 跳 ~2.5px）＝匹配环节按段给了不同预测/线号；运动模糊与位姿刚性倾斜假设均已排除；匹配器内部根因未钉死｜方法：候选 `laser_match_scan_v3.match_threshold` 10→5（回放：输入点 6.29M→9.06M、鬼影 0.22%→0.00%、晕 2.23%→2.04%，覆盖均匀、耗时不变；产线 config 未改，须人工批准＋真机验证）；治本＝逐线 uR 偏差烘表｜提出 261203｜解决 —
+- 〔待定〕问题：`CycleProducts::laserXyzHost` 在 07 内无任何写入点（仅 FiveChainAdapter 读取）——GBA 激光重放原料恒空、`laserDzMm` 恒 NaN；env 门控用例 `GbaOptimizedMarkersAndLaser` 实跑失败（「逐帧激光缓存为空」，ctest 不跑该用例故未暴露）｜方法：fuseLoop 自 E 块拷出本帧设备系 xyz 填入（沙盒同款），恢复用例有效性｜提出 261203｜解决 —
+- 〔待定〕问题：真机面片扫描配准间歇（261205 现场：hold 56%/skip 23%/fuse 19%/flow 3%，光流近失效、兜底受 ≥4 有效标志点门槛限制反复翻转，点云成批出现；每趟开扫 15~20s 才首次配准；扫描期激光点显示不走法线着色）｜方法：查光流在该场景失效原因/兜底成功后接续光流/短 hold 位姿插值；显示按融合法线算逐点明暗；均待人工立项｜提出 261205｜解决 —
+
 - 〔待定〕问题：真机五链会话验证未做｜方法：JMW_FIVECHAIN=1 跑面片扫描，对比旧 lane 点云/精度/吞吐｜提出 261102｜解决 —
 - 〔已解决〕问题：`test_fc_replay` 整链回放 1a 大图捕获**间歇崩溃**（~15~20%：`GpuMat::copyTo … operation failed due to a previous error during capture`＝901，第二轮 1a 捕获 slot=2 后触发）｜根因（261202 CUPTI API 追踪 `JMW_CENSUS_TRACEAPI` 实锤）：标志点 lane 线程 CCL 的同步 `cudaMemcpy`（legacy 默认流）撞上 1a/1b 对**阻塞流**（OpenCV 默认建流）的捕获——legacy 流对阻塞流隐式同步依赖 → 906 `StreamCaptureImplicit` 作废捕获 → 本流后续 901；ThreadLocal 模式只豁免他线程的"unsafe API"检查，不豁免这条隐式依赖规则｜方法：捕获流一律非阻塞——`upS_/gS_/gS2_/cS_/fS_`（FiveChainExecutor）与 `dlStream_`（FiveChainAdapter）类内初始化 `Stream(cudaStreamNonBlocking)`（与 fS_ 低优先级 wrap 同法）；回归：机理复现用例（阻塞流→被作废 / 非阻塞→完好）＋执行器五流标志用例；验证回放 60/60 零崩溃（修前同口径 11/55）｜提出 261201｜解决 261202
 - 〔待定〕问题：融合流"低优先级"功能从未生效——`fc_executor.cpp` 构造里 `cudaDeviceGetStreamPriorityRange(&lo, &hi)` 首参＝最低优先级（数值最大 0）、次参＝最高（如 −5），条件写成 `lo < hi` 恒假 → fS_ 一直是普通流，"融合流低优先级已启用"从未打印（设计默认开，B2 归档§四b）｜方法：条件应改 `lo != hi`（一行），但启用会改变融合核调度优先级（行为变更）——是否启用待人工裁决｜提出 261202｜解决 —
@@ -46,6 +51,7 @@
 
 ## 4. 日志
 
+- 261203｜扫描融合点云噪点调查（人工指令「查一下扫描流程，融合后的点云有很多噪点，调查一下噪点的来历及怎么去除」；仅调查＋离线实验，产线代码/config 零改动）：工具＝`test_fc_replay` 新增 env 门控用例 `FcReplay.NoiseDump`（`JMW_FC_NOISEDUMP=<目录>` 回放 399 帧→融合点云 fused_f32.bin＋逐帧 frames.csv＋K/Q；`JMW_FC_NOISEDUMP_PROBE=f1,f2` 指定帧走 FrameProbe 全套落盘），全帧逐帧 3D 用探针临时 lite 模式（跳 PNG，已还原）。10-06 数据集＋产线 config 回放：融合 161 万体素，核心（离面≤1mm）90.2%、过渡 7.4%、晕 3~10mm 2.2%、>10mm 0.22%，孤立点仅 3；逐帧平面 MAD 0.13mm、帧间平面偏移 std 0.21mm——厚度与配准漂移均非来源，噪声＝稀疏鬼影/晕。结论与候选方案见问题段；`match_threshold` 10/7/5/3/2 扫描、`cascade_elim=false`（点掉一半、鬼影×25）、`linePlaneGateMm=6`、`disp_gate_px=30`/`cascade_spacing_px`/`urBias`（config 键不生效，结果逐位不变）对照数据见《开发进度.md》。局限：本机仅白板数据；真机场景（过曝/深色亮面/少标志点）未覆盖｜人工触发·AI 实施｜规范 §2.3
 - 261203｜test_posture_pipeline 偶发挂起/崩溃根治（人工指令「先修复用例」）：测试账本 `seen` 由裸 `std::set` 改 `SeenLog`（互斥包装，insert/size/count 接口不变；三处 make_shared 与 fakeHooks 形参随改，生产代码零改动）——根因＝`eFinalize` 多 lane 并发 insert＋主线程 waitUntil 并发读，写坏红黑树（261202 全量 ctest 卡 #20 17 min 自旋；单跑 1/10 次 0xC0000374）｜验证：修复版单跑 30/30 通过无挂死（最慢 3.6 s）；未修复版对照 30 次中 1 次堆损坏＋1 次挂起（触发率低，竞态窗口极窄）；全量 ctest 见《开发进度.md》｜人工触发·AI 实施｜规范 §2.3
 - 261202｜五链捕获流改非阻塞（人工指令「解决崩溃问题」）：CUPTI API 时间线＋返回码追踪（cuda_census v4 `JMW_CENSUS_TRACEAPI`，DLL 载入期静态武装、未开零开销）抓到回放间歇崩溃根因——标志点 lane CCL 的同步 cudaMemcpy（legacy 流）作废 1a/1b 对阻塞流的捕获（906→901）；修复＝FiveChainExecutor `upS_/gS_/gS2_/cS_/fS_`、FiveChainAdapter `dlStream_` 类内初始化 `Stream(cudaStreamNonBlocking)`；新增 `captureStreamsNonBlocking()` 诊断口＋两个回归用例（机理复现／执行器五流标志）；验证回放 60/60 零崩溃、吞吐不变、追踪零 9xx。顺带发现融合流低优先级功能因 `lo < hi` 条件恒假从未生效（只报告，见 §3）｜全量 ctest 见《开发进度.md》
 - 261117｜速赢批三笔落地：外参 LU `3afec80`／内参 A1＋并行 `a69e393`／07 内参 LU `978fadc`（§3 LU 条目销账）——全量 ctest 109/110 与基线一致；唯一红＝test_steger_fast 计时门（已知负载噪声：3ms 门两侧抖动 2.2~3.6ms，代码未动，fc 文档在案同款）｜人工触发·AI 代笔｜规范 §2.3

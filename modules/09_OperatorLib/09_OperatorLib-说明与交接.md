@@ -44,6 +44,7 @@
 
 ## 4. 日志
 
+- 261205｜调试存帧全量化（现场指令「把标定的图像都保存下来，我好做算法对照」；主仓增量未同步沙盒）：`ClientCaptureSession::feed` 的 `saveGateDebugFrames` 分支移到过渡帧甄别之前——标记相位**每一帧左右目**全量落盘（左 `gate_ok_NNNN.png`/`gate_fail_NNNN.png` 文件名沿沙盒 calib_gate_replay 口径，右加 `_R`），含零检出帧；原「FAIL 帧每 10 张存 1 张、只存左目」采样取消。开关由 app 侧 env/标志文件注入（见 app 说明），09 缺省不变｜验证：新增用例 `SavesAllGateFramesWhenEnabled`（黑帧不上报不触发但存 gate_fail、达标帧左右目同名落盘；析构排空后查文件），session 用例 3/3｜人工触发·AI 实施｜规范 §2.3
 - 261202｜客户端标定流程提速 ③（人工触发，灯序不动）：ClientCaptureSession::feed 的 Guiding 态标记帧处理提为局部 lambda guideFrame，站收口 wrap 相位 0 帧推进站位后立即对新站门控——新站首个读数不再多等一个灯序周期（两帧制五态 ≈160ms），到站判定提前一周期；acceptor 已 reset，wrap 帧最多记 1 次达标（need=1 即为下一站合法 p0）。公共头仅状态机注释改（契约指纹变→全量重编）；文件头标「261202 主仓增量，未同步沙盒」｜验证：新增 calibration/client/tests/test_client_capture_session.cpp（主仓首个 session 用例：合成新标准板按已知位姿渲染两站场景，2/2；反向验证去掉门控行→2/2 红）；11-29 三会话真机帧回放（旧版 vs 新版同帧、160ms/周期）：上一站收口→下一站首读数 1 周期→0（表盘盲区 320→160ms/站），板未动的过渡（8/24、8/24、5/24）截获再提前 1 周期，wrap 帧门控 24/24 成功；全量 ctest 见《开发进度.md》｜真机未验｜人工触发·AI 实施｜规范 §2.3
 - 261202｜精细组参数标定（人工指令）：产线 config 补 `flat_center_fine`（行模式实例此前从未建出——D 帧一直回落列模式，精细扫描等于失效，既有缺陷）并改 `mask_separation_fine` 自适应开；标定 D 帧 150 张实测：行模式 minRun 8 / segMerge 8 → 8.8k 点、7.4~7.7 线、96% 覆盖、与 Steger 参照 0.027 px；真机精细扫描未验（详见 flat_center／mask_separation 说明）
 - 261202｜自适应阈值修订（人工批准）：背景项加 P85 项 `max(P50+60,P85+35)`＋默认开（代码默认＋生产 config 显式；D 精细组显式关）；common/adaptive_threshold.h 公式/参数/统计量（p85）同步，CPU 孪生同源；标定链参数随扫描链配置 adaptive* 键自动生效（标定帧线峰项主导，T 逐位不变）；单测 15/15＋31/31，全量重编绿｜详见 mask_separation 说明与《开发进度.md》｜真机未验
