@@ -57,7 +57,28 @@ struct EllipseFitCPU::Impl {
 
     ~Impl() = default;
 
+    // 261205 终拟合三道形状闸的拒因——retryRoundOnShapeFail 的补做触发条件
+    static bool isShapeGateFailure(const std::string& message) {
+        return message.find("maxLongAxis") != std::string::npos
+            || message.find("minLongAxis") != std::string::npos
+            || message.find("minRoundness") != std::string::npos;
+    }
+
     EllipseFitCPUResult ExecuteImpl(const std::vector<cv::Point2f>& subPixPoints) {
+        EllipseFitCPUResult result = ExecuteImplOnce(subPixPoints, /*constrainShape=*/false);
+        if (!result.success && params_.retryRoundOnShapeFail
+            && isShapeGateFailure(result.message)) {
+            // 第二遍：候选阶段即按形状闸筛（见 ExecuteImplOnce）；仍失败则保留第一遍拒因
+            EllipseFitCPUResult retry = ExecuteImplOnce(subPixPoints, /*constrainShape=*/true);
+            if (retry.success) return retry;
+        }
+        return result;
+    }
+
+    // constrainShape=false：历史行为逐位不变；true（仅 retryRoundOnShapeFail 的第二遍）：
+    // RANSAC 候选椭圆须满足终审形状闸
+    EllipseFitCPUResult ExecuteImplOnce(const std::vector<cv::Point2f>& subPixPoints,
+                                        bool constrainShape) {
 #ifndef NDEBUG
         assert(!inProcess_.load() && "Concurrent call detected - NOT thread-safe!");
         struct ScopedFlag {
@@ -119,6 +140,16 @@ struct EllipseFitCPU::Impl {
             float ratio = ell.size.width / ell.size.height;
             if (ratio > params_.maxAxisRatio || ratio < 1.0 / params_.maxAxisRatio)
                 continue;
+
+            // 261205 第二遍（constrainShape）：候选须满足终审形状闸——被拉长的候选
+            // （同时罩住内外两圈＋激光线离群点）不再能靠内点数胜出后在终审被拒
+            if (constrainShape) {
+                const float cLong = ell.size.width > ell.size.height ? ell.size.width : ell.size.height;
+                const float cShort = ell.size.width > ell.size.height ? ell.size.height : ell.size.width;
+                if (params_.maxLongAxis > 0.0 && cLong > params_.maxLongAxis) continue;
+                if (params_.minLongAxis > 0.0 && cLong < params_.minLongAxis) continue;
+                if (params_.minRoundness > 0.0 && cShort / cLong < params_.minRoundness) continue;
+            }
 
             float a = ell.size.width / 2.0f;
             float b = ell.size.height / 2.0f;

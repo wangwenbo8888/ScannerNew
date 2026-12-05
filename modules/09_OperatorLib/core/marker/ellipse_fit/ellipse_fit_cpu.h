@@ -53,6 +53,13 @@ struct EllipseFitCPUParams {
     /// 形状闸（0=不启用）：椭圆度=短轴/长轴 小于此值 → 判失败丢弃（剔粘连扁弧）
     double minRoundness = 0.0;
 
+    /// 261205 形状闸拒后补做第二遍 RANSAC：候选阶段即按形状闸（长轴上下限/圆度）筛候选。
+    /// false（默认）＝行为与历史逐位一致；true＝仅当第一遍终拟合被形状闸（长轴上下限/
+    /// 圆度）拒时才补做第二遍，第一遍成功的结果不变。背景：真机转储帧上标志点的边缘点
+    /// 有内外两圈（白心边界＋黑环外沿）＋激光线穿越处离群点，被拉长的候选可同时罩住
+    /// 而赢得内点数，终拟合再被圆度闸拒——五帧人工标注 112 个标志点漏检 32 个，此类 18 个
+    bool retryRoundOnShapeFail = false;
+
     /// 可选输出过滤：true=合格椭圆的 inlierPoints 只保留贴最终椭圆的亚像素点
     /// （|x²/a²+y²/b²−1| < ransacThreshold 的点），带外点全部剔除
     bool outputInliersOnly = false;
@@ -95,7 +102,8 @@ struct EllipseFitCPUParams {
             {"minLongAxis", minLongAxis},
             {"maxLongAxis", maxLongAxis},
             {"minRoundness", minRoundness},
-            {"outputInliersOnly", outputInliersOnly}
+            {"outputInliersOnly", outputInliersOnly},
+            {"retryRoundOnShapeFail", retryRoundOnShapeFail}
         };
     }
 
@@ -113,6 +121,7 @@ struct EllipseFitCPUParams {
         if (j.contains("maxLongAxis")) p.maxLongAxis = j.at("maxLongAxis").get<double>();
         if (j.contains("minRoundness")) p.minRoundness = j.at("minRoundness").get<double>();
         if (j.contains("outputInliersOnly")) p.outputInliersOnly = j.at("outputInliersOnly").get<bool>();
+        if (j.contains("retryRoundOnShapeFail")) p.retryRoundOnShapeFail = j.at("retryRoundOnShapeFail").get<bool>();
         return p;
     }
 };

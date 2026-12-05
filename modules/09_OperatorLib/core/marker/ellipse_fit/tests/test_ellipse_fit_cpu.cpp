@@ -222,6 +222,117 @@ TEST_F(EllipseFitCPUParamTest, WarmupWithConfig) {
 }
 
 // ============================================================
+// 261205 形状闸拒后补做（retryRoundOnShapeFail）
+// ============================================================
+#include "ellipse_fit_retry_fixture_261205.h"
+
+TEST_F(EllipseFitCPUParamTest, RetryRoundOnShapeFail_DefaultOffAndJsonRoundtrip) {
+    EXPECT_FALSE(defaultParams_.retryRoundOnShapeFail);
+    EllipseFitCPUParams p = defaultParams_;
+    p.retryRoundOnShapeFail = true;
+    EXPECT_TRUE(EllipseFitCPUParams::fromJson(p.toJson()).retryRoundOnShapeFail);
+    EXPECT_FALSE(EllipseFitCPUParams::fromJson(nlohmann::json{}).retryRoundOnShapeFail);
+}
+
+// 真机夹具（矫正系）：链路原实现对它报「圆度不足」而漏检；补做第二遍后应给出圆的、中心准确的椭圆
+// 注：算子 5 点拟合的降级路径使用 OpenCV 全局 RNG（vendor fitEllipseNoDirect 口径），每次
+// Execute 前复位 theRNG 保证用例可重复
+TEST(EllipseFitCPURetryTest, RealGroupDefaultFailsRoundnessAndRetryRescues) {
+    std::vector<cv::Point2f> pts;
+    cv::Point2f centroid(0.f, 0.f);
+    for (const auto& q : kRetryFixturePts) {
+        pts.emplace_back(q[0], q[1]);
+        centroid += cv::Point2f(q[0], q[1]);
+    }
+    ASSERT_GE(pts.size(), 5u);
+    centroid *= 1.f / static_cast<float>(pts.size());
+    // 门槛＝产线 fivechain_operators.json 的 ellipse_fit 节
+    EllipseFitCPUParams base;
+    base.ransacIterations = 100;
+    base.ransacThreshold = 0.5;
+    base.minInliers = 5;
+    base.minInlierRatio = 0.5;
+    base.useAMS = true;
+    base.minLongAxis = 15.0;
+    base.maxLongAxis = 40.0;
+    base.minRoundness = 0.7;
+    EllipseFitCPU plain(base);
+    EllipseFitCPUParams rp = base;
+    rp.retryRoundOnShapeFail = true;
+    EllipseFitCPU retry(rp);
+    // 算子 5 点拟合的降级路径用 OpenCV 全局 RNG——同一组点在不同全局 RNG 状态下时过时不过
+    //（真机逐帧漏检的根源）。扫 300 个种子量化：默认实现的「圆度不足」失败占比
+    int nOk = 0, nFailRound = 0, nFailOther = 0;
+    uint64_t okSeed = 0;
+    for (uint64_t seed = 1; seed <= 300; ++seed) {
+        cv::theRNG() = cv::RNG(seed);
+        const auto r = plain.Execute(pts);
+        if (r.success) {
+            ++nOk;
+            if (okSeed == 0) okSeed = seed;
+        } else if (r.message.find("minRoundness") != std::string::npos) {
+            ++nFailRound;
+        } else {
+            ++nFailOther;
+        }
+    }
+    std::cout << "[RetryFixture] 300 seeds: default ok=" << nOk << " roundnessFail=" << nFailRound
+              << " otherFail=" << nFailOther << std::endl;
+    EXPECT_GT(nFailRound, 0) << "默认实现对同一组真实边缘点应出现「圆度不足」失败（真机漏检复现）";
+    EXPECT_EQ(nFailOther, 0);
+    // 补做：每个种子下都必须成功、形状圆、中心贴组质心（两圈同心，离群点近对称）
+    int nRetryFail = 0;
+    double worstCenterErr = 0.0, worstRound = 1.0, worstAxisDev = 0.0;
+    for (uint64_t seed = 1; seed <= 300; ++seed) {
+        cv::theRNG() = cv::RNG(seed);
+        const auto r1 = retry.Execute(pts);
+        if (!r1.success) {
+            ++nRetryFail;
+            continue;
+        }
+        worstCenterErr = std::max(worstCenterErr, cv::norm(cv::Point2f(static_cast<float>(r1.centerX),
+                                                                      static_cast<float>(r1.centerY)) - centroid));
+        worstRound = std::min(worstRound, std::min(r1.majorAxis, r1.minorAxis) / std::max(r1.majorAxis, r1.minorAxis));
+        worstAxisDev = std::max(worstAxisDev, std::fabs(r1.majorAxis - r1.minorAxis));
+    }
+    EXPECT_EQ(nRetryFail, 0);
+    EXPECT_LT(worstCenterErr, 1.0) << "worst center error = " << worstCenterErr;
+    EXPECT_GE(worstRound, 0.7);
+    std::cout << "[RetryFixture] retry: worstCenterErr=" << worstCenterErr << " worstRound=" << worstRound
+              << " worstAxisDev=" << worstAxisDev << std::endl;
+}
+
+// 第一遍就成功时，补做开关不得改变任何输出（逐字段相等；全局 RNG 复位后逐位可比）
+TEST(EllipseFitCPURetryTest, SuccessfulFirstPassUnaffectedByRetryFlag) {
+    std::vector<cv::Point2f> pts;
+    for (int i = 0; i < 48; ++i) {
+        const double t = 2.0 * CV_PI * i / 48.0;
+        pts.emplace_back(static_cast<float>(100.0 + 10.0 * std::cos(t)),
+                         static_cast<float>(80.0 + 10.0 * std::sin(t)));
+    }
+    EllipseFitCPUParams base;
+    base.minLongAxis = 15.0;
+    base.maxLongAxis = 40.0;
+    base.minRoundness = 0.7;
+    EllipseFitCPU plain(base);
+    EllipseFitCPUParams rp = base;
+    rp.retryRoundOnShapeFail = true;
+    EllipseFitCPU retry(rp);
+    cv::theRNG() = cv::RNG(0x12345678);
+    const auto a = plain.Execute(pts);
+    cv::theRNG() = cv::RNG(0x12345678);
+    const auto b = retry.Execute(pts);
+    ASSERT_TRUE(a.success) << a.message;
+    ASSERT_TRUE(b.success) << b.message;
+    EXPECT_EQ(a.centerX, b.centerX);
+    EXPECT_EQ(a.centerY, b.centerY);
+    EXPECT_EQ(a.majorAxis, b.majorAxis);
+    EXPECT_EQ(a.minorAxis, b.minorAxis);
+    EXPECT_EQ(a.angle, b.angle);
+    EXPECT_EQ(a.inlierCount, b.inlierCount);
+}
+
+// ============================================================
 // 拟合功能
 // ============================================================
 class EllipseFitCPUFitTest : public ::testing::Test {

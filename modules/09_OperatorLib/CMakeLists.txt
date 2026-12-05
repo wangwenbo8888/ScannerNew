@@ -70,6 +70,11 @@ target_include_directories(OperatorLib PUBLIC
 # 261031 D1-lite 契约指纹：闭包＝自身＋base（exe→07→09 守护链的末梢）
 jmw_add_contract(OperatorLib op ${CMAKE_CURRENT_SOURCE_DIR}
     EXTRA_DIRS ${CMAKE_SOURCE_DIR}/base)
+# 261205 现场排障：链接期产出 PDB（仅公共符号——源码未开 /Zi；代码与优化不变）
+# ——Release 下 DLL 此前无 PDB，真机崩溃调用栈只见「未知」。
+if(MSVC)
+    target_link_options(OperatorLib PRIVATE /DEBUG /INCREMENTAL:NO)
+endif()
 
 target_link_libraries(OperatorLib PUBLIC
     ${OpenCV_LIBS}
