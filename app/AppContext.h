@@ -14,6 +14,8 @@
 #include <calibration/client/client_capture_session.h>   // 261128 客户端标定采集会话（09）
 // 261129 摄影测量（PhotogramResult 值类型——setPhotogramFinishedCallback 签名用）
 #include "photogram_types.h"
+// 261205 全黑帧提示判定（DarkFrameMonitor 成员；纯逻辑无 Qt）
+#include "ScanHints.h"
 #include <atomic>
 #include <chrono>
 #include <functional>
@@ -175,6 +177,11 @@ public:
     /// 传 nullptr 注销：注销与在途调用互斥（注销返回后回调不再被调用）——window 先于
     /// appCtx 析构（main.cpp 声明顺序），UI 析构须先注销。回调期间快照已写完，读到即最新
     void setClientCalibNotifyCallback(std::function<void()> cb);
+    /// 【261205】扫描期提示通知（如「画面全黑——请检查亮度档」）：相机帧回调线程在
+    /// 帧流里判定（ScanHints.h）后持 scanHintMtx_ 内触发——回调须轻量：只做 queued
+    /// 投递 UI 线程，不得再取本锁、不得直接碰控件。传 nullptr 注销：注销与在途调用
+    /// 互斥（注销返回后回调不再被调用）；UI 析构须先注销（同 setClientCalibNotifyCallback）
+    void setScanHintCallback(std::function<void(const std::string&)> cb);
     /// 采完全部站位后启动计算（相机链＋激光链＋温表；产物落会话目录）。
     /// 失败返回原因（无会话/未采完/计算进行中/采集仍在进行）
     Scanner::Result startClientCalibCompute();
@@ -320,6 +327,13 @@ private:
     std::shared_ptr<Scanner::calibration::ClientCalibComputeResult> clientCalibResult_;         // clientCalibMtx_ 保护
     // 261202 快照写后、解锁前调用（调用方须持 clientCalibMtx_——与注销互斥，保证注销返回后无在途调用）
     void notifyClientCalibLocked() { if (clientCalibNotifyCb_) clientCalibNotifyCb_(); }
+
+    // —— 261205 扫描期全黑帧提示（ScanHints.h）：darkMon_ 只在相机帧回调线程读写
+    //    （armScanSession 注册的帧流回调，单线程到达）；回调替换/调用经 scanHintMtx_ 互斥 ——
+    DarkFrameMonitor darkMon_;
+    std::function<void(const std::string&)> scanHintCb_;   // scanHintMtx_ 保护
+    std::mutex scanHintMtx_;
+    void notifyScanHint(const std::string& msg);           // 持锁调用（与注销互斥）
 
     // 自检清单（ScannerWindow 线程回调与查询并发防护）
     struct SelfCheck {

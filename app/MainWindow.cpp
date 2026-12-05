@@ -250,6 +250,12 @@ MainWindow::MainWindow(AppContext* appCtx, QWidget *parent) : QMainWindow(parent
         // 261202 客户端标定 UI 事件驱动：快照每次变更（帧回调线程持锁触发）→ 合并排队到 UI
         // 线程刷新。回调只做合并排队（requestClientCalibUiUpdate），不碰控件；析构先注销（见 ~MainWindow）
         m_appCtx->setClientCalibNotifyCallback([this]() { requestClientCalibUiUpdate(); });
+        // 261205 扫描提示（全黑帧等）：AppContext 在帧回调线程判定并触发 → 此处只做 queued
+        // 投递切 UI 线程弹横幅，不碰控件；析构先注销（见 ~MainWindow）
+        m_appCtx->setScanHintCallback([this](const std::string& msg) {
+            const QString text = QString::fromStdString(msg);
+            QMetaObject::invokeMethod(this, [this, text]() { showScanHint(text); }, Qt::QueuedConnection);
+        });
         // 261017 后处理完成 → 「三角面 001」计数刷新（用户口径：点云三角化在后
         // 处理——计数随 STL 产物刷新，导入网格仅外部来源）。回调在 postThread_
         // 后台线程 → queued 切 UI
@@ -383,7 +389,7 @@ MainWindow::MainWindow(AppContext* appCtx, QWidget *parent) : QMainWindow(parent
                         m_3dView->applyScannerPoseView(R.constData(), T.constData());
                     });
             connect(feed, &SceneFeedAdapter::laserCloudUpdated, this,
-                    [this](const std::vector<cv::Point3f>& pts) {
+                    [this](const std::vector<cv::Point3f>& pts, const std::vector<cv::Vec3f>& nrm) {
                 JMW_LOG_INFO("app-MainWindow",
                     "[3D激光渲染] laserCloudUpdated 推送 {} 点——261004 排障插桩", pts.size());
                 // 显示/导出减负（260919：全域扫描后融合云至数百万点——全量 VBO
@@ -449,7 +455,15 @@ MainWindow::MainWindow(AppContext* appCtx, QWidget *parent) : QMainWindow(parent
                           laser.reserve((pts.size() + stride - 1) / stride);
                           for (size_t i = 0; i < pts.size(); i += stride)
                               laser.emplace_back(pts[i].x, pts[i].y, pts[i].z);
-                           m_3dView->loadLaserPoints(laser);
+                           // 261205 视线法线：随点同口径抽稀（nrm 与 pts 等长才生效；空＝不着色）
+                           std::vector<osg::Vec3> laserN;
+                           if (nrm.size() == pts.size()) {
+                               laserN.reserve(laser.size());
+                               for (size_t i = 0; i < pts.size(); i += stride)
+                                   laserN.emplace_back(nrm[i][0], nrm[i][1], nrm[i][2]);
+                           }
+                           m_3dView->loadLaserPoints(laser,
+                                                     nrm.size() == pts.size() ? &laserN : nullptr);
                            m_laserDispPts = laser.size();   // 261018 增量帽锚（全量路径重置）
                            // 261029 撤强制 autoFitCamera（LeadScan 斜视角——每次全量推
                            // 踩掉扫描左相机视角）；取景归 loadLaserPoints→maybeAutoFrame
@@ -459,7 +473,7 @@ MainWindow::MainWindow(AppContext* appCtx, QWidget *parent) : QMainWindow(parent
             // ——此处按 200 万硬帽对尾段抽稀（超帽时旧段不动、新段降密度；全量
             // 纠正推每 10 次自来一次，届时回到 ≤150 万均匀抽样）
             connect(feed, &SceneFeedAdapter::laserCloudAppended, this,
-                    [this](const std::vector<cv::Point3f>& pts) {
+                    [this](const std::vector<cv::Point3f>& pts, const std::vector<cv::Vec3f>& nrm) {
                         if (pts.empty() || !m_3dView) return;
                         if (auto* dmV = m_appCtx ? m_appCtx->deviceManager() : nullptr)
                             m_3dView->setLaserPointWorldSize(
@@ -475,7 +489,16 @@ MainWindow::MainWindow(AppContext* appCtx, QWidget *parent) : QMainWindow(parent
                         add.reserve(take);
                         for (size_t i = 0; i < pts.size() && add.size() < take; i += stride)
                             add.emplace_back(pts[i].x, pts[i].y, pts[i].z);
-                        m_3dView->appendLaserPoints(add);
+                        // 261205 视线法线：与 add 同下标（add[k]＝原第 k·stride 个点）
+                        std::vector<osg::Vec3> addN;
+                        if (nrm.size() == pts.size()) {
+                            addN.reserve(add.size());
+                            for (size_t k = 0; k < add.size(); ++k)
+                                addN.emplace_back(nrm[k * stride][0], nrm[k * stride][1],
+                                                  nrm[k * stride][2]);
+                        }
+                        m_3dView->appendLaserPoints(add,
+                                                    nrm.size() == pts.size() ? &addN : nullptr);
                         m_laserDispPts += add.size();
                       });
             connect(feed, &SceneFeedAdapter::freezeChanged, this,
@@ -729,6 +752,7 @@ MainWindow::~MainWindow() {
     // 261202 客户端标定快照通知捕获 this：window 先于 appCtx 析构（main.cpp 声明顺序），
     // 帧回调线程可能仍在触发——先注销（与在途调用互斥，返回后不再被调用），再退订其他
     if (m_appCtx) m_appCtx->setClientCalibNotifyCallback(nullptr);
+    if (m_appCtx) m_appCtx->setScanHintCallback(nullptr);   // 261205 扫描提示通知同理：先注销
     // 退订生命周期：window 先于 appCtx 析构（main.cpp 声明顺序）——退订时 bus 必存活
     if (m_stateChangedSubId_ && m_appCtx) {
         if (auto* bus = m_appCtx->eventBus())
@@ -1278,6 +1302,51 @@ void MainWindow::onCalibDeviceClicked()
 void MainWindow::requestClientCalibUiUpdate() {
     if (m_clientCalibUpdatePending.exchange(true, std::memory_order_acq_rel)) return;
     QMetaObject::invokeMethod(this, [this]() { updateClientCalibUi(); }, Qt::QueuedConnection);
+}
+
+namespace {
+// 261018 点云计数万位口径格式化（定义在本文件后部的匿名命名空间——此处前置声明供
+// syncEditDeletionsToWarehouse 先用）
+QString fmtCloudCount(qulonglong n);
+} // namespace
+
+// 261205 扫描提示（UI 线程）：顶部红色横幅（大字、远距可读、停留 10s）＋状态栏文字。
+// 提示源头是设备/采集状态（如亮度档为 1 档＝激光 0 补光 0 → 开扫后画面全黑，此前
+// 界面无任何提示、人工以为「启停失效」），不是 UI 控件操作，也不是按键事件——需要人
+// 马上处理，故走横幅而不只是状态栏（P8 分源口径：横幅给「设备侧来的事」）
+void MainWindow::showScanHint(const QString& text) {
+    JMW_LOG_WARN("app-MainWindow", "[扫描提示] {}", text.toStdString());
+    showBanner(text, true);
+    statusBar()->showMessage(text);
+}
+
+// ============================================================================
+// 261205 编辑删除落库（人工裁定：扫描中途删除操作一结束即真删——之后继续扫描或直接做
+// 全局优化，导出都不得再含被删点；真删操作须记日志）
+// 背景：五链流水线里激光融合云的编辑账本接口为空（ScanPipeline::laserFuse 恒空）、终版
+// 激光云（GBA 重放）恒不产出——3D 视图的显示级删除（alpha=0）从未变成真删，仓库会话层
+// 一直是扫描中推进去的原始融合云，导出里被删点还在。
+// 做法：把三维视图撤销历史里当前的「激光已删位置集」同步进点云仓库（06 syncEditExclusions）
+// ——仓库移除这些位置附近的点并记住它们（之后全量/增量推送自动滤除；撤销可放回）。
+// 调用时机：圈选删除确认后（lassoCompleted）、Ctrl+Z 撤销后、关闭会话前（兜底）。
+// ============================================================================
+void MainWindow::syncEditDeletionsToWarehouse(const char* cause) {
+    auto* pcb = m_appCtx ? m_appCtx->pointCloudBuffer() : nullptr;
+    if (!m_3dView || !pcb) return;
+    const auto pos = m_3dView->laserDeletedPositions();
+    std::vector<cv::Point3f> cvPos;
+    cvPos.reserve(pos.size());
+    for (const auto& p : pos) cvPos.emplace_back(p.x(), p.y(), p.z());
+    const size_t removed = pcb->syncEditExclusions(cvPos, 0.5f);   // 容差同 02 终版云剔除口径
+    if (removed > 0)
+        JMW_LOG_WARN("app-MainWindow",
+            "[编辑真删] 来源={}：三维视图已删激光位置 {} 个 → 仓库本次真删 {} 点（仓库余 {} 点）"
+            "——导出口径与显示一致",
+            cause, cvPos.size(), removed, pcb->getTotalPointCount());
+    // 点云计数刷新（仓库计数为准——261205 起显示级删除即改仓库）
+    if (m_cloudItem001)
+        m_cloudItem001->setText(0, QStringLiteral("点云数据 001 (%1)")
+                                    .arg(fmtCloudCount(static_cast<qulonglong>(pcb->getTotalPointCount()))));
 }
 
 // 261128 客户端标定 UI 刷新：读数来自 AppContext 互斥快照（相机帧回调线程写）
@@ -3014,6 +3083,9 @@ QWidget *MainWindow::createToolBar()
                 //    剔除，编辑从此真实有效（非显示级掩盖）——
                 auto materializeEdits = [this]() {
                     if (!m_3dView) return;
+                    // 261205 编辑删除落库（兜底同步）：圈选删除确认时已同步过，这里再对齐一次
+                    //（幂等）——保证关闭会话/全局优化前仓库口径＝显示口径
+                    syncEditDeletionsToWarehouse("关闭会话");
                     // 261018 终版云排除集同步（GBA 重放不知道删除——按位置在终版
                     // 入仓前剔除；撤销账本驱动，每次物理化时刷新当前有效集）
                     if (auto* swEx = m_appCtx ? m_appCtx->scanWorkflow() : nullptr) {
@@ -3023,6 +3095,9 @@ QWidget *MainWindow::createToolBar()
                         for (const auto& p : pos) cvPos.emplace_back(p.x(), p.y(), p.z());
                         swEx->setLaserEditExclusions(std::move(cvPos));
                     }
+                    // 261205 关闭会话＝激光删除定案：已删位置已在仓库真删（上面 sync），清三维
+                    // 视图的撤销历史与待物理化下标——旧下标带进新会话会按编号误隐藏新会话的点
+                    m_3dView->forgetDeleteHistory();
                     const auto pending = m_3dView->pendingMarkerDeleteIndices();
                     if (!pending.empty()) {
                         auto* sw = m_appCtx ? m_appCtx->scanWorkflow() : nullptr;
@@ -4127,15 +4202,9 @@ QWidget *MainWindow::createBottomToolBar()
                                   .arg(m_markerScanSeq, 3, 10, QChar('0'))
                                   .arg(vis));
                 }
-                // 点云计数（260912 收口）：仓库计数为准（软删不改仓库——导出
-                // 口径与计数一致；渲染侧软删仅影响画面）——261018 万位口径
-                if (auto* pcbCnt = m_appCtx ? m_appCtx->pointCloudBuffer() : nullptr;
-                    m_cloudItem001 && pcbCnt) {
-                    m_cloudItem001->setText(0, QStringLiteral("点云数据 001 (%1)")
-                                                .arg(fmtCloudCount(
-                                                    static_cast<qulonglong>(
-                                                        pcbCnt->getTotalPointCount()))));
-                }
+                // 261205 编辑删除落库：圈选删除确认后把已删位置同步进仓库（真删＋日志；
+                // 取消圈选时已删位置不变＝空操作）。原先软删不改仓库、导出里被删点还在
+                syncEditDeletionsToWarehouse("圈选删除");
                 JMW_LOG_INFO("app-MainWindow", "[lassoCompleted] 三栏复位完成（0-6 全清）");
             });
         });
@@ -4156,6 +4225,8 @@ QWidget *MainWindow::createBottomToolBar()
     connect(undoShortcut, &QShortcut::activated, this, [this]()
     {
         m_3dView->undoDelete();
+        // 261205 编辑删除落库：撤销后已删位置集变小 → 仓库放回对应的暂存点（仓库记日志）
+        syncEditDeletionsToWarehouse("Ctrl+Z 撤销");
         if (m_markerCurrentItem && m_3dView) {
             const size_t vis = m_3dView->visibleMarkerCount();
             m_markerCurrentItem->setText(

@@ -68,10 +68,14 @@ signals:
     // normals 与 points 等长对齐（NaN 滤除同步）——定向圆盘渲染用（世界系固定朝向）
     void markerCloudUpdated(const std::vector<cv::Point3f>& points,
                             const std::vector<cv::Vec3f>& normals);
-    void laserCloudUpdated(const std::vector<cv::Point3f>& points);   // 激光点（host 块直推，2026-08-31）
+    /// 261205 激光点随推送携带法线（人工定义法线＝采集视线；与 points 等长对齐，
+    /// NaN 滤除同步；空＝本次无法线→显示端不着色）
+    void laserCloudUpdated(const std::vector<cv::Point3f>& points,
+                           const std::vector<cv::Vec3f>& normals);   // 激光点（host 块直推，2026-08-31）
     /// 261018 增量追加（laserAppend 句柄）：points＝自上次推送后的新增尾部
     /// ——显示端只追加不重建整幅；全量纠正仍走 laserCloudUpdated
-    void laserCloudAppended(const std::vector<cv::Point3f>& points);
+    void laserCloudAppended(const std::vector<cv::Point3f>& points,
+                            const std::vector<cv::Vec3f>& normals);
     /// 261115 扫描仪位姿（第一人称视角跟随）：R 设备→世界行主 9 元/T 平移 3 元
     /// ——采集线程 emit，UI 队列投递（QVector<double> 内建元类型）
     void scannerPoseUpdated(const QVector<double>& R, const QVector<double>& T);

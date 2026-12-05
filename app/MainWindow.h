@@ -237,6 +237,8 @@ void startPostProcessUi(const QString& path);    // 261121 后处理统一 UI �
     QTimer *m_clientCalibTimer = nullptr;
     std::atomic<bool> m_clientCalibUpdatePending{false};   // 已有排队未执行的 UI 刷新
     void requestClientCalibUiUpdate();                     // 任意线程入口：合并排队 updateClientCalibUi
+    void showScanHint(const QString& text);                 // 261205 扫描提示（UI 线程；全黑帧等——红色横幅＋状态栏）
+    void syncEditDeletionsToWarehouse(const char* cause);   // 261205 编辑删除落库：三维视图已删位置 → 仓库真删（含日志＋计数刷新）
     uint64_t m_clientCalibLastTick = 0;      // 上次看到的帧流计数（判帧流是否已停）
     QElapsedTimer m_clientCalibTickAt;       // 计数最近一次变化的时刻
     bool m_clientCalibDoneHandled = false;   // 完成收口只做一次

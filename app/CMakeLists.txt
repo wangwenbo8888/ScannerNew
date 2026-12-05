@@ -26,6 +26,7 @@ set(APP_SOURCES
     MainWindow.h
     WorkflowContext.cpp
     WorkflowContext.h
+    ScanHints.h
     app.rc
 )
 
@@ -190,4 +191,21 @@ endif()
 
 else()
     message(STATUS "app/LeadScannerK2 跳过：缺 Qt5 Svg/SerialPort 或 stubs/ 源码（库+测试基线不受影响）")
+endif()
+
+# ============================================================================
+# 261205 app 单元测试（纯逻辑，不依赖 Qt）：app/tests/test_*.cpp 每个文件一个 gtest
+# 可执行（与各模块 tests/ 目录同款接法）。首个用例：ScanHints.h 全黑帧提示判定
+# （不放进上面的 Qt 守卫——缺 Qt 时库＋测试基线仍可构建）
+# ============================================================================
+if(BUILD_TESTS)
+    file(GLOB APP_TESTS CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_*.cpp")
+    foreach(t ${APP_TESTS})
+        get_filename_component(tname ${t} NAME_WE)
+        add_executable(${tname} ${t})
+        target_link_libraries(${tname} PRIVATE GTest::gtest_main)
+        target_include_directories(${tname} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+        add_test(NAME ${tname} COMMAND ${tname})
+        jmw_deploy_crt(${tname})
+    endforeach()
 endif()

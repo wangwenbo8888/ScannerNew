@@ -934,9 +934,11 @@ Scanner::Result AppContext::armScanSession(Scanner::ScanMode mode) {
             frameBuffer_->pushFrame(fd);
         }
         // 261107 预览闪烁诊断：统计亮/暗帧分布（扫描路径专用）
+        // 261205 帧均值只算一次、两处共用：诊断计数＋采集门内的全黑帧提示判定
+        const double meanGray = frame.leftGray.empty() ? 255.0 : cv::mean(frame.leftGray)[0];
         {
             static int sBrightCnt = 0, sDarkCnt = 0;
-            const double m = cv::mean(frame.leftGray)[0];
+            const double m = meanGray;
             if (m < 15.0) ++sDarkCnt; else ++sBrightCnt;
             if ((sBrightCnt + sDarkCnt) % 60 == 1)
                 JMW_LOG_INFO("app-AppContext",
@@ -958,6 +960,15 @@ Scanner::Result AppContext::armScanSession(Scanner::ScanMode mode) {
         // 按钮未点启停即冒 3000+ 点）。isCapturing＝设备采集记账（M 开 M 关），
         // 停采保活期同弃（与 fusion 暂停语义一致）；预览①/调试③不受影响
         if (scanWf_ && dm->isCapturing()) {
+            // 261205 全黑帧提示（人工指令「实现 2」）：采集进行中连续 90 帧均值 <6（关灯
+            // 实测 0.7~3.1；激光亮着 ≥11）→ 通知界面提示检查亮度档。判定与再提示间隔见
+            // ScanHints.h；持续全黑每 900 帧再提示一次（横幅停留 10s）
+            if (darkMon_.feed(meanGray)) {
+                JMW_LOG_WARN("app-AppContext",
+                    "[帧全黑] 采集进行中连续 {} 帧全黑（最近帧均值 {:.1f}）——已提示检查亮度档",
+                    darkMon_.consecutiveDark(), meanGray);
+                notifyScanHint("画面全黑——请检查亮度档");
+            }
             // 抽检转储限量停采（exe 侧开关收口）：采满 probe.maxFrames 自动停采
             // 保会话——与设备 M 键停采同一收口（灯灭、会话保活）；07 侧命中帧
             // （probe.frames）的全部中间结果已随帧落盘 diagnostics/fc_probe
@@ -982,6 +993,7 @@ Scanner::Result AppContext::armScanSession(Scanner::ScanMode mode) {
             scanWf_->pushSessionFrame(frame.leftGray, frame.rightGray, tempC, frame.frameId,
                                       frame.tvKnown, frame.tvLeftSkew, dm->captureMode());
         } else if (scanWf_) {
+            darkMon_.reset();   // 261205 未开采集：全黑判定清零（相机流常开，就绪态暗图不计）
             // 261004 排障插桩：帧到达但被门控丢弃（就绪态相机流仍来帧＝正常，
             // 管线不应收到——若「arm 后冒点」必看此计数 vs 激光帧日志）
             static std::atomic<uint64_t> s_gateDrop{0};
@@ -1562,6 +1574,16 @@ void AppContext::setClientCalibDoneCallback(std::function<void()> cb) {
 void AppContext::setClientCalibNotifyCallback(std::function<void()> cb) {
     std::lock_guard<std::mutex> lock(clientCalibMtx_);
     clientCalibNotifyCb_ = std::move(cb);   // 持锁替换：与 notifyClientCalibLocked 的在途调用互斥
+}
+
+void AppContext::setScanHintCallback(std::function<void(const std::string&)> cb) {
+    std::lock_guard<std::mutex> lock(scanHintMtx_);
+    scanHintCb_ = std::move(cb);   // 261205 持锁替换：与 notifyScanHint 的在途调用互斥
+}
+
+void AppContext::notifyScanHint(const std::string& msg) {
+    std::lock_guard<std::mutex> lock(scanHintMtx_);
+    if (scanHintCb_) scanHintCb_(msg);   // 回调须轻量：只做 queued 投递 UI 线程，不得再取本锁
 }
 
 bool AppContext::clientCalibComputeResult(Scanner::calibration::ClientCalibComputeResult& out) const {
