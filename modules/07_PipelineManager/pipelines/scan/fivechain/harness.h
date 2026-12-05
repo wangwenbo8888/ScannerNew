@@ -15,6 +15,8 @@
 #include <atomic>
 #include <mutex>
 #include <map>
+#include <chrono>           // 261205 配准诊断时序（regDiag* 时间点）
+#include <utility>          // 261205 视线法线记账（std::pair）
 #include <functional>
 #include <nlohmann/json.hpp>
 
@@ -25,6 +27,7 @@
 #include "pipelines/scan/ScanTypes.h"
 #include "pipelines/scan/FrameObsAccumulator.h"
 #include "pipelines/scan/fivechain/triangle_index.h"
+#include "pipelines/scan/fivechain/fc_map_admission.h"   // 标志点地图准入（身份判定＋候选确认，纯函数）
 
 // 沙盒算子（Phase 1 已合入主库——同 namespace calib）
 #include "scanning/preprocess/mask_separation/laser_markingpoint_mask_separation_cuda.h"
@@ -476,7 +479,17 @@ public:
                             std::unique_ptr<MarkerOps>& ops);
 
     // 配准（沙盒 runRegistration——2 参签名）
+    // 261205 配准连贯性诊断：runRegistration 现为薄包装（诊断观测，见 RegFuseDiag）
+    // → runRegistrationImpl（原函数体；判定逻辑逐字未动，只插入诊断赋值）
     void runRegistration(scr::CycleProductsCompat& p, bool record);
+    void runRegistrationImpl(scr::CycleProductsCompat& p, bool record);
+    void regDiagBegin(scr::CycleProductsCompat& p, std::chrono::steady_clock::time_point t0);
+    void regDiagEnd(scr::CycleProductsCompat& p, std::chrono::steady_clock::time_point t0,
+                    const calib::PrevFrameState& prevSnap);
+    void regDiagFlowProbe(const calib::PrevFrameState& prev,
+                          const std::vector<cv::Point3d>& cur,
+                          const std::vector<cv::Vec3d>& curN);
+    void regDiagLogConfig();
 
     // prevState（光流链帧间状态——fc_executor/配准共用）
     calib::PrevFrameState prevState_;
@@ -535,15 +548,10 @@ public:
     size_t libIndexVersion_ = 0;                // 索引对应库版本
     int lastIndexRebuildCycle_ = -1;            // 上次索引重建帧号
     double lastNormalOpposeRatio_ = 0.0;        // 上帧法线反对占比（诊断）
-    // 候选池（新点先观察，连续 3 次重观测一致才转正入图——防瞬态假点）
-    struct CandidateEntry {
-        cv::Point3d position;
-        cv::Vec3d normal;
-        int count = 1;
-    };
-    std::vector<CandidateEntry> candidates_;
-    static constexpr int kPromoteThreshold = 3;         // 转正发号计数 ≥3 次
-    static constexpr double kCandidateMergeMm = 2.0;    // 候选匹配半径（同合并半径）
+    // 候选池（新点先观察，连续 N 次重观测位置一致才转正入图——防瞬态假点；N＝env
+    // JMW_FC_PROMOTE 缺省 2，半径与清理规则见 fc_map_admission.h）。仅帧间跟踪收编路径
+    //（adoptRegistration）使用；重定位（fuse）路径对新点首见即发号、不看不动本池（原有行为）。
+    std::vector<fc::FcCandidate> candidates_;
     // 兜底算子＋参数（frame_fuse——json 装配；生产实时亦建兜底＝断链自愈）
     calib::FrameFuseCPUParams fuseParams_;
     std::unique_ptr<calib::FrameFuseCPU> fuseOp_;
@@ -560,6 +568,135 @@ public:
     std::atomic<long> diagRegFirst_{0}, diagRegFlow_{0}, diagRegFuse_{0};
     std::atomic<long> diagRegHold_{0}, diagRegSkip_{0};
     std::atomic<long> diagLaserPts_{0};    // 激光重建点累计（chain2 产出）
+
+    // ========================================================================
+    // 【261205 配准连贯性诊断】真机面片扫描「点云成批出现」根因调查（人工指令
+    // 「看看需要增加哪些 log 去调查，加好了重复测试」）——纯观测，零行为改动：
+    //   [FC-REGCFG]  每会话一条（reg 线程首帧）——生效门限（config 值≠运行时值：
+    //                光流算子默认 normalAngleThresh=15 而产线装配覆盖为 45）
+    //   [FC-REGDIAG]  逐帧（reg 线程）：标志点链逐级计数＋conic 拒因直方、图像
+    //                亮度/饱和、光流算子结果＋07 门＋四门探针（按算子门限镜像
+    //                重算——算子只报「配到几个」不报「哪道门刷掉的」）、兜底
+    //                快/慢路径结果与拦截门、帧间隔
+    //   [FC-REGSUM]   每秒窗口（collector 线程）：regSource/断链级/光流失门/
+    //                兜底拦截门/ det·valid 直方/激光点去向（融合 vs 丢弃）/
+    //                融合云增量/桥跳帧
+    // env JMW_FC_REGDIAG：0=关；1（缺省）=非成功帧或迁移帧且限频 ≥200ms（≤5 行/s）；
+    //   2=逐帧不限频（短时定向测试用，130fps≈80KB/s）。
+    // 线程契约：regFuseDiag_/rd* 仅 reg 线程写；collector 只 load（会话累计计数，
+    //   窗口值＝本次快照−上次快照，不复位＝无读改写竞争）。
+    // ========================================================================
+    // 标志点链断链级（mkStage；[FC-REGSUM] mk 直方下标同序）
+    enum RdMkStage { kRdMkNoMask = 0, kRdMkCcl, kRdMkSplit, kRdMkZernike, kRdMkMerge,
+                     kRdMkUndist, kRdMkEllipse0, kRdMkMatch, kRdMkPair0, kRdMkConic0,
+                     kRdMkOk, kRdMkStageCount };
+    // 光流未采纳原因（0=未定——无上帧状态/诊断关闭时留 0；直方下标同序）
+    enum RdFlowGate { kRdFlowNone = 0, kRdFlowAdopt, kRdFlowOpFail, kRdFlowFew,
+                      kRdFlowJump, kRdFlowDrift, kRdFlowGateCount };
+    // 光流四门探针主流失门（累计配对数跌幅最大者）
+    enum RdFlowLoss { kRdLossNone = 0, kRdLossDist, kRdLossNormal, kRdLossGid,
+                      kRdLossLib, kRdLossCount };
+    // 兜底拦截门（fuseBlock 帧级；快/慢路径单路 block 同码表，0=该路过）
+    enum RdFuseBlock { kRdFuseOk = 0, kRdFuseNoPre, kRdFuseNormOpp, kRdFuseThrottle,
+                       kRdFuseSel, kRdFuseOpFail, kRdFuseFew, kRdFuseRmse,
+                       kRdFuseJump, kRdFuseExc, kRdFuseBlockCount };
+    static constexpr int kRdHistN = 16;    // det/valid 直方桶数（末桶=≥15）
+    static constexpr int kRdDtBinN = 6;    // reg 帧间隔桶：<10/10-20/20-40/40-80/80-160/≥160ms
+    struct RegFuseDiag {
+        // —— 标志点链逐级（自本帧产物读取；marker 车道线程不写本结构）——
+        int cclL = 0, cclR = 0;                 // CCL 组件数
+        int splitL = 0, splitR = 0;             // split 子图数
+        int zernL = 0, zernR = 0;               // zernike 结果数
+        int mergeL = 0, mergeR = 0;             // merge 组数
+        int undL = 0, undR = 0;                 // 矫正组数
+        int ellL = 0, ellOkL = 0, ellR = 0, ellOkR = 0;   // 椭圆拟合 尝试/成功
+        int ellInL = 0, ellTotL = 0, ellInR = 0, ellTotR = 0;   // 椭圆拟合内点累计/边缘点累计
+        int pairs = 0;                          // 双目配对数
+        int det = 0, valid = 0;
+        int conicFail[calib::kFailReasonCount] = {0};     // conic 拒因直方（本帧）
+        int conicComp = 0;                      // 同左竞争落败（本身有效但让位）对数
+        int mkStage = 0;                        // 断链级（RdMkStage）
+        // —— 图像（16px 网格抽样）——
+        float meanL = 0.f, meanR = 0.f;         // 灰度均值
+        float satL = 0.f, satR = 0.f;           // 饱和占比%（像素值≥250）
+        // —— 光流：算子结果＋07 门＋四门探针 ——
+        int   opMatched = 0;                    // 算子 getMatchedCount
+        int   opSuccess = 0;
+        float opRmse = -1.f;
+        int   flowGate = 0;                     // RdFlowGate（impl 内标注 jump/drift/adopt）
+        bool  probeOn = false;                  // 探针已算（flow 未采纳且上帧状态非空）
+        int   curN = 0, prevN = 0, prevGidN = 0;
+        int   nearLt2 = 0, nearLt4 = 0, nearLt8 = 0;    // 当前点「最近上帧点距」<2/<4/<8mm 的点数
+        float nearMin = -1.f, nearMed = -1.f, nearMax = -1.f;   // 最近上帧点距分布（mm）
+        float nearCont = -1.f;               // 「延续点」（最近上帧点距 <50mm）的最近距中位＝帧间位移量级
+        int   gDist = 0, gNorm = 0, gGid = 0, gLib = 0, gLibMap = 0;   // 贪心一对一配对过 门限/＋法线/＋编号/＋地图守卫 的累计数（gLibMap＝地图守卫按 gid→下标反查表口径）
+        int   flowLoss = 0;                     // RdFlowLoss（主流失门）
+        // —— 兜底 frame_fuse ——
+        float normOpp = -1.f;                   // 法线反对占比%（-1=未评估）
+        int   fastTried = 0, slowTried = 0;
+        int   fastSel = 0, fastMatched = 0, slowSel = 0, slowMatched = 0;
+        int   fastCorr = 0, slowCorr = 0;    // 算子原始对应点数（RANSAC 前）
+        float fastRmse = -1.f, slowRmse = -1.f;
+        int   fastBlock = 0, slowBlock = 0;     // 单路拦截门（RdFuseBlock；0=该路过）
+        int   fuseBlock = 0;                    // 帧级兜底拦截门
+        // —— 时序/状态 ——
+        float dtMs = -1.f;                      // 距上一帧配准调用（墙钟）
+        float sinceOkMs = -1.f;                 // 距上次配准成功
+        int   frameGap = 0;                     // 距上次配准成功帧的 fc 帧数
+        uint64_t fid = 0;                       // 设备帧号（0=无元数据）
+        int   fidGap = 0;                       // 距上一配准帧的设备帧号差（>1＝桥跳帧）
+        int   holdStreak = 0;
+        int   libSize = 0;                      // 全局地图点数
+    };
+    RegFuseDiag regFuseDiag_;                                  // 本帧诊断（reg 线程私有）
+    bool regCfgLogged_ = false;                                // [FC-REGCFG] 每会话一条
+    int  regDiagLastSrc_ = -1;                                 // 上帧 regSource 码（迁移判定）
+    std::chrono::steady_clock::time_point regDiagLastLog_{};   // 上条 [FC-REGDIAG] 时刻（限频）
+    std::chrono::steady_clock::time_point regDiagLastCall_{};  // 上帧配准调用时刻
+    uint64_t regDiagOkCycle_ = 0;                              // 上次配准成功帧的 fc idx
+    uint64_t regDiagLastFid_ = 0;                              // 上一配准帧的设备帧号
+    // —— 会话累计（reg 线程 fetch_add；collector 快照差分出窗口）——
+    std::atomic<long> rdSrc_[5]{0, 0, 0, 0, 0};                // [first, flow, fuse, hold, skip]
+    std::atomic<long> rdMk_[kRdMkStageCount]{0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
+    std::atomic<long> rdFlowGate_[kRdFlowGateCount]{0, 0, 0, 0, 0, 0};
+    std::atomic<long> rdFlowLoss_[kRdLossCount]{0, 0, 0, 0, 0};
+    std::atomic<long> rdFuseBlock_[kRdFuseBlockCount]{0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
+    std::atomic<long> rdDet_[kRdHistN]{0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
+    std::atomic<long> rdValid_[kRdHistN]{0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
+    std::atomic<long> rdDt_[kRdDtBinN]{0, 0, 0, 0, 0, 0};
+    std::atomic<long> rdConicFail_[calib::kFailReasonCount]{0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
+    std::atomic<long> rdCalls_{0};
+    std::atomic<long> rdMeanLx10_{0};                          // Σ meanL×10（窗口均值用）
+    std::atomic<long> rdSatFrames_{0};                         // 左图饱和占比≥30% 的帧数
+    std::atomic<long> rdConicComp_{0};                         // 竞争落败对累计
+
+    // ========================================================================
+    // 【261205 激光点视线法线（头灯着色原料）】人工定义：激光点的法线＝该点与
+    // 左相机光心的连线（采集视线）。激光点在设备系以左相机光心为原点，经位姿
+    // (R,T) 入世界系后视线＝normalize(q − T)，故只需记下「每个融合点是相机在
+    // 哪个位置扫到的」。融合点下标顺序追加：fuseLoop 每帧融合完成即落账一段
+    // [上次末, 本次末) ← 该帧 T。纯记账——不改融合结果、不进仓库。
+    //   写者：fuse 线程（noteFusedEnqueue/noteFusedFinished）；读者：collector
+    //   线程（FiveChainAdapter::laserNormalsCacheUpdate，锁内整体拷出）。
+    // ========================================================================
+    std::mutex fusedCamMtx_;                                        // 账本互斥（追加 O(1)）
+    std::vector<std::pair<uint64_t, cv::Vec3d>> fusedCamLedger_;   // (段末下标(开区间), 该段采集光心 T)
+    double fusedCamPendingT_[3] = {0.0, 0.0, 0.0};                 // 在飞 Deferred 帧的 T（fuse 线程私有）
+    // ExecuteDeferred 成功后调（fuse 线程）：记下本帧位姿，待其 Finish 落账
+    void noteFusedEnqueue(const double T[3]) {
+        fusedCamPendingT_[0] = T[0];
+        fusedCamPendingT_[1] = T[1];
+        fusedCamPendingT_[2] = T[2];
+    }
+    // Finish 成功后调（fuse 线程）：本帧新增体素区段落账——段末＝当前融合点计数
+    void noteFusedFinished() {
+        if (!voxelFuseOp_) return;
+        const uint64_t end = static_cast<uint64_t>(voxelFuseOp_->GetFusedPointCount());
+        std::lock_guard<std::mutex> lk(fusedCamMtx_);
+        if (!fusedCamLedger_.empty() && fusedCamLedger_.back().first >= end) return;   // 本帧零新增
+        fusedCamLedger_.emplace_back(
+            end, cv::Vec3d(fusedCamPendingT_[0], fusedCamPendingT_[1], fusedCamPendingT_[2]));
+    }
 
     // 配准链方法（沙盒 harness.cpp L1269-1726 逐段对齐）
     void adoptRegistration(calib::MarkerOpticalFlowFuseCPUResult& res,

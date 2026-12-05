@@ -37,6 +37,81 @@ const double kMapEma = [] {
     const char* e = getenv("JMW_FC_MAPEMA");
     return e ? atof(e) : 0.1;
 }();
+
+// 261205 地图身份统一口径（人工裁定「只根据位置判断是否是同一个标志点」「统一」）：是不是
+// 同一个地图点只看位置——不看标志点来源、法线不参与、两条写图路径（兜底配准／帧间跟踪
+// 收编）同一规则。背景：从严门控真机趟地图 181 点 vs 工件 20 个真标志点——发号记录全是
+// 「超出 2mm 合并半径」，重复点离已有地图点 2.0~7.6mm（各帧位姿误差）；原「法线同向」门
+// 对新校验补收的标志点（无真实法线）必拒。半径可配：config fivechain_operators.json 的
+// map_identity.mergeRadiusMm（缺省 10mm）；新建下限＝2×半径。
+// 261205 晚：身份判定 fcMapIdentity 与「新点候选确认」一起迁入 fc_map_admission.h——纯函数、
+// 可单测，帧间跟踪收编与重定位（fuse）两条写图路径共用同一实现（此前 fuse 路径对新点当帧
+// 立即发号，单帧误检出因此入图）。此处保留原名可见，调用点与注释口径不用改。
+using fc::fcMapIdentity;
+
+/// 读配置里的地图身份合并半径（mm）；缺省或非法（≤0／非有限）回退 fc::kFcMapMergeDefaultMm
+double fcMapMergeMmOf(const nlohmann::json& ops) {
+    double r = fc::kFcMapMergeDefaultMm;
+    if (ops.contains("map_identity") && ops.at("map_identity").is_object()) {
+        const auto& m = ops.at("map_identity");
+        if (m.contains("mergeRadiusMm") && m.at("mergeRadiusMm").is_number())
+            r = m.at("mergeRadiusMm").get<double>();
+    }
+    if (!std::isfinite(r) || r <= 0.0) r = fc::kFcMapMergeDefaultMm;
+    return r;
+}
+
+/// 发号／候选留痕开关（261205；开发阶段诊断常开，env JMW_FC_MINTLOG=0 关）
+bool fcMintLogOn() {
+    static const bool on = [] {
+        const char* e = getenv("JMW_FC_MINTLOG");
+        return !(e != nullptr && e[0] == '0');
+    }();
+    return on;
+}
+
+/// 261205 误匹配归因证据：离地图很远的新候选首见／发号时，把该检出的左右目椭圆证据写进日志
+///（像素矩心·长短轴·内点／边缘点、行差、视差、常规校验拒因）。背景：该趟假点 gid=20 的出生帧
+/// 无逐对明细、帧图像也未转储，图像层面成因无法确证——此后同类事件可直接从日志核对形态。
+/// 椭圆证据取自 p.ellL/p.ellR（椭圆拟合全表；下标＝左右目椭圆编号）
+void fcLogSightingEvidence(const char* tag, const calib::MarkerReconstructResult& m,
+                           const scr::CycleProductsCompat& p, int holdStreak, size_t poolSize,
+                           long long frame) {
+    if (!fcMintLogOn()) return;
+    auto ell = [](const std::vector<calib::EllipseFitCPUResult>& v, int idx) -> std::string {
+        if (idx < 0 || idx >= static_cast<int>(v.size())) return std::string("-");
+        const auto& e = v[static_cast<size_t>(idx)];
+        return fmt::format("u={:.1f} v={:.1f} a={:.1f}/{:.1f}px in={}/{}",
+                           e.centerX, e.centerY, e.majorAxis, e.minorAxis,
+                           e.inlierCount, e.totalPointCount);
+    };
+    auto center = [](const std::vector<calib::EllipseFitCPUResult>& v, int idx,
+                     double& u, double& vv) -> bool {
+        if (idx < 0 || idx >= static_cast<int>(v.size())) return false;
+        u = v[static_cast<size_t>(idx)].centerX;
+        vv = v[static_cast<size_t>(idx)].centerY;
+        return true;
+    };
+    std::string why = "-";
+    for (const auto& dg : p.conic.diagnostics) {
+        if (dg.leftIdx != m.leftEllipseIdx || dg.rightIdx != m.rightEllipseIdx) continue;
+        why = fmt::format("{} 半径={:.2f}mm 残差={:.2f}px 轴比={:.3f}",
+                          calib::ConicFailReasonName(dg.failReason),
+                          dg.reconstructedRadiusMm, dg.reprojResidualPx, dg.sectionAxisRatio);
+        break;
+    }
+    double uL = 0.0, vL = 0.0, uR = 0.0, vR = 0.0;
+    const bool hasC = center(p.ellL, m.leftEllipseIdx, uL, vL)
+                   && center(p.ellR, m.rightEllipseIdx, uR, vR);
+    JMW_LOG_INFO("07-FiveChain",
+        "[FC-EVID] {} f={} 来源={} 左目#{} {} ｜右目#{} {} ｜dv={:.1f}px du={:.1f}px "
+        "｜xyz=({:.1f},{:.1f},{:.1f})mm ｜常规校验={} ｜hold连击={} 候选池={}",
+        tag, frame, (m.message == "geom") ? "兜底补收" : "常规",
+        m.leftEllipseIdx, ell(p.ellL, m.leftEllipseIdx),
+        m.rightEllipseIdx, ell(p.ellR, m.rightEllipseIdx),
+        hasC ? (vL - vR) : 0.0, hasC ? (uL - uR) : 0.0,
+        m.centerX, m.centerY, m.centerZ, why, holdStreak, poolSize);
+}
 }   // namespace
 
 FiveChainAdapter::FiveChainAdapter(const FiveChainConfig& cfg,
@@ -537,6 +612,25 @@ void FcHarnessCompat::runMarkerChainRuns(scr::CycleProductsCompat& p, bool recor
     runMarkerChainCore(p, ops);
 }
 
+namespace {
+// ── 261205 从严门控（人工裁决：「宁可错杀，不能放一个错误进来」——扫描仪产品不容误匹配）。
+//    背景：下午真机飞点根因＝激光亮斑被认成标志点——长轴下限 15→10 放进小亮斑；几何一致
+//    校验只查同行/大小/视差半径，一串相似亮斑错配一对也能过。离线 200 帧实证内点率
+//    （落在拟合椭圆上的边缘点／该连通域全部边缘点）：真标志点 ≥0.71，亮斑串（光点＋连线段
+//    同属一个连通域）≤0.57。
+constexpr double kFcStrictMinInlierRatio = 0.65;   // 从严门①：两目椭圆内点率下限
+constexpr double kFcGeomDepthRatioMin = 0.6;       // 从严门③：补收点深度／同帧圆性来源深度中位
+constexpr double kFcGeomDepthRatioMax = 1.5;       // （坏趟远点实测为锚深的 1.55~2.17 倍）
+
+/// 从严门①单目判定：椭圆存在、拟合成功、边缘点数已知且内点率达标（无从判定＝不通过）
+bool fcStrictInlierOk(const std::vector<calib::EllipseFitCPUResult>& es, int idx) {
+    if (idx < 0 || idx >= static_cast<int>(es.size())) return false;
+    const auto& e = es[static_cast<size_t>(idx)];
+    return e.success && e.totalPointCount > 0
+        && static_cast<double>(e.inlierCount) >= kFcStrictMinInlierRatio * e.totalPointCount;
+}
+} // namespace
+
 void FcHarnessCompat::runMarkerChainCore(scr::CycleProductsCompat& p,
                                            std::unique_ptr<MarkerOps>& ops) {
     std::vector<cv::Rect> roisL, roisR;
@@ -695,12 +789,212 @@ void FcHarnessCompat::runMarkerChainCore(scr::CycleProductsCompat& p,
 
     // conic reconstruct（一步重建）
     try {
-        p.conic = ops->conic->Execute(p.ellL, p.ellR, p.mm.centerMatches);
+        // 261205 种子对下标口径修正：extractEllipseCenters 只收拟合成功项，marker_match 的
+        // centerMatches 按「仅成功项」编号；而 conic 以 p.ellL/p.ellR 全表下标取种子——原码
+        // 直接透传导致种子对错位（人工标注实证：配对实际靠 conic 的 60px 行差预筛窗，匹配
+        // 这一步等于没起作用）。此处换算回全表下标（非成功项＝−1）再交给 conic。
+        std::vector<int> cmFull(p.ellL.size(), -1);
+        {
+            std::vector<int> idxL, idxR;
+            for (size_t k = 0; k < p.ellL.size(); ++k)
+                if (p.ellL[k].success) idxL.push_back(static_cast<int>(k));
+            for (size_t k = 0; k < p.ellR.size(); ++k)
+                if (p.ellR[k].success) idxR.push_back(static_cast<int>(k));
+            const auto& cm = p.mm.centerMatches;
+            for (size_t k = 0; k < cm.size() && k < idxL.size(); ++k) {
+                if (cm[k] < 0 || cm[k] >= static_cast<int>(idxR.size())) continue;
+                cmFull[static_cast<size_t>(idxL[k])] = idxR[static_cast<size_t>(cm[k])];
+            }
+        }
+        p.conic = ops->conic->Execute(p.ellL, p.ellR, cmFull);
+        // ── 261205 从严门①：retryRoundOnShapeFail=true 时，凡有效标志点两目椭圆内点率须
+        //    ≥ kFcStrictMinInlierRatio。补做出来的椭圆与第一遍成功的椭圆算子不标记、无从
+        //    区分，而圆性检验拦不住亮斑（261205 坏趟 978 个远点里 640 个过了圆性检验）——
+        //    对全部有效点统一加门（现行配置认的真标志点实测最低 0.71，不受影响）。
+        //    缺省（补做关）不进此分支＝行为逐位不变。宁可错杀。──
+        if (cfg_.opParams("ellipse_fit").value("retryRoundOnShapeFail", false)) {
+            static std::atomic<bool> sStrictAnnounced{false};
+            if (!sStrictAnnounced.exchange(true))
+                JMW_LOG_INFO("07-FiveChain",
+                    "[FC-STRICT] 从严门①生效（补做开）：有效标志点两目内点率须 ≥{:.2f}",
+                    kFcStrictMinInlierRatio);
+            size_t gated = 0;
+            for (auto& m : p.conic.markers) {
+                if (!m.validCircle) continue;
+                if (fcStrictInlierOk(p.ellL, m.leftEllipseIdx)
+                    && fcStrictInlierOk(p.ellR, m.rightEllipseIdx))
+                    continue;
+                m.validCircle = false;
+                m.validPlane = false;
+                m.message = "gated: strictInlier";
+                ++gated;
+            }
+            if (gated > 0) {
+                p.conic.statistics.validCount -= std::min(gated, p.conic.statistics.validCount);
+                p.conic.statistics.rejectedCount += gated;
+                static std::atomic<long> sStrictGated{0};   // 会话级累计（每 100 个出一条，留痕可查）
+                const long g = static_cast<long>(gated);
+                const long tg = sStrictGated.fetch_add(g, std::memory_order_relaxed) + g;
+                if (tg / 100 != (tg - g) / 100)
+                    JMW_LOG_INFO("07-FiveChain", "[FC-STRICT] 从严门①内点率不足拦截累计 {}", tg);
+            }
+        }
         p.markersValid = static_cast<int>(p.conic.statistics.validCount);
         diagConicValid_.fetch_add(p.markersValid, std::memory_order_relaxed);
     } catch (const std::exception& e) {
         fail("conic_reconstruct", p, e.what());
         return;
+    }
+
+    // ── 261205 几何一致校验（conic 被拒种子对的兜底；config conic_reconstruct.geomFallback
+    //    =true 开，缺省关＝行为不变）。人工标注 5 帧实证：34 对真配对 conic 仅过 10 对
+    //    （NotCircle/NoRealRoot），被拒对中心行差更大（0.80 vs 0.32px）——锥面相交对近圆
+    //    椭圆的朝向噪声与中心行差敏感；而标志点位置本就由椭圆中心 Q 三角化给出（261031），
+    //    不依赖锥面相交。本兜底不换位置算法、不动配准 ≥4 门槛，只换「收不收」的判据：
+    //    ①两目中心行差 ≤ kGeomDvMaxPx；②两目面积等效半径由视差反推都与标称半径一致
+    //    （±radiusToleranceRatio，与 conic 半径闸同口径）——错配（视差偏离 >20% 或行差
+    //    >1.5px）被①②拒。法线取视线方向（n·C<0，与 conic 定向同口径）。──
+    if (cfg_.opParams("conic_reconstruct").value("geomFallback", false) && p.conic.success
+        && !calib_.Q.empty()) {
+        constexpr double kGeomDvMaxPx = 1.5;   // 真配对行差中位 0.6px；匹配窗半宽 3px 的一半
+        constexpr double kGeomSizeDiff = 0.15;  // 同一标志点两目面积等效直径相对差上限（实测 0.93）
+        const auto& cp = ops->conic->GetParams();
+        const double fx = calib_.P1.at<double>(0, 0);
+        const double tx = calib_.P2.at<double>(0, 3);
+        // ── 261205 从严门控（人工裁决「宁可错杀，不能放一个错误进来」），叠加在上面的判据之上：
+        //    ① 两目椭圆内点率 ≥ kFcStrictMinInlierRatio；② 左右目椭圆一对一（已被有效标志点
+        //    占用的椭圆不得再被补收占用）；③ 必须有锚——同帧存在圆性来源的有效标志点，且补收
+        //    点深度在锚深度中位的 [kFcGeomDepthRatioMin, kFcGeomDepthRatioMax] 倍内；无锚帧不
+        //    补收。离线 200 帧实证：已知 7 个激光亮斑样本（内点率 ≤0.57）全拦。──
+        std::vector<char> hasValid(p.ellL.size(), 0);
+        std::vector<char> usedR(p.ellR.size(), 0);
+        std::vector<double> zAnchor;
+        for (const auto& m : p.conic.markers) {
+            if (!m.validCircle) continue;
+            if (m.leftEllipseIdx >= 0 && m.leftEllipseIdx < static_cast<int>(hasValid.size()))
+                hasValid[static_cast<size_t>(m.leftEllipseIdx)] = 1;
+            if (m.rightEllipseIdx >= 0 && m.rightEllipseIdx < static_cast<int>(usedR.size()))
+                usedR[static_cast<size_t>(m.rightEllipseIdx)] = 1;
+            if (m.message != "geom") zAnchor.push_back(m.centerZ);
+        }
+        std::sort(zAnchor.begin(), zAnchor.end());
+        const double zMed = zAnchor.empty() ? 0.0 : zAnchor[zAnchor.size() / 2];
+        const bool anchored = !zAnchor.empty();
+        static std::atomic<bool> sGeomAnnounced{false};
+        if (!sGeomAnnounced.exchange(true))
+            JMW_LOG_INFO("07-FiveChain",
+                "[FC-GEOM] 几何一致校验兜底启用·从严门控：两目内点率≥{:.2f}／左右目椭圆一对一／"
+                "须有锚（同帧圆性有效点）且深度在锚深度 {:.1f}~{:.1f} 倍内，无锚不补收",
+                kFcStrictMinInlierRatio, kFcGeomDepthRatioMin, kFcGeomDepthRatioMax);
+        static std::atomic<long> sGeomNoAnchor{0};   // 无锚帧累计（每 500 帧出一条，留痕可查）
+        if (!anchored) {
+            const long tn = sGeomNoAnchor.fetch_add(1, std::memory_order_relaxed) + 1;
+            if (tn % 500 == 0)
+                JMW_LOG_INFO("07-FiveChain",
+                    "[FC-GEOM] 几何一致校验兜底：无锚帧累计 {}（圆性有效点为 0，按设计不补收）", tn);
+        }
+        if (fx > 0.0 && tx < 0.0 && anchored) {
+            const double B = -tx / fx;
+            const double tol = cp.radiusToleranceRatio * cp.nominalRadiusMm;
+            // 配对不依赖 marker_match 的 centerMatches——它按「仅成功项」编号（extractEllipseCenters
+            // 只收成功项），与 p.ellR 全表下标不同口径；这里直接按行差找右目候选并要求唯一
+            std::vector<int> okR;
+            for (size_t j = 0; j < p.ellR.size(); ++j)
+                if (p.ellR[j].success) okR.push_back(static_cast<int>(j));
+            int added = 0;
+            long rejInlier = 0, rejBand = 0;   // 从严门拦截计数（诊断留痕）
+            for (size_t i = 0; i < p.ellL.size(); ++i) {
+                if (hasValid[i]) continue;
+                const auto& eL = p.ellL[i];
+                if (!eL.success) continue;
+                if (!fcStrictInlierOk(p.ellL, static_cast<int>(i))) { ++rejInlier; continue; }   // 从严门①
+                int match = -1;
+                for (const int j : okR) {
+                    if (usedR[static_cast<size_t>(j)]) continue;   // 从严门②
+                    if (!fcStrictInlierOk(p.ellR, j)) continue;     // 从严门①
+                    const auto& eR = p.ellR[static_cast<size_t>(j)];
+                    const double du = eL.centerX - eR.centerX;
+                    const double dv = eL.centerY - eR.centerY;
+                    if (!(du > 0.0) || !(std::abs(dv) <= kGeomDvMaxPx)) continue;
+                    const double sL = std::sqrt(eL.majorAxis * eL.minorAxis);
+                    const double sR = std::sqrt(eR.majorAxis * eR.minorAxis);
+                    if (!(std::abs(sL - sR) <= kGeomSizeDiff * std::max(sL, sR))) continue;   // 同一标志点两目视大小一致
+                    const double rL = 0.5 * sL * B / du;
+                    const double rR = 0.5 * sR * B / du;
+                    if (!(std::abs(rL - cp.nominalRadiusMm) <= tol)
+                        || !(std::abs(rR - cp.nominalRadiusMm) <= tol)) continue;
+                    if (match >= 0) { match = -2; break; }   // 多于一个候选＝歧义，不收
+                    match = j;
+                }
+                if (match < 0) continue;
+                const int j = match;
+                const auto& eR = p.ellR[static_cast<size_t>(j)];
+                const double du = eL.centerX - eR.centerX;
+                const double rL = 0.5 * std::sqrt(eL.majorAxis * eL.minorAxis) * B / du;
+                const double rR = 0.5 * std::sqrt(eR.majorAxis * eR.minorAxis) * B / du;
+                // Q 三角化（与 261031 Q 基准块同式；这里先填位置，供该块 30mm 合理性门比对）
+                const cv::Matx44d& Qm = calib_.Q;
+                const double uL = eL.centerX, vL = eL.centerY;
+                const double X = Qm(0,0)*uL + Qm(0,1)*vL + Qm(0,2)*du + Qm(0,3);
+                const double Y = Qm(1,0)*uL + Qm(1,1)*vL + Qm(1,2)*du + Qm(1,3);
+                const double Z = Qm(2,0)*uL + Qm(2,1)*vL + Qm(2,2)*du + Qm(2,3);
+                const double W = Qm(3,0)*uL + Qm(3,1)*vL + Qm(3,2)*du + Qm(3,3);
+                if (!(std::abs(W) > 1e-12)) continue;
+                const double qX = X / W, qY = Y / W, qZ = Z / W;
+                if (!std::isfinite(qX) || !std::isfinite(qY) || !std::isfinite(qZ)) continue;
+                if (!(qZ >= cp.depthMinMm && qZ <= cp.depthMaxMm)) continue;
+                if (!(qZ >= kFcGeomDepthRatioMin * zMed && qZ <= kFcGeomDepthRatioMax * zMed)) {
+                    ++rejBand;   // 从严门③：深度须在锚深度带内
+                    continue;
+                }
+                const double cn = std::sqrt(qX * qX + qY * qY + qZ * qZ);
+                if (!(cn > 0.0)) continue;
+                const double nx = -qX / cn, ny = -qY / cn, nz = -qZ / cn;   // 视线法线，n·C<0
+                calib::MarkerReconstructResult mk;
+                mk.leftEllipseIdx = static_cast<int>(i);
+                mk.rightEllipseIdx = j;
+                mk.centerX = qX;
+                mk.centerY = qY;
+                mk.centerZ = qZ;
+                mk.normalX = nx;
+                mk.normalY = ny;
+                mk.normalZ = nz;
+                mk.validPlane = true;
+                mk.validCircle = true;
+                mk.circleFit.centerX = qX;
+                mk.circleFit.centerY = qY;
+                mk.circleFit.centerZ = qZ;
+                mk.circleFit.radius = 0.5 * (rL + rR);
+                mk.planeFit.nx = nx;
+                mk.planeFit.ny = ny;
+                mk.planeFit.nz = nz;
+                mk.planeFit.d = -(nx * qX + ny * qY + nz * qZ);
+                mk.planeFit.centroidX = qX;
+                mk.planeFit.centroidY = qY;
+                mk.planeFit.centroidZ = qZ;
+                mk.message = "geom";
+                p.conic.markers.push_back(std::move(mk));
+                usedR[static_cast<size_t>(j)] = 1;   // 从严门②
+                ++added;
+            }
+            if (rejInlier > 0 || rejBand > 0) {
+                static std::atomic<long> sGeomRejI{0}, sGeomRejB{0};   // 会话级累计（各每 100 个出一条）
+                const long ti = sGeomRejI.fetch_add(rejInlier, std::memory_order_relaxed) + rejInlier;
+                const long tb = sGeomRejB.fetch_add(rejBand, std::memory_order_relaxed) + rejBand;
+                if (ti / 100 != (ti - rejInlier) / 100 || tb / 100 != (tb - rejBand) / 100)
+                    JMW_LOG_INFO("07-FiveChain",
+                        "[FC-GEOM] 从严门拦截累计：内点率不足 {}／深度带外 {}", ti, tb);
+            }
+            if (added > 0) {
+                p.markersValid += added;
+                p.conic.statistics.validCount += static_cast<size_t>(added);
+                diagConicValid_.fetch_add(added, std::memory_order_relaxed);
+                static std::atomic<long> sGeomAdded{0};   // 会话级累计（每 500 个出一条，留痕可查）
+                const long tot = sGeomAdded.fetch_add(added, std::memory_order_relaxed) + added;
+                if (tot / 500 != (tot - added) / 500)
+                    JMW_LOG_INFO("07-FiveChain", "[FC-GEOM] 几何一致校验兜底累计 {} 个标志点", tot);
+            }
+        }
     }
 
     // ── 261031 Q 基准三角化（DUAL-Z 根治）：conic 锥面相交与激光 Q 三角化
@@ -836,7 +1130,224 @@ bool fcDetectRegularGrid(const std::vector<cv::Point3d>& pts, double cvTol = 0.0
 }
 } // namespace
 
-void FcHarnessCompat::runRegistration(scr::CycleProductsCompat& p, bool record) {
+// ============================================================================
+// 【261205 配准连贯性诊断】纯观测件——类型/线程契约见 harness.h RegFuseDiag。
+// 码表名同时是 [FC-REGDIAG]/[FC-REGSUM] 的字段值（分析脚本按名归并）：
+//   mk（标志点链断链级）  nomask=链未跑（掩膜缺/读帧墓碑/RLE 溢出） ccl split zernike
+//                         merge undist ellipse0=无椭圆 match=双目失败 pair0=零配对
+//                         conic0=有配对全被拒 ok=有有效点
+//   gate（光流）          adopt=采纳 opfail=算子失败 few=匹配数<采纳门(首帧2/后续4)
+//                         jump=跳变门 drift=漂移门
+//   loss（光流主流失门）  dist=帧间位移≥匹配门 normal=法线夹角≥门 gid=上帧点无编号
+//                         lib=编号-地图守卫(>2×匹配门)
+//   blk（兜底拦截门）     ok nopre=无上帧状态或地图空 normopp=法线双峰 throttle=节流
+//                         未跑 sel=子集<3 opfail few=匹配<fuseMinMatched rmse=残差≥门
+//                         jump=跳变门 exc=异常
+// ============================================================================
+namespace {
+
+template <class T, size_t N> constexpr size_t fcArrLen(const T (&)[N]) { return N; }
+
+// env JMW_FC_REGDIAG：0=关；1（缺省）=非成功帧/迁移帧限频 ≥200ms；2=逐帧不限频
+int fcRegDiagLevel() {
+    static const int lv = [] {
+        const char* e = getenv("JMW_FC_REGDIAG");
+        return e ? atoi(e) : 1;
+    }();
+    return lv;
+}
+
+constexpr const char* kFcRegSrcName[] = {"first", "flow", "fuse", "hold", "skip"};
+constexpr const char* kFcRdMkName[] = {"nomask", "ccl", "split", "zernike", "merge", "undist",
+                                       "ellipse0", "match", "pair0", "conic0", "ok"};
+constexpr const char* kFcRdFlowName[] = {"none", "adopt", "opfail", "few", "jump", "drift"};
+constexpr const char* kFcRdLossName[] = {"none", "dist", "normal", "gid", "lib"};
+constexpr const char* kFcRdFuseName[] = {"ok", "nopre", "normopp", "throttle", "sel",
+                                         "opfail", "few", "rmse", "jump", "exc"};
+constexpr const char* kFcRdDtName[FcHarnessCompat::kRdDtBinN] =
+    {"lt10", "10-20", "20-40", "40-80", "80-160", "ge160"};
+static_assert(fcArrLen(kFcRegSrcName) == 5, "src 表");
+static_assert(fcArrLen(kFcRdMkName) == FcHarnessCompat::kRdMkStageCount, "mk 表与枚举不同步");
+static_assert(fcArrLen(kFcRdFlowName) == FcHarnessCompat::kRdFlowGateCount, "flow 表与枚举不同步");
+static_assert(fcArrLen(kFcRdLossName) == FcHarnessCompat::kRdLossCount, "loss 表与枚举不同步");
+static_assert(fcArrLen(kFcRdFuseName) == FcHarnessCompat::kRdFuseBlockCount, "fuse 表与枚举不同步");
+
+// regSource → rdSrc_ 下标（kFcRegSrcName 同序；非上述四类一律记 skip）
+int fcRegSrcCode(const std::string& s) {
+    if (s == "first") return 0;
+    if (s == "flow") return 1;
+    if (s == "fuse") return 2;
+    if (s == "hold") return 3;
+    return 4;
+}
+
+int fcRegHistIdx(int v) {
+    if (v < 0) return 0;
+    return v >= FcHarnessCompat::kRdHistN ? FcHarnessCompat::kRdHistN - 1 : v;
+}
+
+int fcRegDtBin(float ms) {
+    if (ms < 10.f) return 0;
+    if (ms < 20.f) return 1;
+    if (ms < 40.f) return 2;
+    if (ms < 80.f) return 3;
+    if (ms < 160.f) return 4;
+    return 5;
+}
+
+// 图像亮度/饱和度抽样（16px 网格≈9.3k 像素/图——逐帧全图 mean/countNonZero 在
+// reg 线程太贵）。CV_8UC1 宿主 Mat（桥裁剪 clone / 直通浅拷视图均适用）。
+// 饱和口径＝像素值≥250 的占比%（与 261205 现场「左相机 35% 饱和」分析同式）。
+void fcRegImgStat(const cv::Mat& img, float& mean, float& sat) {
+    mean = -1.f;
+    sat = -1.f;
+    if (img.empty() || img.type() != CV_8UC1) return;
+    constexpr int kStep = 16;
+    double sum = 0.0;
+    long n = 0, s = 0;
+    for (int y = 0; y < img.rows; y += kStep) {
+        const uchar* row = img.ptr<uchar>(y);
+        for (int x = 0; x < img.cols; x += kStep) {
+            const int v = row[x];
+            sum += v;
+            ++n;
+            if (v >= 250) ++s;
+        }
+    }
+    if (n == 0) return;
+    mean = static_cast<float>(sum / static_cast<double>(n));
+    sat = static_cast<float>(100.0 * static_cast<double>(s) / static_cast<double>(n));
+}
+
+// —— [FC-REGSUM] 会话累计快照（reg 线程只加；collector 快照差分出窗口）——
+struct FcRegSumSnap {
+    long src[5];
+    long mk[FcHarnessCompat::kRdMkStageCount];
+    long flowGate[FcHarnessCompat::kRdFlowGateCount];
+    long flowLoss[FcHarnessCompat::kRdLossCount];
+    long fuse[FcHarnessCompat::kRdFuseBlockCount];
+    long det[FcHarnessCompat::kRdHistN];
+    long valid[FcHarnessCompat::kRdHistN];
+    long dt[FcHarnessCompat::kRdDtBinN];
+    long calls, meanLx10, satFrames;
+};
+template <size_t N>
+void fcRdLoad(const std::atomic<long> (&a)[N], long (&o)[N]) {
+    for (size_t k = 0; k < N; ++k) o[k] = a[k].load(std::memory_order_relaxed);
+}
+void fcRdLoad(FcHarnessCompat& h, FcRegSumSnap& s) {
+    fcRdLoad(h.rdSrc_, s.src);
+    fcRdLoad(h.rdMk_, s.mk);
+    fcRdLoad(h.rdFlowGate_, s.flowGate);
+    fcRdLoad(h.rdFlowLoss_, s.flowLoss);
+    fcRdLoad(h.rdFuseBlock_, s.fuse);
+    fcRdLoad(h.rdDet_, s.det);
+    fcRdLoad(h.rdValid_, s.valid);
+    fcRdLoad(h.rdDt_, s.dt);
+    s.calls = h.rdCalls_.load(std::memory_order_relaxed);
+    s.meanLx10 = h.rdMeanLx10_.load(std::memory_order_relaxed);
+    s.satFrames = h.rdSatFrames_.load(std::memory_order_relaxed);
+}
+
+// collector 线程侧窗口量（激光点去向/云增量/桥跳帧——reg 线程同帧看不到，只能
+// 在 collector 记：E 段在配准之后才产出，reg 线程的 laserPoints3D 尚为 0）
+struct FcRegSumWin {
+    long long frames = 0;
+    long long laserRecon = 0, laserFused = 0, laserDropped = 0, laserOkZero = 0;
+    long long cloudPrev = 0, skipPrev = 0, servedPrev = 0;   // long long：点数/帧数会话累计可超 2^31
+    void reset() { frames = laserRecon = laserFused = laserDropped = laserOkZero = 0; }
+};
+
+std::string fcRegSumLine(const FcRegSumSnap& cur, const FcRegSumSnap& prev, double winS,
+                         const FcRegSumWin& w, long long cloud, long long skip,
+                         long long served, bool final) {
+    auto d = [](long a, long b) { return a - b; };
+    std::string s;
+    s.reserve(768);
+    const long regN = d(cur.calls, prev.calls);
+    s += fmt::format("[FC-REGSUM]{} win={:.2f}s frames={} reg={} fps={:.0f}",
+                     final ? "(final)" : "", winS > 0.0 ? winS : 1e-3, w.frames, regN,
+                     winS > 0.0 ? static_cast<double>(regN) / winS : 0.0);
+    s += " | dtms";
+    for (int k = 0; k < FcHarnessCompat::kRdDtBinN; ++k)
+        s += fmt::format(" {}={}", kFcRdDtName[k], d(cur.dt[k], prev.dt[k]));
+    s += fmt::format(" | bridge skip=+{} served=+{}", skip - w.skipPrev, served - w.servedPrev);
+    auto arr = [&](const char* title, const char* const* names, const long* a, const long* b,
+                   int n, int from) {
+        s += std::string(" | ") + title;
+        for (int k = from; k < n; ++k) s += fmt::format(" {}={}", names[k], a[k] - b[k]);
+    };
+    arr("src", kFcRegSrcName, cur.src, prev.src, 5, 0);
+    arr("mk", kFcRdMkName, cur.mk, prev.mk, FcHarnessCompat::kRdMkStageCount, 0);
+    // det/valid 直方并桶：0 / 1-3 / 4-5 / 6-8 / 9+
+    auto grp = [&](const long* a, const long* b, long (&o)[5]) {
+        long t[FcHarnessCompat::kRdHistN];
+        for (int k = 0; k < FcHarnessCompat::kRdHistN; ++k) t[k] = a[k] - b[k];
+        o[0] = t[0];
+        o[1] = t[1] + t[2] + t[3];
+        o[2] = t[4] + t[5];
+        o[3] = t[6] + t[7] + t[8];
+        o[4] = 0;
+        for (int k = 9; k < FcHarnessCompat::kRdHistN; ++k) o[4] += t[k];
+    };
+    static const char* const kGrp[5] = {"0", "1-3", "4-5", "6-8", "9plus"};
+    long g[5];
+    auto grpStr = [&](const char* title, const long (&o)[5]) {
+        s += std::string(" | ") + title;
+        for (int k = 0; k < 5; ++k) s += fmt::format(" {}={}", kGrp[k], o[k]);
+    };
+    grp(cur.det, prev.det, g);
+    grpStr("det", g);
+    grp(cur.valid, prev.valid, g);
+    grpStr("valid", g);
+    arr("gate", kFcRdFlowName, cur.flowGate, prev.flowGate, FcHarnessCompat::kRdFlowGateCount, 1);
+    arr("loss", kFcRdLossName, cur.flowLoss, prev.flowLoss, FcHarnessCompat::kRdLossCount, 1);
+    arr("fuseblk", kFcRdFuseName, cur.fuse, prev.fuse, FcHarnessCompat::kRdFuseBlockCount, 0);
+    s += fmt::format(" | laser recon={} fused={} dropped={} okZero={}",
+                     w.laserRecon, w.laserFused, w.laserDropped, w.laserOkZero);
+    s += fmt::format(" | cloud +{}={}", cloud - w.cloudPrev, cloud);
+    if (regN > 0) {
+        s += fmt::format(" | img Lmean={:.1f} satFrames={:.0f}%",
+                         static_cast<double>(d(cur.meanLx10, prev.meanLx10)) / (10.0 * regN),
+                         100.0 * static_cast<double>(d(cur.satFrames, prev.satFrames))
+                             / static_cast<double>(regN));
+    } else {
+        s += " | img Lmean=- satFrames=-";
+    }
+    return s;
+}
+
+void fcRegSumLog(FcHarnessCompat& h, FcRegSumSnap& prev, FcRegSumWin& w,
+                 std::chrono::steady_clock::time_point tPrev, long long cloud, long long skip,
+                 long long served, bool final) {
+    FcRegSumSnap cur;
+    fcRdLoad(h, cur);
+    const double winS = std::chrono::duration<double>(
+        std::chrono::steady_clock::now() - tPrev).count();
+    const std::string line = fcRegSumLine(cur, prev, winS, w, cloud, skip, served, final);
+    JMW_LOG_INFO("07-FiveChain", "{}", line);
+    prev = cur;
+    w.reset();
+    w.cloudPrev = cloud;
+    w.skipPrev = skip;
+    w.servedPrev = served;
+}
+
+// 兜底单路出线串：实跑＝sel/m/c(原始对应数)/rmse/拦截门；未实跑＝拦截门（0=无记录→"-"）
+std::string fcRdPathStr(int tried, int sel, int m, int corr, float r, int blk) {
+    if (tried) return fmt::format("sel={} m={} c={} r={:.2f} blk={}", sel, m, corr, r,
+                                  kFcRdFuseName[blk]);
+    return blk != 0 ? fmt::format("blk={}", kFcRdFuseName[blk]) : std::string("-");
+}
+
+} // namespace
+
+// ---------------------------------------------------------------------------
+// runRegistrationImpl — 原沙盒 runRegistration 函数体（261025 对拍补全）。
+// 【261205 配准连贯性诊断】只插入 regFuseDiag_ 观测赋值——门限判定、分支结构、
+// 采纳逻辑逐字未动；逐帧日志/窗口计数在包装 runRegistration → regDiagEnd。
+// ---------------------------------------------------------------------------
+void FcHarnessCompat::runRegistrationImpl(scr::CycleProductsCompat& p, bool record) {
     (void)record;
     // 基线：先置上帧 R/T（hold 路径即保留此值）
     if (!prevState_.empty()) {
@@ -919,6 +1430,7 @@ void FcHarnessCompat::runRegistration(scr::CycleProductsCompat& p, bool record) 
                 }
             } else if (p.regFlow.statistics.rmse > driftRatio * flowRmseBaselineMed_) {
                 driftRejected = true;
+                regFuseDiag_.flowGate = kRdFlowDrift;   // 261205 诊断
                 p.flowMessageDiag += " [drift-gate: rmse>"
                                      + std::to_string(driftRatio * flowRmseBaselineMed_)
                                      + " = " + std::to_string(driftRatio) + "x baseline]";
@@ -977,6 +1489,7 @@ void FcHarnessCompat::runRegistration(scr::CycleProductsCompat& p, bool record) 
                 (tr - 1.0) / 2.0))) * 180.0 / CV_PI;
             if ((sJumpMm > 0 && jumpMm > jumpGateMm) || angDeg > angGateDeg) {
                 flowOkGated = false;
+                regFuseDiag_.flowGate = kRdFlowJump;     // 261205 诊断
                 p.flowMessageDiag += " [jump-gate: dT=" + std::to_string(jumpMm)
                                    + "mm ang=" + std::to_string(angDeg)
                                    + "deg gate=" + std::to_string(jumpGateMm) + "mm]";
@@ -985,6 +1498,7 @@ void FcHarnessCompat::runRegistration(scr::CycleProductsCompat& p, bool record) 
         }
         if (flowOkGated) {
             p.regSource = prevState_.empty() ? "first" : "flow";
+            regFuseDiag_.flowGate = kRdFlowAdopt;        // 261205 诊断
             p.regMatched = static_cast<int>(p.regFlow.getMatchedCount());
             adoptRegistration(p.regFlow, p);
             lastRegSuccessTime_ = std::chrono::steady_clock::now();
@@ -1017,7 +1531,9 @@ void FcHarnessCompat::runRegistration(scr::CycleProductsCompat& p, bool record) 
             }
             // 法线合理性门：双峰法线（正反混合）拒走兜底（折中解不如拒绝）
             lastNormalOpposeRatio_ = checkNormalPlausibility(cur.normals);
+            regFuseDiag_.normOpp = static_cast<float>(lastNormalOpposeRatio_ * 100.0);   // 261205 诊断
             if (lastNormalOpposeRatio_ > 0.25) {
+                regFuseDiag_.fuseBlock = kRdFuseNormOpp;   // 261205 诊断
                 JMW_LOG_WARN("07-FiveChain",
                     "[fivechain] 法线双峰（反对占比 {:.1f}%>25%）——拒走兜底",
                     lastNormalOpposeRatio_ * 100.0);
@@ -1031,13 +1547,31 @@ void FcHarnessCompat::runRegistration(scr::CycleProductsCompat& p, bool record) 
                 std::vector<int> sel;
                 if (holdStreak_ <= 15) {
                     sel = cullByView(cur, libMax);
-                    if (sel.size() >= 3)
+                    if (sel.size() >= 3) {
                         p.regFuse = fuseExecute(cur, sel);
+                        // 261205 诊断：快路径实跑结果（只读）
+                        regFuseDiag_.fastTried = 1;
+                        regFuseDiag_.fastSel = static_cast<int>(sel.size());
+                        regFuseDiag_.fastMatched = static_cast<int>(p.regFuse.matchedCount);
+                        regFuseDiag_.fastCorr = static_cast<int>(p.regFuse.totalCorrespondences);
+                        regFuseDiag_.fastRmse = static_cast<float>(p.regFuse.rmse);
+                    } else {
+                        regFuseDiag_.fastBlock = kRdFuseSel;
+                    }
+                } else {
+                    regFuseDiag_.fastBlock = kRdFuseThrottle;   // 快路径停手（hold 连击 >15）
                 }
                 bool fuseOk = acceptFuse(p.regFuse);
                 bool fromSlow = false;      // 本帧胜出解是否来自慢路径
                 std::vector<int> sel2;      // 慢路径子集（胜出时译下标）
                 const bool slowPathTurn = holdStreak_ <= 15 || (holdStreak_ % 3) == 0;
+                // 261205 诊断：快路径拦截门（acceptFuse 三条件同序拆解——只读）
+                if (!fuseOk && regFuseDiag_.fastTried != 0) {
+                    regFuseDiag_.fastBlock = !p.regFuse.success ? kRdFuseOpFail
+                        : (static_cast<int>(p.regFuse.matchedCount) < cfg_.runtime.fuseMinMatched
+                               ? kRdFuseFew : kRdFuseRmse);
+                }
+                if (!slowPathTurn) regFuseDiag_.slowBlock = kRdFuseThrottle;   // 非慢路径轮次
                 if (!fuseOk && slowPathTurn) {
                     // 索引重建节流（≥5 帧才重建；旧索引仍可查）
                     if (libIndexVersion_ != libVersion_
@@ -1053,8 +1587,24 @@ void FcHarnessCompat::runRegistration(scr::CycleProductsCompat& p, bool record) 
                         if (sel2.size() >= 3 && sel2 != sel) {
                             p.regFuse = fuseExecute(cur, sel2);
                             fromSlow = true;
+                            // 261205 诊断：慢路径实跑结果（只读）
+                            regFuseDiag_.slowTried = 1;
+                            regFuseDiag_.slowSel = static_cast<int>(sel2.size());
+                            regFuseDiag_.slowMatched = static_cast<int>(p.regFuse.matchedCount);
+                            regFuseDiag_.slowCorr = static_cast<int>(p.regFuse.totalCorrespondences);
+                            regFuseDiag_.slowRmse = static_cast<float>(p.regFuse.rmse);
                             fuseOk = acceptFuse(p.regFuse);
+                            if (!fuseOk) {
+                                regFuseDiag_.slowBlock = !p.regFuse.success ? kRdFuseOpFail
+                                    : (static_cast<int>(p.regFuse.matchedCount)
+                                           < cfg_.runtime.fuseMinMatched
+                                           ? kRdFuseFew : kRdFuseRmse);
+                            }
+                        } else {
+                            regFuseDiag_.slowBlock = kRdFuseSel;   // 查询子集不足/与快路径同子集
                         }
+                    } else {
+                        regFuseDiag_.slowBlock = kRdFuseSel;       // 三角索引空
                     }
                 }
                 p.fuseSlowPath = fromSlow && fuseOk;
@@ -1069,8 +1619,17 @@ void FcHarnessCompat::runRegistration(scr::CycleProductsCompat& p, bool record) 
                         && p.regFuse.matchedCount < 7 && !fromSlow) {
                         fuseOk = false;
                         p.regFuse.message = "jump gate: 大跳且支持不足且未经慢路径复核，判 hold";
+                        regFuseDiag_.fuseBlock = kRdFuseJump;   // 261205 诊断
                     }
                 }
+                // 261205 诊断：帧级兜底拦截门——成功=ok；否则取「最后实跑路径」的
+                // 单路门；两路都没实跑则取首个非零单路门（都没有＝节流）
+                regFuseDiag_.fuseBlock = fuseOk ? static_cast<int>(kRdFuseOk)
+                    : (regFuseDiag_.slowTried != 0 ? regFuseDiag_.slowBlock
+                       : (regFuseDiag_.fastTried != 0 ? regFuseDiag_.fastBlock
+                          : (regFuseDiag_.slowBlock != 0 ? regFuseDiag_.slowBlock
+                             : (regFuseDiag_.fastBlock != 0 ? regFuseDiag_.fastBlock
+                                : static_cast<int>(kRdFuseThrottle)))));
                 if (fuseOk) {
                     p.regSource = "fuse";
                     p.regMatched = static_cast<int>(p.regFuse.matchedCount);
@@ -1084,14 +1643,23 @@ void FcHarnessCompat::runRegistration(scr::CycleProductsCompat& p, bool record) 
                     for (size_t j = 0; j < usedSel.size(); ++j)
                         libIdxOfPair[j] = usedSel[j];
                     std::vector<int> gidByIndex(globalSet_.positions.size(), -1);
-                    for (const auto& kv : globalIndexById_)
-                        if (kv.second < gidByIndex.size()) gidByIndex[kv.first] = kv.second;
+                    for (const auto& kv : globalIndexById_)   // 261205 更正：本表是「地图下标→编号」，
+                        if (kv.second < gidByIndex.size()) gidByIndex[kv.second] = kv.first;   // 原写反，仅因号与下标恰好相等未出错
                     prevState_.rawPositions.clear();
                     prevState_.rawNormals.clear();
                     prevState_.globalIds.clear();
                     prevState_.R = p.regFuse.R;
                     prevState_.T = p.regFuse.T;
-                    constexpr double kMergeRadiusMm = 2.0;   // 与 verifyGate 同口径
+                    // 261205 地图身份合并半径（config map_identity.mergeRadiusMm，缺省 10mm）
+                    const double mapMergeMm = fcMapMergeMmOf(cfg_.operators);
+                    const long long frameNo =   // 发号留痕用（单调帧号）
+                        static_cast<long long>(cycleCount_.load(std::memory_order_relaxed));
+                    static std::atomic<bool> sMapIdAnnounced{false};
+                    if (!sMapIdAnnounced.exchange(true))
+                        JMW_LOG_INFO("07-FiveChain",
+                            "[FC-MAPID] 地图身份只看位置（不看来源/法线）：合并半径 {:.1f}mm"
+                            "（config map_identity.mergeRadiusMm），新建下限 {:.1f}mm",
+                            mapMergeMm, 2.0 * mapMergeMm);
                     int gi = 0;
                     p.fuseMarkerGids.clear();
                     p.fuseMarkerGids.reserve(p.conic.markers.size());
@@ -1119,43 +1687,42 @@ void FcHarnessCompat::runRegistration(scr::CycleProductsCompat& p, bool record) 
                                               Rf(1,0)*n(0) + Rf(1,1)*n(1) + Rf(1,2)*n(2),
                                               Rf(2,0)*n(0) + Rf(2,1)*n(1) + Rf(2,2)*n(2));
                         if (gid < 0) {
-                            // 未匹配点：合并半径内归并旧号（须过有向法线门），
-                            // 否则会话计数器发新号入图
-                            double bestD = 1e30;
-                            int nearLib = -1;
-                            for (size_t li = 0; li < globalSet_.positions.size(); ++li) {
-                                const double dx = gpos.x - globalSet_.positions[li].x;
-                                const double dy = gpos.y - globalSet_.positions[li].y;
-                                const double dz = gpos.z - globalSet_.positions[li].z;
-                                const double d = std::sqrt(dx*dx + dy*dy + dz*dz);
-                                if (d < bestD) { bestD = d; nearLib = static_cast<int>(li); }
-                            }
-                            const double mergeNormalMinCos = std::cos(
-                                fuseParams_.triangleNormalMaxAngleDeg * CV_PI / 180.0);
-                            if (nearLib >= 0 && bestD < kMergeRadiusMm
-                                && gidByIndex[nearLib] >= 0
-                                && gnorm.dot(globalSet_.normals[static_cast<size_t>(nearLib)])
-                                       >= mergeNormalMinCos)
-                                gid = gidByIndex[nearLib];
-                            else {
-                                gid = nextGid_++;
-                                // 【诊断 261115】JMW_FC_MINTLOG=1：新号发射打印（定位
-                                //「同位置双标志点」——两个近距 gid 的诞生帧/坐标/最近距
-                                // 一眼可见；正式功能不受影响，默认关）
-                                static const bool sMintLog = [] {
-                                    const char* e = getenv("JMW_FC_MINTLOG");
-                                    return e != nullptr && e[0] == '1';
-                                }();
-                                if (sMintLog)
-                                    fprintf(stderr,
-                                            "[MINT] 新号 gid=%d xyz=(%.2f,%.2f,%.2f) "
-                                            "最近邻距=%.2fmm（%s）\n",
-                                            gid, gpos.x, gpos.y, gpos.z, bestD,
-                                            nearLib < 0
-                                                ? "库空"
-                                                : (bestD < kMergeRadiusMm
-                                                       ? "法线门拒"
-                                                       : "超合并半径"));
+                            // 未匹配点：261205 统一口径——只按位置判身份并入旧号／离所有地图点都远
+                            // 即发新号／拿不准不入图（fc_map_admission.h，与帧间跟踪收编同一函数；
+                            // 本路径取「首见即发号」，不看、不动候选池）。原「2mm 合并半径＋有向
+                            // 法线门」废止（法线门对新校验补收的标志点必拒 → 同一标志点重复发号：
+                            // 真机地图 181 点 vs 工件 20 个真标志点）。
+                            // 261205 晚注：本路径首见即发号意味着只闪现一帧的误检出也会实时入图
+                            //（真机趟 gid=20，离最近真点 49.7mm）。曾试过改为先当候选、二次复观测才
+                            // 发号：399 帧回放实测定位成功帧 303→266（前沿只被扫到一帧的真点晚一帧
+                            // 入图 → 临界帧丢定位 → 级联），与「扫描要连贯」冲突，撤销。改在全局
+                            // 优化输入处设门：FrameObsAccumulator::setMinObsPerMarker（全程被观测
+                            // <2 帧的标志点不进终版／导出／续扫基准），实时定位行为不变。
+                            const fc::FcAdmitResult adm = fc::fcAdmitObservation(
+                                globalSet_.positions, gpos, gnorm, candidates_, mapMergeMm, 1, frameNo);
+                            if (adm.action == fc::FcAdmit::MergeExisting
+                                && adm.mapIndex < static_cast<int>(gidByIndex.size())
+                                && gidByIndex[adm.mapIndex] >= 0) {
+                                gid = gidByIndex[adm.mapIndex];   // 同一个标志点：并入旧号
+                            } else if (adm.action == fc::FcAdmit::Mint) {
+                                gid = nextGid_++;          // 新标志点：发新号
+                                if (fcMintLogOn()) {
+                                    JMW_LOG_INFO("07-FiveChain",
+                                        "[FC-MINT] 路径=fuse 新号 gid={} xyz=({:.1f},{:.1f},{:.1f}) 离最近地图点 {:.1f}mm"
+                                        "｜首见即发号 帧 {}",
+                                        gid, gpos.x, gpos.y, gpos.z, adm.d1, frameNo);
+                                    fcLogSightingEvidence("fuse-发号", m, p, holdStreak_,
+                                                          candidates_.size(), frameNo);
+                                }
+                            } else {
+                                // 拿不准（两门之间／同时靠近两个地图点）：本帧不入图、不发号；
+                                // 留在帧间状态里（无编号），下一帧再判
+                                p.fuseMarkerGids.push_back(-1);
+                                prevState_.rawPositions.push_back(c);
+                                prevState_.rawNormals.push_back(n);
+                                prevState_.globalIds.push_back(-1);
+                                ++gi;
+                                continue;
                             }
                         }
                         p.fuseMarkerGids.push_back(gid);   // 261103 fuse 帧观测入链旁路
@@ -1200,6 +1767,7 @@ void FcHarnessCompat::runRegistration(scr::CycleProductsCompat& p, bool record) 
             }   // 法线合理性通过分支闭合
         } else {
             p.regSource = "hold";
+            regFuseDiag_.fuseBlock = kRdFuseNoPre;   // 261205 诊断：prevState 空或地图空
         }
         // hold 连击记账（捞点半径自适应＋停手门）；非 hold 即清零
         if (p.regSource == "hold") ++holdStreak_;
@@ -1213,8 +1781,412 @@ void FcHarnessCompat::runRegistration(scr::CycleProductsCompat& p, bool record) 
         fail("registration", p, e.what());
         p.regSource = "hold";
         diagRegHold_.fetch_add(1, std::memory_order_relaxed);
+        regFuseDiag_.fuseBlock = kRdFuseExc;   // 261205 诊断
     }
     // hold/skip：保留基线上帧 R/T（prevState 停在上一次成功帧）
+}
+
+// ---------------------------------------------------------------------------
+// 【261205 配准连贯性诊断】包装层——见 harness.h RegFuseDiag。纯观测：本层只读
+// 产物/状态，唯一写入是 regFuseDiag_ 与 rd* 计数（诊断自有量）。
+// ---------------------------------------------------------------------------
+void FcHarnessCompat::runRegistration(scr::CycleProductsCompat& p, bool record) {
+    const int lv = fcRegDiagLevel();
+    if (lv <= 0) {
+        runRegistrationImpl(p, record);
+        return;
+    }
+    if (!regCfgLogged_) {          // [FC-REGCFG] 每会话一条：生效门限
+        regCfgLogged_ = true;
+        regDiagLogConfig();
+    }
+    const auto t0 = std::chrono::steady_clock::now();
+    regDiagBegin(p, t0);
+    // 上帧状态快照：impl 采纳后会重建 prevState_，探针要的是「配准前」的上帧
+    calib::PrevFrameState prevSnap;
+    if (!prevState_.empty()) prevSnap = prevState_;
+    runRegistrationImpl(p, record);
+    regDiagEnd(p, t0, prevSnap);
+}
+
+void FcHarnessCompat::regDiagLogConfig() {
+    const auto& fp = flowOp_->GetParams();
+    const double jumpMm = [] {
+        const char* e = getenv("JMW_FC_JUMPMM");
+        return e ? atof(e) : 15.0;
+    }();
+    const int promote = fc::fcPromoteThreshold();   // 与两条写图路径同一口径
+    double conicR = -1.0, conicTol = -1.0, conicResid = -1.0;
+    if (!markerLanes_.empty() && markerLanes_.front() && markerLanes_.front()->conic) {
+        const auto& cp = markerLanes_.front()->conic->GetParams();
+        conicR = cp.nominalRadiusMm;
+        conicTol = cp.radiusToleranceRatio;
+        conicResid = cp.maxReprojResidualPx;
+    }
+    const int libMax = std::max(6, std::min(64, std::min(fuseParams_.triangleMaxPoints,
+                                                         cfg_.runtime.fuseSubsetMax)));
+    JMW_LOG_WARN("07-FiveChain",
+        "[FC-REGCFG] flow matchDist={}mm normalAng={}deg minMatched={} firstMin=4 "
+        "firstSearch={}mm rmseGate={} normalWeight={} | gates flowAdopt first=2 next=4 "
+        "jump={}mm/8deg(scale<=15) drift={}x | fuse minMatched={} maxRmse={}mm mode={} "
+        "triGate={}mm triNormal={}deg subsetMax={} libMax={} fast<=15streak slowEvery3 "
+        "recovery=3s | marker cclMinArea={} cclMaxArea={} conicR={}mm radiusTol={} "
+        "maxResid={}px | holdSkip={} promote={} mapEma={} diagLevel={}",
+        fp.matchDistThresh, fp.normalAngleThresh, fp.minMatchedPoints,
+        fp.matchDistThresh * fp.firstFrameSearchScale, fp.rmseMaxGate,
+        fp.useNormalWeight ? 1 : 0, jumpMm, cfg_.runtime.flowRmseDriftRatio,
+        cfg_.runtime.fuseMinMatched, cfg_.runtime.fuseMaxRmseMm, fuseParams_.matchMode,
+        fuseParams_.triangleVerifyGateMm, fuseParams_.triangleNormalMaxAngleDeg,
+        cfg_.runtime.fuseSubsetMax, libMax, cclMinArea_, cclMaxArea_, conicR, conicTol,
+        conicResid, cfg_.fivechain.holdSkip, promote, kMapEma, fcRegDiagLevel());
+}
+
+void FcHarnessCompat::regDiagBegin(scr::CycleProductsCompat& p,
+                                   std::chrono::steady_clock::time_point t0) {
+    RegFuseDiag& d = regFuseDiag_;
+    d = RegFuseDiag{};
+    // —— 标志点链逐级（自本帧产物读取——链在 marker 车道已跑完）——
+    d.cclL = static_cast<int>(p.cclL.components.size());
+    d.cclR = static_cast<int>(p.cclR.components.size());
+    d.splitL = static_cast<int>(p.splitL.splitImages.size());
+    d.splitR = static_cast<int>(p.splitR.splitImages.size());
+    d.zernL = static_cast<int>(p.zernL.size());
+    d.zernR = static_cast<int>(p.zernR.size());
+    d.mergeL = p.mergeL.groupCount;
+    d.mergeR = p.mergeR.groupCount;
+    d.undL = p.undistCpu.groupCount1;
+    d.undR = p.undistCpu.groupCount2;
+    d.ellL = static_cast<int>(p.ellL.size());
+    d.ellR = static_cast<int>(p.ellR.size());
+    for (const auto& e : p.ellL) {
+        d.ellOkL += e.success ? 1 : 0;
+        d.ellInL += e.inlierCount;
+        d.ellTotL += e.totalPointCount;
+    }
+    for (const auto& e : p.ellR) {
+        d.ellOkR += e.success ? 1 : 0;
+        d.ellInR += e.inlierCount;
+        d.ellTotR += e.totalPointCount;
+    }
+    d.pairs = static_cast<int>(p.mm.centerMatches.size());
+    d.det = p.markersDetected;
+    d.valid = p.markersValid;
+    for (size_t r = 1; r < calib::kFailReasonCount; ++r)
+        d.conicFail[r] = static_cast<int>(p.conic.statistics.failReasonHistogram[r]);
+    for (const auto& dg : p.conic.diagnostics) d.conicComp += dg.droppedByCompetition ? 1 : 0;
+    // —— 断链级（runMarkerChainRuns/Core 的 fail/return 次序同序判定）——
+    bool zernOk = !p.zernL.empty() && !p.zernR.empty();
+    for (const auto& z : p.zernL) zernOk = zernOk && z.success;
+    for (const auto& z : p.zernR) zernOk = zernOk && z.success;
+    if (!p.sepL.d_markingPointMask)
+        d.mkStage = kRdMkNoMask;        // markerLoop 未投喂链（掩膜缺/读帧墓碑/RLE 溢出）
+    else if (!p.cclL.success || !p.cclR.success || p.cclL.components.empty()
+             || p.cclR.components.empty())
+        d.mkStage = kRdMkCcl;
+    else if (!p.splitL.success || !p.splitR.success)
+        d.mkStage = kRdMkSplit;
+    else if (!zernOk)
+        d.mkStage = kRdMkZernike;
+    else if (!p.mergeL.success || !p.mergeR.success)
+        d.mkStage = kRdMkMerge;
+    else if (!p.undistCpu.success)
+        d.mkStage = kRdMkUndist;
+    else if (d.det == 0)
+        d.mkStage = kRdMkEllipse0;
+    else if (!p.mm.success)
+        d.mkStage = kRdMkMatch;
+    else if (d.pairs == 0)
+        d.mkStage = kRdMkPair0;
+    else if (d.valid == 0)
+        d.mkStage = kRdMkConic0;
+    else
+        d.mkStage = kRdMkOk;
+    // —— 图像亮度/饱和（抽样）——
+    fcRegImgStat(p.frameGrayL, d.meanL, d.satL);
+    fcRegImgStat(p.frameGrayR, d.meanR, d.satR);
+    // —— 时序 ——
+    if (regDiagLastCall_.time_since_epoch().count() > 0)
+        d.dtMs = static_cast<float>(std::chrono::duration<double, std::milli>(
+            t0 - regDiagLastCall_).count());
+    regDiagLastCall_ = t0;
+    if (lastRegSuccessTime_.time_since_epoch().count() > 0)
+        d.sinceOkMs = static_cast<float>(std::chrono::duration<double, std::milli>(
+            t0 - lastRegSuccessTime_).count());
+    // gap：上次配准成功以来的 fc 帧数（会话尚未成功过＝自会话首帧起）
+    d.frameGap = static_cast<int>(cycleCount_.load(std::memory_order_relaxed) - regDiagOkCycle_);
+    d.fid = p.metaFrameId;
+    if (p.metaFrameId > 0 && regDiagLastFid_ > 0)
+        d.fidGap = static_cast<int>(p.metaFrameId - regDiagLastFid_);
+    regDiagLastFid_ = p.metaFrameId;
+}
+
+// 光流四门探针——按算子 fuseSubsequentFrame 的门限/次序镜像重算（只读 prevState
+// 快照与本帧有效圆；算子实例/状态不触碰）：
+//   门1 距离  |cur−prev| < matchDistThresh（相机系直比——不补偿帧间运动）
+//   门2 法线  夹角 < normalAngleThresh（|cos|，算子 normalAngleDeg 同式）
+//   门1+2 候选按距升序贪心一对一（算子同款）
+//   门3 编号  上帧点 globalId ≥ 0（候选池未转正＝-1）
+//   门4 地图  算子口径＝globalSet_[gid]（gid 直接作下标）与 R_prev·p_prev+T_prev
+//             距离 ≤ 2×matchDistThresh；gLibMap 另按 07 的 gid→下标反查表口径计
+//             （gLibMap>gLib 即编号与地图下标错位的直接证据）
+void FcHarnessCompat::regDiagFlowProbe(const calib::PrevFrameState& prev,
+                                       const std::vector<cv::Point3d>& cur,
+                                       const std::vector<cv::Vec3d>& curN) {
+    RegFuseDiag& d = regFuseDiag_;
+    const calib::MarkerOpticalFlowFuseCPUParams& prm = flowOp_->GetParams();
+    const size_t N = cur.size();
+    const size_t M = prev.rawPositions.size();
+    d.curN = static_cast<int>(N);
+    d.prevN = static_cast<int>(M);
+    d.prevGidN = 0;
+    for (int g : prev.globalIds) d.prevGidN += g >= 0 ? 1 : 0;
+    if (N == 0 || M == 0 || N * M > 65536) return;   // 点数过大（标定板级）不计探针
+    auto norm = [](const cv::Vec3d& n0) {
+        cv::Vec3d n = n0;
+        const double len = std::sqrt(n.dot(n));
+        if (len > 1e-12) n /= len;
+        else n = cv::Vec3d(0, 0, 1);          // 算子 normalizeNormal 同式（退化→z 轴）
+        return n;
+    };
+    std::vector<cv::Vec3d> pn(M), cn(N);
+    for (size_t j = 0; j < M; ++j) pn[j] = norm(prev.rawNormals[j]);
+    for (size_t i = 0; i < N; ++i) cn[i] = norm(curN[i]);
+    struct Cand { int i, j; float dist; };
+    std::vector<Cand> c1, c12;
+    std::vector<float> dmin(N, 1e30f);        // 每当前点「最近上帧点距」（不过任何门）
+    for (size_t i = 0; i < N; ++i) {
+        for (size_t j = 0; j < M; ++j) {
+            const double dx = cur[i].x - prev.rawPositions[j].x;
+            const double dy = cur[i].y - prev.rawPositions[j].y;
+            const double dz = cur[i].z - prev.rawPositions[j].z;
+            const double dist = std::sqrt(dx * dx + dy * dy + dz * dz);
+            if (dist < dmin[i]) dmin[i] = static_cast<float>(dist);
+            if (dist >= prm.matchDistThresh) continue;           // 门1
+            c1.push_back({static_cast<int>(i), static_cast<int>(j), static_cast<float>(dist)});
+            const double cosA = std::min(1.0, std::abs(cn[i].dot(pn[j])));
+            if (std::acos(cosA) * 180.0 / CV_PI >= prm.normalAngleThresh) continue;   // 门2
+            c12.push_back({static_cast<int>(i), static_cast<int>(j), static_cast<float>(dist)});
+        }
+    }
+    std::vector<float> ds = dmin;
+    std::sort(ds.begin(), ds.end());
+    d.nearMin = ds[0];
+    d.nearMed = ds[N / 2];
+    d.nearMax = ds[N - 1];
+    // 延续点（最近上帧点距 <50mm——排除新进/离开画面的标志点）的最近距中位：
+    // 帧间位移量级（光流门1＝2mm）。新进点离任何上帧点都是几十 mm，会把整体中位拉偏。
+    std::vector<float> cont;
+    for (float v : ds)
+        if (v < 50.f) cont.push_back(v);
+    if (!cont.empty()) d.nearCont = cont[cont.size() / 2];
+    for (float v : dmin) {
+        d.nearLt2 += v < 2.f ? 1 : 0;
+        d.nearLt4 += v < 4.f ? 1 : 0;
+        d.nearLt8 += v < 8.f ? 1 : 0;
+    }
+    auto greedy = [&](std::vector<Cand>& c) {
+        std::sort(c.begin(), c.end(),
+                  [](const Cand& a, const Cand& b) { return a.dist < b.dist; });
+        std::vector<char> ui(N, 0), uj(M, 0);
+        std::vector<std::pair<int, int>> out;
+        for (const auto& x : c) {
+            if (ui[static_cast<size_t>(x.i)] || uj[static_cast<size_t>(x.j)]) continue;
+            ui[static_cast<size_t>(x.i)] = uj[static_cast<size_t>(x.j)] = 1;
+            out.emplace_back(x.i, x.j);
+        }
+        return out;
+    };
+    const auto p1 = greedy(c1);
+    const auto p12 = greedy(c12);
+    d.gDist = static_cast<int>(p1.size());
+    d.gNorm = static_cast<int>(p12.size());
+    // 门3 编号 / 门4 地图守卫（算子 fuseSubsequentFrame 同序）
+    const bool useLib = !globalSet_.empty();
+    auto toGlobal = [&](int j) {
+        const cv::Matx33d& R = prev.R;
+        const cv::Point3d& q = prev.rawPositions[static_cast<size_t>(j)];
+        return cv::Point3d(R(0, 0) * q.x + R(0, 1) * q.y + R(0, 2) * q.z + prev.T(0),
+                           R(1, 0) * q.x + R(1, 1) * q.y + R(1, 2) * q.z + prev.T(1),
+                           R(2, 0) * q.x + R(2, 1) * q.y + R(2, 2) * q.z + prev.T(2));
+    };
+    auto far = [&](const cv::Point3d& a, const cv::Point3d& b) {
+        const double dx = a.x - b.x, dy = a.y - b.y, dz = a.z - b.z;
+        return std::sqrt(dx * dx + dy * dy + dz * dz) > 2.0 * prm.matchDistThresh;
+    };
+    for (const auto& pr : p12) {
+        const int j = pr.second;
+        const int gid = j < static_cast<int>(prev.globalIds.size()) ? prev.globalIds[static_cast<size_t>(j)] : -1;
+        if (gid < 0) continue;                                   // 门3
+        ++d.gGid;
+        if (!useLib) {                                           // 无地图（历史口径）
+            ++d.gLib;
+            ++d.gLibMap;
+            continue;
+        }
+        const cv::Point3d pg = toGlobal(j);
+        if (gid < static_cast<int>(globalSet_.positions.size())
+            && !far(globalSet_.positions[static_cast<size_t>(gid)], pg))
+            ++d.gLib;                                            // 门4（算子口径）
+        const auto it = globalIndexById_.find(gid);              // 门4（反查表口径）
+        if (it != globalIndexById_.end()
+            && it->second < globalSet_.positions.size()
+            && !far(globalSet_.positions[it->second], pg))
+            ++d.gLibMap;
+    }
+    // 主流失门＝累计配对数跌幅最大者（距离→法线→编号→地图）
+    const int drops[4] = {static_cast<int>(N) - d.gDist, d.gDist - d.gNorm,
+                          d.gNorm - d.gGid, d.gGid - d.gLib};
+    int best = 0;
+    for (int k = 1; k < 4; ++k)
+        if (drops[k] > drops[best]) best = k;
+    d.flowLoss = drops[best] > 0 ? kRdLossDist + best : kRdLossNone;
+    d.probeOn = true;
+}
+
+void FcHarnessCompat::regDiagEnd(scr::CycleProductsCompat& p,
+                                 std::chrono::steady_clock::time_point t0,
+                                 const calib::PrevFrameState& prevSnap) {
+    (void)t0;
+    RegFuseDiag& d = regFuseDiag_;
+    const int lv = fcRegDiagLevel();
+    const int srcCode = fcRegSrcCode(p.regSource);
+    const bool ok = srcCode <= 2;                    // first/flow/fuse
+    // —— 光流归因：impl 已标 adopt/jump/drift；其余＝算子失败 or 匹配数<采纳门 ——
+    d.opSuccess = p.regFlow.success ? 1 : 0;
+    d.opMatched = static_cast<int>(p.regFlow.getMatchedCount());
+    d.opRmse = static_cast<float>(p.regFlow.statistics.rmse);
+    if (d.flowGate == kRdFlowNone && srcCode != 4)
+        d.flowGate = p.regFlow.success ? kRdFlowFew : kRdFlowOpFail;
+    // —— 四门探针：仅光流未采纳且有上帧状态 ——
+    if (d.flowGate >= kRdFlowOpFail && !prevSnap.empty()) {
+        std::vector<cv::Point3d> cur;
+        std::vector<cv::Vec3d> curN;
+        cur.reserve(p.conic.markers.size());
+        curN.reserve(p.conic.markers.size());
+        for (const auto& m : p.conic.markers) {
+            if (!m.validCircle) continue;
+            cur.emplace_back(m.centerX, m.centerY, m.centerZ);
+            curN.emplace_back(m.normalX, m.normalY, m.normalZ);
+        }
+        if (!cur.empty()) regDiagFlowProbe(prevSnap, cur, curN);
+    }
+    d.holdStreak = holdStreak_;
+    d.libSize = static_cast<int>(globalSet_.positions.size());
+    // —— 会话累计（collector 窗口差分）——
+    constexpr std::memory_order rl = std::memory_order_relaxed;
+    rdSrc_[srcCode].fetch_add(1, rl);
+    rdMk_[d.mkStage].fetch_add(1, rl);
+    if (d.flowGate != kRdFlowNone) rdFlowGate_[d.flowGate].fetch_add(1, rl);
+    if (d.probeOn) rdFlowLoss_[d.flowLoss].fetch_add(1, rl);
+    // 兜底拦截门只计「确实评估过兜底」的帧（兜底分支进入/法线双峰拒/无前提/异常）
+    if (p.usedFrameFuse || d.fuseBlock == kRdFuseNoPre || d.fuseBlock == kRdFuseExc
+        || d.fuseBlock == kRdFuseNormOpp)
+        rdFuseBlock_[d.fuseBlock].fetch_add(1, rl);
+    rdDet_[fcRegHistIdx(d.det)].fetch_add(1, rl);
+    rdValid_[fcRegHistIdx(d.valid)].fetch_add(1, rl);
+    for (size_t r = 1; r < calib::kFailReasonCount; ++r)
+        if (d.conicFail[r] > 0) rdConicFail_[r].fetch_add(d.conicFail[r], rl);
+    if (d.conicComp > 0) rdConicComp_.fetch_add(d.conicComp, rl);
+    if (d.dtMs >= 0.f) rdDt_[fcRegDtBin(d.dtMs)].fetch_add(1, rl);
+    if (d.meanL >= 0.f) rdMeanLx10_.fetch_add(static_cast<long>(d.meanL * 10.0 + 0.5), rl);
+    if (d.satL >= 30.f) rdSatFrames_.fetch_add(1, rl);
+    rdCalls_.fetch_add(1, rl);
+    if (ok) regDiagOkCycle_ = cycleCount_.load(rl);
+    // —— [FC-REGDIAG] 出线：缺省仅非成功帧/迁移帧且 ≥200ms；level 2 逐帧 ——
+    const auto now = std::chrono::steady_clock::now();
+    const bool logged = regDiagLastLog_.time_since_epoch().count() > 0;
+    const bool want = lv >= 2 || !ok || srcCode != regDiagLastSrc_ || !logged
+                      || now - regDiagLastLog_ >= std::chrono::seconds(2);
+    const bool due = lv >= 2 || !logged
+                     || now - regDiagLastLog_ >= std::chrono::milliseconds(200);
+    regDiagLastSrc_ = srcCode;
+    if (!(want && due)) return;
+
+    std::string fs;
+    for (size_t r = 1; r < calib::kFailReasonCount; ++r) {
+        if (d.conicFail[r] <= 0) continue;
+        if (!fs.empty()) fs += ' ';
+        fs += fmt::format("{}:{}", calib::ConicFailReasonName(static_cast<calib::ConicFailReason>(r)),
+                          d.conicFail[r]);
+    }
+    std::string s;
+    s.reserve(900);
+    s += fmt::format("[FC-REGDIAG] f={} dt={:.1f}ms sinceOk={:.0f}ms gap={} src={} mk={} fid={}(+{})",
+                     cycleCount_.load(rl), d.dtMs, d.sinceOkMs, d.frameGap, p.regSource,
+                     kFcRdMkName[d.mkStage], d.fid, d.fidGap);
+    s += fmt::format(" | mk ccl={}|{} split={}|{} zern={}|{} merge={}|{} und={}|{} "
+                     "ell={}/{}|{}/{} inlier={}/{}|{}/{} pair={} det={} valid={} fail[{}] comp={}",
+                     d.cclL, d.cclR, d.splitL, d.splitR, d.zernL, d.zernR, d.mergeL, d.mergeR,
+                     d.undL, d.undR, d.ellOkL, d.ellL, d.ellOkR, d.ellR, d.ellInL, d.ellTotL,
+                     d.ellInR, d.ellTotR, d.pairs, d.det, d.valid, fs, d.conicComp);
+    s += fmt::format(" | img L={:.0f}/s{:.0f}% R={:.0f}/s{:.0f}%",
+                     d.meanL, d.satL, d.meanR, d.satR);
+    s += fmt::format(" | flow op={} m={} m0={} rmse={:.2f} gate={}", d.opSuccess, d.opMatched,
+                     static_cast<int>(p.regFlow.statistics.matchedCount), d.opRmse,
+                     kFcRdFlowName[d.flowGate]);
+    if (d.probeOn) {
+        s += fmt::format(" | probe N={} prev={}({}gid) near<2={} <4={} <8={} "
+                         "dmin={:.1f}/{:.1f}/{:.1f} cont={:.1f} pair dist={} norm={} gid={} lib={} "
+                         "libMap={} loss={}",
+                         d.curN, d.prevN, d.prevGidN, d.nearLt2, d.nearLt4, d.nearLt8,
+                         d.nearMin, d.nearMed, d.nearMax, d.nearCont, d.gDist, d.gNorm, d.gGid,
+                         d.gLib, d.gLibMap, kFcRdLossName[d.flowLoss]);
+    }
+    if (p.usedFrameFuse || d.fuseBlock == kRdFuseNoPre || d.fuseBlock == kRdFuseExc
+        || d.fuseBlock == kRdFuseNormOpp) {
+        s += fmt::format(" | fuse opp={:.0f} fast[{}] slow[{}] blk={}", d.normOpp,
+                         fcRdPathStr(d.fastTried, d.fastSel, d.fastMatched, d.fastCorr, d.fastRmse,
+                                     d.fastBlock),
+                         fcRdPathStr(d.slowTried, d.slowSel, d.slowMatched, d.slowCorr, d.slowRmse,
+                                     d.slowBlock),
+                         kFcRdFuseName[d.fuseBlock]);
+    }
+    s += fmt::format(" | lib={} streak={}", d.libSize, d.holdStreak);
+    JMW_LOG_INFO("07-FiveChain", "{}", s);
+    regDiagLastLog_ = now;
+
+    // 261205 人工口径「不用存图像，直接 log 里写明」：逐对拒因明细（随 [FC-REGDIAG]
+    // 限频出线）——有配对但有效点<4 的帧，逐对写：拒因/重建半径/重投影残差/截面轴比
+    // ＋左右椭圆 矩心·长短轴·内点·边缘点 ＋ 左右矩心差（视差/行差）＋有效对的 XYZ。
+    // 用途：定位「检出 4~9 个、过校验只有 1~3 个」到底卡在哪一度量。
+    if (d.pairs > 0 && d.valid < 4) {
+        int k = 0;
+        for (const auto& dg : p.conic.diagnostics) {
+            if (k >= 10) break;
+            ++k;
+            const auto* eL = dg.leftIdx >= 0 && dg.leftIdx < static_cast<int>(p.ellL.size())
+                                 ? &p.ellL[static_cast<size_t>(dg.leftIdx)] : nullptr;
+            const auto* eR = dg.rightIdx >= 0 && dg.rightIdx < static_cast<int>(p.ellR.size())
+                                 ? &p.ellR[static_cast<size_t>(dg.rightIdx)] : nullptr;
+            bool hasXyz = false;
+            cv::Point3d xyz(0.0, 0.0, 0.0);
+            for (const auto& m : p.conic.markers) {
+                if (m.validCircle && m.leftEllipseIdx == dg.leftIdx
+                    && m.rightEllipseIdx == dg.rightIdx) {
+                    xyz = cv::Point3d(m.centerX, m.centerY, m.centerZ);
+                    hasXyz = true;
+                    break;
+                }
+            }
+            auto ell = [](const calib::EllipseFitCPUResult* e) -> std::string {
+                return e ? fmt::format("u={:.1f} v={:.1f} a={:.1f}/{:.1f}px in={}/{}",
+                                       e->centerX, e->centerY, e->majorAxis, e->minorAxis,
+                                       e->inlierCount, e->totalPointCount)
+                         : std::string("-");
+            };
+            JMW_LOG_INFO("07-FiveChain",
+                "[FC-PAIR] f={} #{} L{}-R{} {} r={:.2f}mm resid={:.2f}px axisRatio={:.3f} "
+                "sol={} comp={} | L {} | R {} | du={:.1f} dv={:.1f}{}",
+                cycleCount_.load(rl), k, dg.leftIdx, dg.rightIdx,
+                calib::ConicFailReasonName(dg.failReason), dg.reconstructedRadiusMm,
+                dg.reprojResidualPx, dg.sectionAxisRatio, dg.solutionCount,
+                dg.droppedByCompetition ? 1 : 0, ell(eL), ell(eR),
+                (eL && eR) ? eL->centerX - eR->centerX : 0.0,
+                (eL && eR) ? eL->centerY - eR->centerY : 0.0,
+                hasXyz ? fmt::format(" | xyz=({:.1f},{:.1f},{:.1f})", xyz.x, xyz.y, xyz.z)
+                       : std::string(""));
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1234,60 +2206,44 @@ void FcHarnessCompat::adoptRegistration(calib::MarkerOpticalFlowFuseCPUResult& r
     std::vector<int> gidByIndex(globalSet_.positions.size(), -1);
     for (const auto& kv : globalIndexById_)
         if (kv.second < gidByIndex.size()) gidByIndex[kv.second] = kv.first;
+    // 261205 地图身份合并半径（config map_identity.mergeRadiusMm，缺省 10mm）
+    const double mapMergeMm = fcMapMergeMmOf(cfg_.operators);
     for (auto& m : res.markers) {
-        // 新点发号前查重：全局系最近条目命中查重半径内沿用旧号（须过法线同向门）
+        // 新点发号前查重：按位置判身份（261205 统一口径，见下；原「查重半径＋法线同向门」废止）
         if (m.globalId < 0) {
-            int nearGid = -1;
-            double best = cfg_.runtime.mintDedupRadiusMm;
-            for (size_t k = 0; k < globalSet_.positions.size(); ++k) {
-                const double dx = m.transformedPosition.x - globalSet_.positions[k].x;
-                const double dy = m.transformedPosition.y - globalSet_.positions[k].y;
-                const double dz = m.transformedPosition.z - globalSet_.positions[k].z;
-                const double d = std::sqrt(dx * dx + dy * dy + dz * dz);
-                if (d < best && gidByIndex[k] >= 0) {
-                    if (!mergeNormalCompatible(m.transformedNormal,
-                                               globalSet_.normals[k]))
-                        continue;
-                    best = d;
-                    nearGid = gidByIndex[k];
-                }
-            }
-            if (nearGid >= 0) {
-                m.globalId = nearGid;
+            // 261205 地图身份统一口径：只看位置（不看来源/法线）＋新点候选确认——判定逻辑在
+            // fc::fcAdmitObservation（自本函数原样抽出的纯函数，行为不变；重定位 fuse 路径用它的
+            // 「首见即发号」模式）。
+            // 候选期：新点连续 N 次重观测位置一致才转正入图（防瞬态假点）。261103 阈值 3→2
+            //（env JMW_FC_PROMOTE 可调）：白板 26 真点实测丢 3——检出枯竭期（断档段）边缘真点
+            // 仅被复观测 1-2 次，门槛 3 ＝永远转不了正→无 globalId→不进 GBA 观测链→「优化后
+            // 少 3 个」。降 2 后：2mm 内两次一致复现即真；假阳性兜底＝GBA chi2 剔除＋近距合并。
+            const fc::FcAdmitResult adm = fc::fcAdmitObservation(
+                globalSet_.positions, m.transformedPosition, m.transformedNormal, candidates_,
+                mapMergeMm, fc::fcPromoteThreshold(),
+                static_cast<long long>(cycleCount_.load(std::memory_order_relaxed)));
+            if (adm.action == fc::FcAdmit::MergeExisting
+                && adm.mapIndex < static_cast<int>(gidByIndex.size())
+                && gidByIndex[adm.mapIndex] >= 0) {
+                m.globalId = gidByIndex[adm.mapIndex];   // 同一个标志点：并入旧号
+            } else if (adm.action == fc::FcAdmit::Mint) {
+                m.globalId = nextGid_++;
+                if (fcMintLogOn())
+                    JMW_LOG_INFO("07-FiveChain",
+                        "[FC-MINT] 路径=flow/first 新号 gid={} xyz=({:.1f},{:.1f},{:.1f}) 离最近地图点 {:.1f}mm"
+                        "｜候选第 {} 次观测（首见帧 {}，发号帧 {}）",
+                        m.globalId, m.transformedPosition.x, m.transformedPosition.y,
+                        m.transformedPosition.z, adm.d1, adm.count, adm.firstFrame,
+                        cycleCount_.load(std::memory_order_relaxed));
+            } else if (adm.action == fc::FcAdmit::Candidate && adm.count == 1) {
+                m.globalId = -1;   // 候选首见——prevState 记录但入图
+                if (fcMintLogOn())
+                    JMW_LOG_INFO("07-FiveChain",
+                        "[FC-EVID] flow-新候选 f={} xyz=({:.1f},{:.1f},{:.1f}) 离最近地图点 {:.1f}mm",
+                        cycleCount_.load(std::memory_order_relaxed), m.transformedPosition.x,
+                        m.transformedPosition.y, m.transformedPosition.z, adm.d1);
             } else {
-                // 候选期：新点连续 N 次重观测一致才转正入图（防瞬态假点）。
-                // 261103 阈值 3→2（env JMW_FC_PROMOTE 可调）：白板 26 真点
-                // 实测丢 3——检出枯竭期（断档段）边缘真点仅被复观测 1-2 次，
-                // 门槛 3 ＋候选池清理（count<2 弃）＝永远转不了正→无 globalId
-                // →不进 GBA 观测链→「优化后少 3 个」。降 2 后：2mm 内两次
-                // 一致复现即真（假点几乎不会同位置重复）；假阳性兜底＝GBA
-                // chi2 剔除＋近距合并
-                static const int sPromote = [] {
-                    const char* e = getenv("JMW_FC_PROMOTE");
-                    return e ? std::max(2, atoi(e)) : 2;
-                }();
-                bool promoted = false;
-                for (auto& cand : candidates_) {
-                    const double dx = m.transformedPosition.x - cand.position.x;
-                    const double dy = m.transformedPosition.y - cand.position.y;
-                    const double dz = m.transformedPosition.z - cand.position.z;
-                    const double d = std::sqrt(dx * dx + dy * dy + dz * dz);
-                    if (d < kCandidateMergeMm) {
-                        ++cand.count;
-                        cand.position = m.transformedPosition;   // 最新坐标
-                        cand.normal = m.transformedNormal;
-                        if (cand.count >= sPromote) {
-                            m.globalId = nextGid_++;
-                            promoted = true;
-                        }
-                        break;
-                    }
-                }
-                if (!promoted && m.globalId < 0) {
-                    candidates_.push_back({m.transformedPosition,
-                                           m.transformedNormal, 1});
-                    m.globalId = -1;   // 候选中——prevState 记录但入图
-                }
+                m.globalId = -1;   // 候选中（未攒够次数）或拿不准（两门之间）——prevState 记录但入图
             }
         } else {
             nextGid_ = std::max(nextGid_, m.globalId + 1);
@@ -1328,13 +2284,8 @@ void FcHarnessCompat::adoptRegistration(calib::MarkerOpticalFlowFuseCPUResult& r
         }
     }
     ++libVersion_;   // 库已写 → 三角索引脏
-    // 候选池过期清理：超 30 帧未转正（count<2）视为瞬态误检丢弃
-    if (candidates_.size() > 4) {
-        candidates_.erase(
-            std::remove_if(candidates_.begin(), candidates_.end(),
-                           [](const CandidateEntry& c) { return c.count < 2; }),
-            candidates_.end());
-    }
+    // 候选池过期清理：超 30 帧未转正（count<2）视为瞬态误检丢弃（原有行为：池超员时清掉只被看到 1 次的）
+    fc::fcExpireCandidates(candidates_);
 }
 
 // ---------------------------------------------------------------------------
@@ -1484,10 +2435,15 @@ struct FiveChainAdapter::RtBridge {
     /// diagnostics/fc_frames/，裁剪前 2048×1536——离线原点求解器原料）
     int dumpMax_ = 0;
     int dumpCount_ = 0;
+    // 261205 抽样转储：每 dumpStride_ 帧存 1 张（config fc_dump.json "stride"，缺省 1＝逐帧）——
+    // 整趟覆盖（误匹配归因需高亮度时段的帧），单张 PNG 编码开销摊薄
+    int dumpStride_ = 1;
+    int dumpSeen_ = 0;
     bool useSnapshotCalib_ = true;     // false＝名义温档口径（快照注入关闭）
 
     void maybeDump() {
         if (dumpCount_ >= dumpMax_ || !cur) return;
+        if (dumpStride_ > 1 && (dumpSeen_++ % dumpStride_) != 0) return;
         try {
             namespace fsd = std::filesystem;
             const fsd::path dir = "diagnostics/fc_frames";
@@ -1536,10 +2492,11 @@ struct FiveChainAdapter::RtBridge {
                     nlohmann::json j;
                     f >> j;
                     dumpMax_ = j.value("count", 0);
+                    dumpStride_ = std::max(1, j.value("stride", 1));
                     if (dumpMax_ > 0)
                         JMW_LOG_WARN("07-FiveChain",
-                            "[FiveChainAdapter] 帧转储开启: {} 帧 → diagnostics/fc_frames",
-                            dumpMax_);
+                            "[FiveChainAdapter] 帧转储开启: {} 帧（每 {} 帧存 1 张）→ diagnostics/fc_frames",
+                            dumpMax_, dumpStride_);
                 } catch (...) { /* 开关件失败静默 */ }
             }
         }
@@ -1916,6 +2873,9 @@ Scanner::Result FiveChainAdapter::startRealtime(
             "[FiveChainAdapter] 激光温表为空——默认 22.5℃ 名义温继续"
             "（激光匹配段逐帧跳过；部署 CMTT sidecar 恢复全链）");
     }
+    // 261205 启停互斥：等上一次 stopRealtime（可能在另一线程）停完再起——防新会话
+    // 起在旧会话停机途中（旧 harness/执行器仍在拆）
+    std::lock_guard<std::mutex> startLock(stopMtx_);
     if (rtActive_.exchange(true)) return Scanner::Result::fail("五链实时链并发启动");
 
     try {
@@ -2281,10 +3241,29 @@ void FiveChainAdapter::collectorLoop() {
     int idx = 0;
     firstRegPushed_.store(false, std::memory_order_relaxed);   // 261115 首配准即推：会话复位
     size_t mkGated = 0;   // 261103 标志点累积门拦截计数（验证手段）
+    // 261205 视线法线缓存：会话复位（融合点下标随新会话重新计数；账本随新 harness 归零）
+    laserNrmPack_.clear();
+    laserNrmStale_ = false;
+    // 261205 [FC-REGSUM] 每秒窗口（激光点去向/融合云增量/桥跳帧——E 段在配准之后
+    // 才产出，reg 线程同帧看不到，只能在本线程统计；harness 计数取快照差分）
+    const bool regSumOn = fcRegDiagLevel() > 0 && harness_ != nullptr;
+    FcRegSumSnap rsPrev{};
+    FcRegSumWin rsWin;
+    auto rsT0 = std::chrono::steady_clock::now();
+    auto rsNext = rsT0 + std::chrono::seconds(1);
+    if (regSumOn) {
+        rsWin.cloudPrev = fuse_ ? static_cast<long long>(fuse_->GetFusedPointCount()) : 0;
+        rsWin.skipPrev = bridge_ ? static_cast<long long>(bridge_->skippedTotal.load()) : 0;
+        rsWin.servedPrev = bridge_ ? static_cast<long long>(bridge_->servedFrames.load()) : 0;
+    }
     for (;;) {
         scr::CycleProductsCompat prod;
         std::string err;
         if (!executor_->collect(idx, prod, err)) break;    // F 关闭且空＝会话终
+        // 261205 视线法线兜底：最近一帧配准位姿平移（collector 线程写读）
+        lastPoseT_[0] = prod.T[0];
+        lastPoseT_[1] = prod.T[1];
+        lastPoseT_[2] = prod.T[2];
         harness_->diagLaserPts_.fetch_add(prod.laserPoints3D,
                                           std::memory_order_relaxed);
         // 261115 位姿通道：每帧配准位姿直推 UI（第一人称视角跟随；03 侧自节流）
@@ -2412,6 +3391,23 @@ void FiveChainAdapter::collectorLoop() {
         if (sceneFeed_ && (idx % 8) == 0)
             sceneFeed_->notifyLaserCount(fuse_->GetFusedPointCount());
 
+        // 261205 人工指令「直接 log 里写明每帧检测到了多少标志点」：逐帧一行、不限频。
+        // det＝左右目都拟出椭圆且配对成功的标志点数（含镜头反射等假斑）；valid＝其中
+        // 通过三维校验（conic）的点数——配准门槛（≥4）用的是 valid
+        JMW_LOG_INFO("07-FiveChain", "[FC-MK] f={} det={} valid={} regSrc={}",
+                     idx, prod.markersDetected, prod.markersValid, prod.regSource);
+        // 261205 误匹配归因：逐帧有效标志点明细——来源（c＝过 conic 圆性检验／g＝几何一致
+        // 校验补收）＋左右目椭圆编号＋相机系 xyz(mm)。任一三维标志点可追到帧/目/来源
+        if (prod.markersValid > 0 && !prod.conic.markers.empty()) {
+            std::string s2 = fmt::format("[FC-MK2] f={} src={} n={} ", idx, prod.regSource, prod.markersValid);
+            for (const auto& m : prod.conic.markers) {
+                if (!m.validCircle) continue;
+                s2 += fmt::format("{}{}/{}({:.0f},{:.0f},{:.0f}) ", m.message == "geom" ? "g" : "c",
+                                  m.leftEllipseIdx, m.rightEllipseIdx,
+                                  m.centerX, m.centerY, m.centerZ);
+            }
+            JMW_LOG_INFO("07-FiveChain", "{}", s2);
+        }
         // 261028 逐帧 conic 诊断（前 200 帧——定位 conic 率随时间衰减）
         // 261115 全程化（用户报「扫到一半标志点匹配接不上、后扫点挂不上」——
         // 原 200 帧后零可见性，断链不可见）：①前 200 帧每 10 帧原样；②全程每
@@ -2490,6 +3486,27 @@ void FiveChainAdapter::collectorLoop() {
         // ——省 3s 节流窗，「开扫后激光迟迟不显示」的显示层尾延收掉
         const bool regOkNow = (prod.regSource == "first" || prod.regSource == "flow"
                                || prod.regSource == "fuse");
+        // 261205 [FC-REGSUM] 窗口累计＋每秒出线
+        if (regSumOn) {
+            ++rsWin.frames;
+            rsWin.laserRecon += prod.laserPoints3D;
+            if (cfg_.holdSkip == 0 && regOkNow) {   // 与 fuseLoop 融合判定同式（eCount>0 即本帧有点）
+                rsWin.laserFused += prod.laserPoints3D;
+                if (prod.laserPoints3D == 0) ++rsWin.laserOkZero;   // 配准成功但激光链零点
+            } else {
+                rsWin.laserDropped += prod.laserPoints3D;           // hold/skip 位姿过期被丢
+            }
+            const auto nowS = std::chrono::steady_clock::now();
+            if (nowS >= rsNext) {
+                fcRegSumLog(*harness_, rsPrev, rsWin, rsT0,
+                            fuse_ ? static_cast<long long>(fuse_->GetFusedPointCount()) : 0,
+                            bridge_ ? static_cast<long long>(bridge_->skippedTotal.load()) : 0,
+                            bridge_ ? static_cast<long long>(bridge_->servedFrames.load()) : 0,
+                            /*final=*/false);
+                rsT0 = nowS;
+                rsNext = nowS + std::chrono::seconds(1);
+            }
+        }
         if (!firstRegPushed_ && regOkNow && fuse_
                               && fuse_->GetFusedPointCount() > 0) {
             firstRegPushed_ = true;
@@ -2502,6 +3519,13 @@ void FiveChainAdapter::collectorLoop() {
         }
         ++idx;
     }
+    // 261205 [FC-REGSUM] 末窗（不足 1s 的尾段）
+    if (regSumOn && rsWin.frames > 0)
+        fcRegSumLog(*harness_, rsPrev, rsWin, rsT0,
+                    fuse_ ? static_cast<long long>(fuse_->GetFusedPointCount()) : 0,
+                    bridge_ ? static_cast<long long>(bridge_->skippedTotal.load()) : 0,
+                    bridge_ ? static_cast<long long>(bridge_->servedFrames.load()) : 0,
+                    /*final=*/true);
     JMW_LOG_INFO("07-FiveChain", "[FiveChainAdapter] 收割线程退出: {} 帧处理", idx);
     if (mkGated > 0)
         JMW_LOG_INFO("07-FiveChain",
@@ -2610,6 +3634,97 @@ void fcRstatMaybeAgg(FcRenderStats& s, std::chrono::steady_clock::time_point now
 }
 }   // namespace
 
+// ============================================================================
+// 【261205 激光点视线法线（头灯着色原料）】人工定义：法线＝激光点与左相机光心
+// 的连线（采集视线）。世界系视线＝normalize(q − T采集)（激光点在设备系以左相机
+// 光心为原点，位姿旋转不改方向）。07 只产法线随显示推送下发；明暗在 03 算。
+// ============================================================================
+namespace {
+
+// 着色开关（缺省开）：env JMW_LASER_SHADE=0 或运行目录存在空文件
+// config/laser_shade_off.flag 即关（现场免环境变量）——03 侧同名开关同步关明暗
+bool fcLaserShadeOn() {
+    static const bool on = [] {
+        if (const char* e = getenv("JMW_LASER_SHADE"); e != nullptr && e[0] == '0') return false;
+        std::error_code ec;
+        return !std::filesystem::exists(std::filesystem::path("config") / "laser_shade_off.flag", ec);
+    }();
+    return on;
+}
+
+// 单位向量打包：bit31=有效标志；[29:20]/[19:10]/[9:0]＝x/y/z 的 10bit 量化
+//（n∈[-1,1] → q＝round((n+1)·511.5)∈[0,1023]；返回 0＝零长/非有限＝未知）
+uint32_t fcPackNormal(double nx, double ny, double nz) {
+    const double len = std::sqrt(nx * nx + ny * ny + nz * nz);
+    if (!(len > 1e-12) || !std::isfinite(len)) return 0u;
+    auto q = [len](double v) {
+        const double t = (v / len + 1.0) * 511.5 + 0.5;
+        return t <= 0.0 ? 0 : (t >= 1023.0 ? 1023 : static_cast<uint32_t>(t));
+    };
+    return 0x80000000u | (q(nx) << 20) | (q(ny) << 10) | q(nz);
+}
+
+// 解包（fcPackNormal 逆变换）；0＝未知→(0,0,0)（显示端不着色）
+void fcUnpackNormal(uint32_t p, float out[3]) {
+    if ((p & 0x80000000u) == 0) {
+        out[0] = out[1] = out[2] = 0.f;
+        return;
+    }
+    auto f = [](uint32_t v) { return (2.0f * static_cast<float>(v) - 1023.0f) / 1023.0f; };
+    out[0] = f((p >> 20) & 1023u);
+    out[1] = f((p >> 10) & 1023u);
+    out[2] = f(p & 1023u);
+}
+
+} // namespace
+
+// 把本次下载段 [from, from+n) 的法线补进缓存（每点只算一次）。
+// 采集光心取自 harness 融合线程记账 fusedCamLedger_（段末下标升序）。
+void FiveChainAdapter::laserNormalsCacheUpdate(const std::vector<float>& xyz, size_t from,
+                                               size_t total) {
+    const size_t n = xyz.size() / 3;
+    // 缓存必须是融合点下标的前缀：超出当前总数（融合云收缩/下标重排——编辑账本
+    // 移除）整体作废；此时记账段的下标也随之失配，此后全按最近位姿兜底
+    if (laserNrmPack_.size() > total) {
+        laserNrmPack_.clear();
+        laserNrmStale_ = true;
+    }
+    if (laserNrmStale_) {
+        laserNrmPack_.resize(from + n, 0u);
+        for (size_t i = 0; i < n; ++i)
+            laserNrmPack_[from + i] = fcPackNormal(xyz[i * 3] - lastPoseT_[0],
+                                                   xyz[i * 3 + 1] - lastPoseT_[1],
+                                                   xyz[i * 3 + 2] - lastPoseT_[2]);
+        return;
+    }
+    // 账本快照（锁内整体拷出——条目数＝有新增体素的融合帧数，千级）
+    std::vector<std::pair<uint64_t, cv::Vec3d>> ledger;
+    if (harness_) {
+        std::lock_guard<std::mutex> lk(harness_->fusedCamMtx_);
+        ledger = harness_->fusedCamLedger_;
+    }
+    auto camOf = [this, &ledger](size_t idx) -> cv::Vec3d {
+        // 取首个「段末 > idx」的段（段＝[上次末, 本次末)）
+        auto it = std::upper_bound(
+            ledger.begin(), ledger.end(), idx,
+            [](size_t v, const std::pair<uint64_t, cv::Vec3d>& e) { return v < e.first; });
+        if (it != ledger.end()) return it->second;
+        // 记账滞后于计数（Finish 落账与计数更新非原子）→ 最近位姿兜底
+        return cv::Vec3d(lastPoseT_[0], lastPoseT_[1], lastPoseT_[2]);
+    };
+    // 缓存须覆盖 [0, total)：已有前缀 [0, size)，宿主坐标覆盖 [from, total)。
+    // 缺漏段 [size, from) 没有坐标——记未知；[max(size, from), total) 现算追加。
+    //（全量推送 from=0：已填前缀直接复用，只补新增尾部——「每点只算一次」）
+    if (laserNrmPack_.size() < from) laserNrmPack_.resize(from, 0u);
+    laserNrmPack_.reserve(total);
+    for (size_t idx = laserNrmPack_.size(); idx < total; ++idx) {
+        const size_t i = idx - from;
+        const cv::Vec3d c = camOf(idx);
+        laserNrmPack_.push_back(fcPackNormal(xyz[i * 3] - c(0), xyz[i * 3 + 1] - c(1),
+                                             xyz[i * 3 + 2] - c(2)));
+    }
+}
+
 void FiveChainAdapter::renderPushIfDue(bool forceFull) {
     const auto now = std::chrono::steady_clock::now();
     // 261103 FC-RSTAT：入口总调用计数＋5s 聚合线（在时间门之前——被拦截
@@ -2649,8 +3764,11 @@ void FiveChainAdapter::renderPushIfDue(bool forceFull) {
     // 融合云下载（设备上下文→dlStream_ 异拷＋同步——LaserFuseAdapter 口径）
     std::vector<float> fusedXyz;
     const auto ctx = fuse_->GetDeviceContext();
+    const size_t dlTotal = ctx.fusedPointCount;   // 261205 视线法线：本次下载时的融合点总数快照
+    size_t dlFrom = 0;                            // 261205 视线法线：本次下载段起点
     if (ctx.d_fusedXyz && ctx.fusedPointCount > (fullPush ? 0 : lastPushedLaserPts_)) {
         const size_t from = fullPush ? 0 : lastPushedLaserPts_;
+        dlFrom = from;
         const size_t n = ctx.fusedPointCount - from;
         fusedXyz.resize(n * 3);
         const cudaStream_t cs = cv::cuda::StreamAccessor::getStream(dlStream_);
@@ -2678,6 +3796,9 @@ void FiveChainAdapter::renderPushIfDue(bool forceFull) {
     // 删除（GUI 无处可看——信息并入 FC-RSTAT 聚合线）
     if (fullPush) g_fcRstat.fullBytes += fusedXyz.size() * sizeof(float);
     else          g_fcRstat.d2hBytes += fusedXyz.size() * sizeof(float);
+    // 261205 视线法线：缓存补齐（每点只算一次；源＝融合线程记账）——env JMW_LASER_SHADE=0 关
+    const bool haveNrm = !fusedXyz.empty() && fcLaserShadeOn();
+    if (haveNrm) laserNormalsCacheUpdate(fusedXyz, dlFrom, dlTotal);
     // 261028 修复：标志点不依赖激光——即使激光云为空（标点模式）也推送
     const bool hasMarkers = markerFuseOp_ && !markerFuseOp_->GetFusedPoints().empty();
     if (fusedXyz.empty() && !hasMarkers && !forceFull) {
@@ -2694,17 +3815,30 @@ void FiveChainAdapter::renderPushIfDue(bool forceFull) {
 
     // UI 块：全量抽稀 ≤200 万（FuseConsumer 同口径）
     std::vector<float> uiXyz;
+    size_t uiStride = 1;
     constexpr size_t kUiMaxPts = 2000000;
     if (fullPush && fusedXyz.size() / 3 > kUiMaxPts) {
-        const size_t stride = (fusedXyz.size() / 3 + kUiMaxPts - 1) / kUiMaxPts;
-        uiXyz.reserve((fusedXyz.size() / 3 + stride - 1) / stride * 3);
-        for (size_t i = 0; i * 3 < fusedXyz.size(); i += stride) {
+        uiStride = (fusedXyz.size() / 3 + kUiMaxPts - 1) / kUiMaxPts;
+        uiXyz.reserve((fusedXyz.size() / 3 + uiStride - 1) / uiStride * 3);
+        for (size_t i = 0; i * 3 < fusedXyz.size(); i += uiStride) {
             uiXyz.push_back(fusedXyz[i * 3 + 0]);
             uiXyz.push_back(fusedXyz[i * 3 + 1]);
             uiXyz.push_back(fusedXyz[i * 3 + 2]);
         }
     }
+    // 261205 视线法线随 UI 块同口径抽稀（与 renderKeep_ 逐点对齐）
+    std::vector<float> uiNrm;
+    const size_t nAll = fusedXyz.size() / 3;
+    if (haveNrm && laserNrmPack_.size() >= dlFrom + nAll) {
+        uiNrm.reserve((nAll + uiStride - 1) / uiStride * 3);
+        for (size_t i = 0; i < nAll; i += uiStride) {
+            float nn[3];
+            fcUnpackNormal(laserNrmPack_[dlFrom + i], nn);
+            uiNrm.insert(uiNrm.end(), nn, nn + 3);
+        }
+    }
     renderKeep_ = uiXyz.empty() ? std::move(fusedXyz) : std::move(uiXyz);
+    renderKeepNrm_ = std::move(uiNrm);
 
     CloudViewHandle h;
     h.hostMarker = (markerFuseOp_ && !markerFuseOp_->GetFusedPoints().empty())
@@ -2712,6 +3846,8 @@ void FiveChainAdapter::renderPushIfDue(bool forceFull) {
     h.deviceLaser = nullptr;
     h.hostLaser = renderKeep_.empty() ? nullptr : renderKeep_.data();
     h.laserCount = renderKeep_.size() / 3;
+    h.hostLaserNormal = (renderKeepNrm_.size() == renderKeep_.size() && !renderKeepNrm_.empty())
+                            ? renderKeepNrm_.data() : nullptr;
     h.laserAppend = !fullPush;
     h.laserTotal = curPts;
     sceneFeed_->pushCloudSnapshot(h);
@@ -2745,6 +3881,12 @@ void FiveChainAdapter::renderPushIfDue(bool forceFull) {
 // stopRealtime — 桥停→执行器排水析构→收割 join→终局全量推送
 // ---------------------------------------------------------------------------
 void FiveChainAdapter::stopRealtime() {
+    // 261205 停机互斥（真机第二趟会话崩溃根因之二）：两条停止路径会并发——M 键
+    // 停采走事件总线回调（pause→stop→stopRealtime），界面「面片扫描」走 UI 线程
+    //（finish_scan→ScanPipeline::stop→stopRealtime 空转返回→pipeline_.reset()）。
+    // 后到者不等先到者停完即销毁适配器/融合算子，先到者一侧 fuse 线程尾帧 Finish
+    // 访问已销毁对象。互斥后后到者阻塞到先到者停完，销毁必然发生在停机之后。
+    std::lock_guard<std::mutex> stopLock(stopMtx_);
     if (!rtActive_.exchange(false)) return;
     // 逐级诊断汇总（真机排障：哪一级断链一眼可见）
     if (harness_) {
@@ -2792,9 +3934,9 @@ void FiveChainAdapter::stopRealtime() {
                                     : bestD < 5.0  ? "鬼影(近既有)"
                                                    : "边缘";
                 JMW_LOG_WARN("07-FiveChain",
-                    "[CAND-AUTOPSY] #{} count={} pos=({:.1f},{:.1f},{:.1f}) "
+                    "[CAND-AUTOPSY] #{} count={} 首见帧={} pos=({:.1f},{:.1f},{:.1f}) "
                     "距最近地图点 {:.1f}mm → {}",
-                    ci, c.count, c.position.x, c.position.y, c.position.z,
+                    ci, c.count, c.firstFrame, c.position.x, c.position.y, c.position.z,
                     bestD, verdict);
             }
         }

@@ -4,6 +4,8 @@
 // ============================================================================
 #include <gtest/gtest.h>
 
+#include <filesystem>
+#include <set>
 #include <vector>
 
 #include "pipelines/scan/FrameObsAccumulator.h"
@@ -219,4 +221,152 @@ TEST(FrameObsAccumTest, ExcludeMarkerObsIdempotentAndClear) {
 
     acc.clear();
     EXPECT_EQ(acc.excludedMarkerObsCount(), 0u);
+}
+
+// —— 261205 全局优化输入门（终版卫生）：全程被观测少于 n 帧的标志点不进快照／检查点 ——
+// 背景：真机趟收尾甩动瞬间一个只闪现一帧的误检出被当帧发号（gid=20），全局优化原样保留 →
+// 「飞出去的标志点」进了终版／导出／续扫基准。只被观测一帧的自由点在 BA 里残差恒为零
+//（单个观测、单个自由点），对解没有任何约束——滤掉它不改变优化结果，只去掉垃圾。
+
+namespace {
+
+FrameObs frameWithGids(uint64_t frameId, std::initializer_list<int> gids) {
+    FrameObs fo;
+    fo.frameId = frameId;
+    int k = 0;
+    for (int g : gids) {
+        MarkerObs mo;
+        mo.xyz[0] = 10.0 * static_cast<double>(frameId) + k;
+        mo.xyz[1] = 1.0 * k;
+        mo.xyz[2] = 300.0 + 10.0 * k;
+        mo.globalId = g;
+        fo.markerObs.push_back(mo);
+        ++k;
+    }
+    return fo;
+}
+
+std::vector<int> gidsOf(const FrameObs& fo) {
+    std::vector<int> out;
+    for (const auto& m : fo.markerObs) out.push_back(m.globalId);
+    return out;
+}
+
+std::set<int> allGids(const FrameObsAccumulator::Snapshot& s) {
+    std::set<int> out;
+    for (const auto& fo : s.obs)
+        for (const auto& m : fo.markerObs) out.insert(m.globalId);
+    return out;
+}
+
+} // namespace
+
+// 缺省不滤（原有行为）
+TEST(FrameObsAccumTest, MinObsGateDefaultOff) {
+    FrameObsAccumulator acc(1 << 20);
+    acc.push(frameWithGids(1, {100, 101}), {});
+    acc.push(frameWithGids(2, {100, 200}), {});
+    acc.push(frameWithGids(3, {100}), {});
+    EXPECT_EQ(acc.minObsPerMarker(), 1);
+    const auto snap = acc.snapshot();
+    ASSERT_EQ(snap.obs.size(), 3u);
+    EXPECT_EQ(gidsOf(snap.obs[0]), (std::vector<int>{100, 101}));
+    EXPECT_EQ(gidsOf(snap.obs[1]), (std::vector<int>{100, 200}));
+    EXPECT_EQ(gidsOf(snap.obs[2]), (std::vector<int>{100}));
+}
+
+// 门=2：只被观测 1 帧的 101／200 不进快照；观测 3 帧的 100 留；帧数不变、同帧其它观测不受影响
+TEST(FrameObsAccumTest, MinObsGateDropsMarkersSeenInFewerFrames) {
+    FrameObsAccumulator acc(1 << 20);
+    acc.push(frameWithGids(1, {100, 101}), {});
+    acc.push(frameWithGids(2, {100, 200}), {});
+    acc.push(frameWithGids(3, {100}), {});
+    acc.setMinObsPerMarker(2);
+    const auto snap = acc.snapshot();
+    ASSERT_EQ(snap.obs.size(), 3u);
+    EXPECT_EQ(gidsOf(snap.obs[0]), (std::vector<int>{100}));
+    EXPECT_EQ(gidsOf(snap.obs[1]), (std::vector<int>{100}));
+    EXPECT_EQ(gidsOf(snap.obs[2]), (std::vector<int>{100}));
+}
+
+// 门=3：观测 2 帧的也不进；门是出口过滤不是物理删除——调回 1 全部回来
+TEST(FrameObsAccumTest, MinObsGateIsExitFilterNotDestructive) {
+    FrameObsAccumulator acc(1 << 20);
+    acc.push(frameWithGids(1, {100, 101, 300}), {});
+    acc.push(frameWithGids(2, {100, 200, 300}), {});
+    acc.push(frameWithGids(3, {100}), {});
+    acc.setMinObsPerMarker(3);
+    EXPECT_EQ(allGids(acc.snapshot()), (std::set<int>{100}));
+    acc.setMinObsPerMarker(2);
+    EXPECT_EQ(allGids(acc.snapshot()), (std::set<int>{100, 300}));
+    acc.setMinObsPerMarker(1);
+    EXPECT_EQ(allGids(acc.snapshot()), (std::set<int>{100, 101, 200, 300}));
+}
+
+// 无编号观测（链断帧 globalId=-1，09 全局优化本就跳过）与激光帧缓存不受门影响
+TEST(FrameObsAccumTest, MinObsGateLeavesUnnamedObsAndLaserAlone) {
+    FrameObsAccumulator acc(1 << 20);
+    acc.push(frameWithGids(1, {100, -1}), {1.f, 2.f, 3.f});
+    acc.push(frameWithGids(2, {101, -1}), {4.f, 5.f, 6.f});
+    acc.setMinObsPerMarker(2);
+    const auto snap = acc.snapshot();
+    ASSERT_EQ(snap.obs.size(), 2u);
+    EXPECT_EQ(gidsOf(snap.obs[0]), (std::vector<int>{-1}));
+    EXPECT_EQ(gidsOf(snap.obs[1]), (std::vector<int>{-1}));
+    ASSERT_EQ(snap.laserFrames.size(), 2u);
+    EXPECT_EQ(snap.laserFrames[0], (std::vector<float>{1.f, 2.f, 3.f}));
+    EXPECT_EQ(snap.laserFrames[1], (std::vector<float>{4.f, 5.f, 6.f}));
+}
+
+// —— 261205 真机趟复现：真点各被观测上百帧、误匹配点只被观测 1 帧 → 门=2 时后者不进全局优化输入 ——
+TEST(FrameObsAccumTest, MinObsGateDropsFieldFalseMarker) {
+    FrameObsAccumulator acc(1 << 20);
+    for (uint64_t f = 1; f <= 175; ++f)
+        acc.push(frameWithGids(f, {0, 1, 2, 3, 4, 5, 11}), {});
+    acc.push(frameWithGids(5616, {5, 11, 20}), {});     // 第 5616 帧：gid=20 唯一一次观测
+    EXPECT_EQ(allGids(acc.snapshot()).count(20), 1u) << "门关：假点在（原行为）";
+    acc.setMinObsPerMarker(2);
+    const auto gated = allGids(acc.snapshot());
+    EXPECT_EQ(gated.count(20), 0u) << "门=2：只被观测 1 帧的假点不进";
+    EXPECT_EQ(gated, (std::set<int>{0, 1, 2, 3, 4, 5, 11})) << "真点全部保留";
+    ASSERT_EQ(acc.snapshot().obs.size(), 176u);
+    EXPECT_EQ(gidsOf(acc.snapshot().obs[175]), (std::vector<int>{5, 11})) << "同一帧里的真点观测不受影响";
+}
+
+// 检查点落盘与全局优化输入同口径：门=2 落盘 → 载入（新累加器，门缺省关）后单帧标志点不在
+TEST(FrameObsAccumTest, CheckpointMatchesGatedSnapshot) {
+    FrameObsAccumulator acc(1 << 20);
+    acc.push(frameWithGids(1, {100, 101}), {});
+    acc.push(frameWithGids(2, {100}), std::vector<float>{7.f, 8.f, 9.f});
+    acc.setMinObsPerMarker(2);
+    namespace fs = std::filesystem;
+    const auto path = (fs::temp_directory_path() / "jmw_obsaccum_gate_test.dat").string();
+    ASSERT_TRUE(acc.saveCheckpoint(path).success);
+    FrameObsAccumulator acc2(1 << 20);
+    ASSERT_TRUE(acc2.loadCheckpoint(path).success);
+    fs::remove(path);
+    const auto snap = acc2.snapshot();
+    ASSERT_EQ(snap.obs.size(), 2u);
+    EXPECT_EQ(gidsOf(snap.obs[0]), (std::vector<int>{100}));
+    EXPECT_EQ(gidsOf(snap.obs[1]), (std::vector<int>{100}));
+    ASSERT_EQ(snap.laserFrames.size(), 1u);
+    EXPECT_EQ(acc.snapshot().obs[0].markerObs.size(), snap.obs[0].markerObs.size());
+}
+
+// 已剔除的编号（excludeMarkerObs）同样不进检查点——「删掉的不回来的」对落盘记录同样成立
+TEST(FrameObsAccumTest, CheckpointObeysExcludedIds) {
+    FrameObsAccumulator acc(1 << 20);
+    acc.push(frameWithGids(1, {100, 101}), {});
+    acc.push(frameWithGids(2, {100, 101}), {});
+    acc.excludeMarkerObs({101}, true);
+    namespace fs = std::filesystem;
+    const auto path = (fs::temp_directory_path() / "jmw_obsaccum_excl_test.dat").string();
+    ASSERT_TRUE(acc.saveCheckpoint(path).success);
+    FrameObsAccumulator acc2(1 << 20);
+    ASSERT_TRUE(acc2.loadCheckpoint(path).success);
+    fs::remove(path);
+    const auto snap = acc2.snapshot();
+    ASSERT_EQ(snap.obs.size(), 2u);
+    EXPECT_EQ(gidsOf(snap.obs[0]), (std::vector<int>{100}));
+    EXPECT_EQ(gidsOf(snap.obs[1]), (std::vector<int>{100}));
 }

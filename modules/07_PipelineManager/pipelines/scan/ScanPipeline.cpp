@@ -155,6 +155,22 @@ Scanner::Result ScanPipeline::start() {
                     "[ScanPipeline] 五链算子参数缺失（{}）——用产线默认参", opsPath);
             }
         }
+        // 261205 全局优化输入门（终版卫生）：全程被观测少于 n 帧的标志点不进全局优化／终版
+        //（只被观测一帧的自由点在 BA 里残差恒为零）。config global_ba.minObsPerMarker，缺省 1＝不滤
+        {
+            int minObs = 1;
+            if (fcOpsLoaded_ && fcOpsJson_.contains("global_ba")
+                && fcOpsJson_.at("global_ba").is_object()) {
+                const auto& g = fcOpsJson_.at("global_ba");
+                if (g.contains("minObsPerMarker") && g.at("minObsPerMarker").is_number_integer())
+                    minObs = g.at("minObsPerMarker").get<int>();
+            }
+            obs_.setMinObsPerMarker(minObs);
+            JMW_LOG_INFO("07-ScanPipeline",
+                "[ScanPipeline] 全局优化输入门：标志点全程至少被观测 {} 帧才进全局优化"
+                "（config global_ba.minObsPerMarker；1＝不滤）",
+                obs_.minObsPerMarker());
+        }
         fcAdapter_ = new FiveChainAdapter(fcCfg, obs_, cloudWarehouse_, sceneFeed_,
                                           fcOpsLoaded_ ? &fcOpsJson_ : nullptr);
         // v3 真表匹配需 CMTT 曲线表（leftToRightMap）。生产 laser_calib.json

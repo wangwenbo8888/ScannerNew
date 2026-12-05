@@ -13,6 +13,7 @@
 #include <cstddef>
 #include <mutex>
 #include <set>
+#include <utility>
 #include <vector>
 
 #include "pipelines/scan/ScanTypes.h"
@@ -55,17 +56,30 @@ public:
     /// 按 globalId 剔除/恢复逐帧观测：snapshot()（GBA 输入）出口过滤已剔除
     /// id 的 MarkerObs（激光帧缓存不动）；removed=false 恢复（undo 路径）；
     /// 未知 id 幂等；id<0（链断观测）不参与剔除。clear() 同步清剔除集；
-    /// 检查点 save/load 不含剔除集（崩溃恢复后需重放剔除——编辑会话与
-    /// 检查点不并发的口径下可接受）。
+    /// 261205 起检查点落盘同口径（saveCheckpoint 不写已剔除编号的观测；load 不恢复
+    /// 剔除集本身——落盘内容已不含被剔除观测）。
     void excludeMarkerObs(const std::vector<int>& globalIds, bool removed);
     /// 当前剔除 id 数（观测口径：会话统计/排障）
     size_t excludedMarkerObsCount() const;
 
+    // —— 261205 全局优化输入门（终版卫生）——
+    /// 全程被观测少于 n 帧的标志点不进快照（全局优化输入）与检查点落盘；缺省 1＝不滤
+    /// （原有行为）。背景：真机趟收尾甩动瞬间一个只闪现一帧的误检出被当帧发号，全局优化
+    /// 原样保留 →「飞出去的标志点」进了终版／导出／续扫基准。只被观测一帧的自由点在 BA 里
+    /// 残差恒为零（单个观测、单个自由点），对解没有任何约束——滤掉它不改变优化结果。
+    /// 实时链不动（定位行为与原先逐帧一致）；门是出口过滤，不物理删除观测。配置：
+    /// fivechain_operators.json 的 global_ba.minObsPerMarker（缺省 1）。
+    void setMinObsPerMarker(int n);
+    int minObsPerMarker() const;
+
 private:
+    /// 261205 进快照／落盘的逐帧观测视图（调用方持锁）：已剔除编号与被输入门挡掉的观测不进
+    std::vector<FrameObs> filteredLocked(std::vector<std::pair<int, int>>* droppedMinObs) const;
     mutable std::mutex mu_;                  // push(写) 与 snapshot(读) 互斥
     std::vector<FrameObs> obsList_;
     std::vector<std::vector<float>> laserFrames_;
     std::set<int> excludedIds_;              // 编辑剔除的 marker globalId（GBA 出口过滤）
+    int minObsPerMarker_ = 1;                // 261205 全局优化输入门：标志点至少被观测多少帧才进快照
     size_t budgetBytes_;
     size_t usedBytes_ = 0;
     std::atomic<bool> degradedLaser_{false}; // 只置位不复位（clear 复位）

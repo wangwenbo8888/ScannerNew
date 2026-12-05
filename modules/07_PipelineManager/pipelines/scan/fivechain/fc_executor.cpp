@@ -607,10 +607,26 @@ bool FiveChainExecutor::captureStreamsNonBlocking() const {
 }
 
 FiveChainExecutor::~FiveChainExecutor() {
+    const long long tStop0 = steadyNs();   // ns——261205 停机计时诊断
+    const auto msSince = [tStop0](long long t) {
+        return static_cast<double>(t - tStop0) / 1000000.0;
+    };
     stopAll();
+    const long long tSync0 = steadyNs();
+    if (tSync0 - tStop0 > 200000000LL)
+        JMW_LOG_WARN("07-FiveChain", "[FC-STOP] stopAll（关通道＋join 全线程）耗时 {:.0f} ms",
+                     msSince(tSync0));
     // 【R3-F4】无条件设备同步：metricsOn_=0 时 stopAll 后仍可有在飞 D2H/H2D（RLE 环/
     // E 块），随后 cudaFreeHost 释放锁页＝UB——先收尾再释放
     cudaDeviceSynchronize();
+    const long long tSync1 = steadyNs();
+    if (tSync1 - tSync0 > 200000000LL)
+        JMW_LOG_WARN("07-FiveChain", "[FC-STOP] cudaDeviceSynchronize 耗时 {:.0f} ms err={}",
+                     static_cast<double>(tSync1 - tSync0) / 1000000.0,
+                     cudaGetErrorString(cudaGetLastError()));
+    if (tSync1 - tStop0 > 200000000LL)
+        JMW_LOG_WARN("07-FiveChain", "[FC-STOP] 执行器析构（stopAll＋设备同步）合计 {:.0f} ms",
+                     msSince(tSync1));
     if (getenv("JMW_FCDIAG")) {
         fprintf(stderr, "[fc:diag] post-stopAll err=%s\n",
                 cudaGetErrorString(cudaGetLastError()));
@@ -698,15 +714,31 @@ void FiveChainExecutor::stopAll() {
     gateCv_.notify_all();
     jobCv_.notify_all();
     eCv_.notify_all();
-    if (thReader_.joinable()) thReader_.join();
-    if (thUp_.joinable()) thUp_.join();
-    if (th1_.joinable()) th1_.join();
-    if (th1a_.joinable()) th1a_.join();
-    if (th1b_.joinable()) th1b_.join();
-    for (auto& t : mkThs_) if (t.joinable()) t.join();
-    if (thReg_.joinable()) thReg_.join();
-    if (th2_.joinable()) th2_.join();
-    if (thFuse_.joinable()) thFuse_.join();
+    // 261205 停机计时诊断（日志件）：真机第二趟会话停止流程走不完（FC-RSTAT-FINAL/
+    // Destroy 未出现）且 3.7s 后线程在 OperatorLib 读空指针崩溃；离线复现＝每轮停止
+    // 固定卡 ~4s。逐线程 join 计时——>200ms 记 WARN，定位是哪根线程退不出。
+    const auto joinTimed = [](const char* name, std::thread& t) {
+        if (!t.joinable()) return;
+        const long long t0 = steadyNs();   // ns
+        t.join();
+        const double ms = static_cast<double>(steadyNs() - t0) / 1000000.0;
+        if (ms > 200.0)
+            JMW_LOG_WARN("07-FiveChain", "[FC-STOP] join {} 耗时 {:.0f} ms（线程停机迟缓）",
+                         name, ms);
+    };
+    joinTimed("reader", thReader_);
+    joinTimed("upload", thUp_);
+    joinTimed("chain1", th1_);
+    joinTimed("chain1a", th1a_);
+    joinTimed("chain1b", th1b_);
+    for (size_t k = 0; k < mkThs_.size(); ++k) {
+        char nm[16];
+        std::snprintf(nm, sizeof(nm), "marker%u", static_cast<unsigned>(k));
+        joinTimed(nm, mkThs_[k]);
+    }
+    joinTimed("reg", thReg_);
+    joinTimed("chain2", th2_);
+    joinTimed("fuse", thFuse_);
 }
 
 // ============================================================================
@@ -2603,6 +2635,18 @@ void FiveChainExecutor::fuseLoop() {
         const int n = atoi(e);
         if (n >= 0) fcPinThreadLP(n, 1, "fc:fuse");
     }
+    // 261205 稀疏融合即时落地：本帧融合入队（ExecuteDeferred 成功）时刻——超时判据。
+    // 人工指令「开始帧不要等激光点数量够了再显示，后面出于效率的原因可以等」：
+    // 原 P0-b 设计「下一融合帧 Finish 上一帧」下，孤立融合帧（配准断档后的单个
+    // 成功帧）要等停机尾帧 Flush 才落地，主机侧融合点数一直为 0 → 显示推送全空
+    //（真机 13:12/13:26 两趟「开扫只出标志点、关闭才蹦出激光点」实证）。
+    // 超时窗 JMW_FC_FUSE_FLUSH_MS（缺省 100ms）：连续融合时下一帧远早于超时
+    // 到达 → 仍走零阻塞滞后路径，效率不变。
+    std::chrono::steady_clock::time_point fusePendingSince{};
+    static const auto kFuseFlushWait = [] {
+        const char* e = getenv("JMW_FC_FUSE_FLUSH_MS");
+        return std::chrono::milliseconds(e ? std::max(0, atoi(e)) : 100);
+    }();
     for (;;) {
         void* v = nullptr;
         // —— 261103 成簇归因 E 段配对闸探针（[FC-EPAIR]，5s 聚合）：
@@ -2624,6 +2668,7 @@ void FiveChainExecutor::fuseLoop() {
         epairAggProbe_(tNow);
         // 【P0-b】滞后回收：上一帧起的 E 池槽，随上一帧 Finish 的流同步一并释放
         while (true) {
+            const long long tp0 = steadyNs();   // 261205 停机计时诊断：单帧处理耗时
             const size_t slot = static_cast<size_t>(nextFuse_)
                 % static_cast<size_t>(pendCap_);
             FcJob* j = pendC_[slot];
@@ -2707,9 +2752,18 @@ void FiveChainExecutor::fuseLoop() {
                 // 【P0-b】滞后记账：先落地上一帧的 Finish（同步近似零等待——
                 // 距其入队已过一整帧），再本帧 Deferred（零阻塞发射）。
                 if (fusePending_) {
+                    const long long tfp0 = steadyNs();   // 261205 停机计时诊断
                     auto prev = h_.voxelFuseOp_->Finish();
                     fusePending_ = false;
+                    if (steadyNs() - tfp0 > 200000000LL)
+                        JMW_LOG_WARN("07-FiveChain",
+                            "[FC-STOP] 循环内 Finish（帧 {} 的滞后读）耗时 {:.0f} ms "
+                            "success={} rehash={} rehashMs={:.1f}",
+                            j->idx, static_cast<double>(steadyNs() - tfp0) / 1000000.0,
+                            prev.success ? 1 : 0, prev.rehashHappened ? 1 : 0,
+                            prev.rehashTimeMs);
                     if (prev.success) accountFuseResult_(prev);
+                    if (prev.success) h_.noteFusedFinished();   // 261205 视线法线记账（只记相机位置）
                     // Finish 已同步整条 fS_ 流 → 在飞 E 槽的 H2D 全部落定，批量回收
                     drainPendingERelease_();
                 }
@@ -2738,15 +2792,23 @@ void FiveChainExecutor::fuseLoop() {
                 // 整条 fS_ 流，届时本帧 H2D/内核读必然完成——零事件零额外 API 批量回收
                 pendingERelease_.push_back(eSlot);
                 j->eSlot = -1;   // 已移交，走通用回收路径之外
+                const long long tExe0 = steadyNs();   // 261205 停机计时诊断
                 auto res = h_.voxelFuseOp_->ExecuteDeferred(
                     view, cv::Matx33d(j->prod.R),
                     cv::Vec3d(j->prod.T[0], j->prod.T[1], j->prod.T[2]), fS_);
+                if (steadyNs() - tExe0 > 200000000LL)
+                    JMW_LOG_WARN("07-FiveChain",
+                        "[FC-STOP] ExecuteDeferred 耗时 {:.0f} ms（帧 {} success={} msg={}）",
+                        static_cast<double>(steadyNs() - tExe0) / 1000000.0, j->idx,
+                        res.success ? 1 : 0, res.message);
                 if (!res.success) {
                     fS_.waitForCompletion();   // 防御：排干后批量回收
                     drainPendingERelease_();
                     std::cout << "[fc:fuse] ExecuteDeferred 失败: " << res.message << std::endl;
                 } else {
                     fusePending_ = true;
+                    fusePendingSince = std::chrono::steady_clock::now();   // 261205 超时落地计时起点
+                    h_.noteFusedEnqueue(j->prod.T);   // 261205 视线法线记账（只记本帧位姿）
                 }
                 h_.timeEnd("accumulate_global_laser", j->prod, j->record, false);
                 if (metricsOn_ && recs_)
@@ -2757,12 +2819,24 @@ void FiveChainExecutor::fuseLoop() {
                 releaseEBlock(j->eSlot);   // 未融合帧无 H2D，直接回收
                 j->eSlot = -1;
             }
+            const long long tPush = steadyNs();
             chF_.push(j);
+            if (steadyNs() - tp0 > 200000000LL)
+                JMW_LOG_WARN("07-FiveChain",
+                    "[FC-STOP] fuse 单帧处理耗时 {:.0f} ms（帧 {} fused={} 其中 chF_.push 等待 {:.0f} ms）",
+                    static_cast<double>(tPush - tp0) / 1000000.0, j->idx, fused ? 1 : 0,
+                    static_cast<double>(steadyNs() - tPush) / 1000000.0);
             chCount_[7].fetch_add(1);
             ++nextFuse_;
         }
         if (nextFuse_ >= totalCycles_) break;
-        if (stop_.load()) break;
+        if (stop_.load()) {
+            // 261205 停机计时诊断：退出循环时刻（对照 stop 请求时刻——差值＝线程
+            // 从收到停止到退出循环的耗时）
+            JMW_LOG_INFO("07-FiveChain", "[FC-STOP] fuse 线程退出循环 nextFuse_={} pending={}",
+                         nextFuse_, fusePending_ ? 1 : 0);
+            break;
+        }
         // 未到齐：轮询等待任一通道（1ms——PairGate 简化版）
         bool got = chC_.popFor(v, 1);
         if (got) {
@@ -2775,30 +2849,74 @@ void FiveChainExecutor::fuseLoop() {
             pendE_[static_cast<size_t>(je->idx) % static_cast<size_t>(pendCap_)] = je;
         }
         if (chC_.closed() && chE_.closed() && !got) {
-            // 全链排空但帧未到齐＝协议破损（fail-fast 而非挂起）——含定容环核对
+            // 【261205 根因修复】正常停机先判：requestStop 关通道时本线程多半正停在
+            // 上方 popFor 里，醒来直接落到这里——原码不查 stop_ 即进「协议破损」
+            // 核对，其 for 扫到 totalCycles_（实时会话＝INT_MAX）：管道空时从
+            // nextFuse_ 空循环到 21 亿（≈4s）才判无待处理帧＝每次停机白等 4s
+            //（离线 8/8 轮复现 4.0x s）。真机第二趟会话即在此窗口内被界面停止
+            // 另一线程 pipeline_.reset() 拆掉在停对象 → fuse 线程尾帧 Finish 访问
+            // 已销毁融合算子（读 null+0xC）崩溃。停机不是协议破损，直接退出。
+            if (stop_.load()) {
+                JMW_LOG_INFO("07-FiveChain", "[FC-STOP] fuse 线程退出循环(停机) nextFuse_={}",
+                             nextFuse_);
+                break;
+            }
+            // 协议破损核对（非停机的通道关闭＝上游提前退出）：只查定容环里仍在飞
+            // 的槽（下标 ≥ nextFuse_），O(pendCap_)——不再扫到 totalCycles_
             bool anyPend = false;
-            for (int i = nextFuse_; i < totalCycles_; ++i)
-                if (pendC_[static_cast<size_t>(i) % static_cast<size_t>(pendCap_)]
-                    || pendE_[static_cast<size_t>(i) % static_cast<size_t>(pendCap_)]) {
+            for (size_t s = 0; s < pendC_.size(); ++s) {
+                const FcJob* pc = pendC_[s];
+                const FcJob* pe = pendE_[s];
+                if ((pc != nullptr && pc->idx >= nextFuse_)
+                    || (pe != nullptr && pe->idx >= nextFuse_)) {
                     anyPend = true;
                     break;
                 }
+            }
             if (!anyPend) {
                 std::cerr << "[fc:fuse] 协议破损：通道排空而 nextFuse_=" << nextFuse_
                           << " < total=" << totalCycles_ << std::endl;
                 break;
             }
         }
+        // 261205 稀疏融合即时落地：融合帧入队后超时窗内没有下一融合帧跟上（配准
+        // 断档/孤立成功帧）——就地 Finish 把本帧落到主机侧（同步近似零等待：内核
+        // 早已完成），显示推送才看得到。记账三步与上方滞后落地分支同口径。
+        if (fusePending_
+            && std::chrono::steady_clock::now() - fusePendingSince >= kFuseFlushWait) {
+            const long long tf0 = steadyNs();
+            auto res = h_.voxelFuseOp_->Finish();
+            fusePending_ = false;
+            if (steadyNs() - tf0 > 200000000LL)
+                JMW_LOG_WARN("07-FiveChain",
+                    "[FC-FUSEFLUSH] 超时落地 Finish 耗时 {:.0f} ms（success={} input={} voxel={} msg={}）",
+                    static_cast<double>(steadyNs() - tf0) / 1000000.0,
+                    res.success ? 1 : 0, res.inputCount, res.totalVoxelCount, res.message);
+            if (res.success) accountFuseResult_(res);
+            if (res.success) h_.noteFusedFinished();
+            drainPendingERelease_();
+        }
     }
     // 【P0-b·尾帧 Flush】末帧 Finish 无 N+1 帧触发——显式落地保账本闭合
     // （Σinput==ΣlaserPoints3D 等断言依赖），并强制回收全部在飞 E 槽。
     if (fusePending_) {
+        const long long tf0 = steadyNs();   // 261205 停机计时诊断
         auto last = h_.voxelFuseOp_->Finish();
         fusePending_ = false;
+        const long long tfMs = (steadyNs() - tf0) / 1000000;
+        if (tfMs > 200)
+            JMW_LOG_WARN("07-FiveChain",
+                "[FC-STOP] 尾帧 Finish 耗时 {} ms（success={} input={} voxel={} new={} "
+                "rehash={} rehashMs={:.1f} opTotalMs={:.1f} msg={}",
+                static_cast<long>(tfMs), last.success ? 1 : 0, last.inputCount,
+                last.totalVoxelCount, last.newVoxelCount, last.rehashHappened ? 1 : 0,
+                last.rehashTimeMs, last.totalTimeMs, last.message);
         if (last.success) accountFuseResult_(last);
+        if (last.success) h_.noteFusedFinished();   // 261205 视线法线记账（尾帧 Flush 同口径）
     }
     drainPendingERelease_();
     chF_.close();
+    JMW_LOG_INFO("07-FiveChain", "[FC-STOP] fuse 线程函数返回");   // 261205 停机计时诊断
 }
 
 // ============================================================================

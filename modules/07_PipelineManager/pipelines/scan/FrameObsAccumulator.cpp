@@ -6,6 +6,9 @@
 #include <cstdint>
 #include <cstring>
 #include <fstream>
+#include <map>
+#include <string>
+#include <unordered_map>
 #include <utility>
 
 #include <spdlog/spdlog.h>
@@ -70,22 +73,60 @@ size_t FrameObsAccumulator::frameCount() const {
     return obsList_.size();
 }
 
+// 261205 全局优化输入门＋剔除编号：调用方持锁。返回进快照／落盘的逐帧观测视图——
+// 已剔除编号的观测、以及（门开时）全程被观测少于 minObsPerMarker_ 帧的标志点观测不进；
+// 帧本身与激光帧缓存不动。droppedMinObs 带回被门挡掉的（编号，观测帧数），供日志。
+std::vector<FrameObs> FrameObsAccumulator::filteredLocked(
+    std::vector<std::pair<int, int>>* droppedMinObs) const {
+    const bool gateOn = minObsPerMarker_ > 1;
+    if (!gateOn && excludedIds_.empty()) return obsList_;          // 快路径：原样拷贝（原有行为）
+    std::unordered_map<int, int> obsCount;
+    if (gateOn) {
+        for (const auto& fo : obsList_)
+            for (const auto& mo : fo.markerObs)
+                if (mo.globalId >= 0) ++obsCount[mo.globalId];
+    }
+    std::vector<FrameObs> out = obsList_;
+    for (auto& fo : out) {
+        if (fo.markerObs.empty()) continue;
+        std::vector<MarkerObs> kept;
+        kept.reserve(fo.markerObs.size());
+        for (const auto& mo : fo.markerObs) {
+            if (mo.globalId >= 0) {
+                if (!excludedIds_.empty() && excludedIds_.count(mo.globalId) > 0) continue;
+                if (gateOn) {
+                    const int n = obsCount[mo.globalId];
+                    if (n < minObsPerMarker_) {
+                        if (droppedMinObs) droppedMinObs->emplace_back(mo.globalId, n);
+                        continue;
+                    }
+                }
+            }
+            kept.push_back(mo);
+        }
+        fo.markerObs = std::move(kept);
+    }
+    return out;
+}
+
 FrameObsAccumulator::Snapshot FrameObsAccumulator::snapshot() const {
     std::lock_guard<std::mutex> lock(mu_);
     Snapshot s;
-    s.obs = obsList_;
-    if (!excludedIds_.empty()) {
-        // GBA 出口过滤：已剔除 globalId 的观测不进快照（05 D4 第二账本）
-        for (auto& fo : s.obs) {
-            if (fo.markerObs.empty()) continue;
-            std::vector<MarkerObs> kept;
-            kept.reserve(fo.markerObs.size());
-            for (const auto& mo : fo.markerObs) {
-                if (mo.globalId >= 0 && excludedIds_.count(mo.globalId) > 0) continue;
-                kept.push_back(mo);
-            }
-            fo.markerObs = std::move(kept);
+    std::vector<std::pair<int, int>> dropped;
+    s.obs = filteredLocked(minObsPerMarker_ > 1 ? &dropped : nullptr);
+    if (!dropped.empty()) {
+        // 261205 真删口径的同类留痕：进了门的、被挡在全局优化外的标志点逐个落日志
+        //（按编号聚合；每编号一条的观测只出现一次）——排障时与 [FC-MINT]／[FC-EVID] 对号
+        std::map<int, int> byGid(dropped.begin(), dropped.end());
+        std::string s2;
+        int shown = 0;
+        for (const auto& kv : byGid) {
+            if (++shown > 12) { s2 += " …"; break; }
+            s2 += " gid=" + std::to_string(kv.first) + "(" + std::to_string(kv.second) + "帧)";
         }
+        JMW_LOG_WARN("07-FrameObs",
+            "[FrameObs] 全局优化输入门：全程被观测 <{} 帧的标志点不进全局优化——{} 个编号：{}",
+            minObsPerMarker_, byGid.size(), s2);
     }
     s.laserFrames = laserFrames_;
     return s;
@@ -114,14 +155,26 @@ size_t FrameObsAccumulator::excludedMarkerObsCount() const {
     return excludedIds_.size();
 }
 
+void FrameObsAccumulator::setMinObsPerMarker(int n) {
+    std::lock_guard<std::mutex> lock(mu_);
+    minObsPerMarker_ = n < 1 ? 1 : n;
+}
+int FrameObsAccumulator::minObsPerMarker() const {
+    std::lock_guard<std::mutex> lock(mu_);
+    return minObsPerMarker_;
+}
+
 Scanner::Result FrameObsAccumulator::saveCheckpoint(const std::string& path) const {
     std::lock_guard<std::mutex> lock(mu_);
+    // 261205 落盘与全局优化输入同口径：已剔除编号／被输入门挡掉的标志点观测不写
+    //（「删掉的不回来」对落盘记录同样成立；此前检查点不体现剔除集）
+    const std::vector<FrameObs> view = filteredLocked(nullptr);
     std::ofstream out(path, std::ios::binary | std::ios::trunc);
     if (!out.is_open()) return Scanner::Result::fail("检查点打开失败: " + path);
     out.write(kMagic, sizeof(kMagic));
     wr(out, kVersion);
-    wr(out, static_cast<uint64_t>(obsList_.size()));
-    for (const auto& fo : obsList_) {
+    wr(out, static_cast<uint64_t>(view.size()));
+    for (const auto& fo : view) {
         wr(out, fo.frameId);
         out.write(reinterpret_cast<const char*>(fo.R_init), sizeof(fo.R_init));
         out.write(reinterpret_cast<const char*>(fo.t_init), sizeof(fo.t_init));

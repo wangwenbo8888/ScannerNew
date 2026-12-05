@@ -18,6 +18,10 @@ struct CloudViewHandle {
                                         // 的新增尾部（融合云追加语义——显示端只
                                         // 追加不重建；false＝全量替换口径）
     size_t laserTotal = 0;              // 增量时＝融合云累计全量点数（计数对账）
+    // 261205 激光点法线 host（n×3 单位向量·世界系，与 hostLaser 逐点对齐）。人工
+    // 定义法线＝采集视线（该点与左相机光心的连线）。null＝本次推送无法线（显示端
+    // 不着色）；(0,0,0)＝该点法线未知（同样不着色）。只供显示——不进仓库。
+    const float* hostLaserNormal = nullptr;
 };  // 句柄式，实施期细化
 
 class ISceneFeed {

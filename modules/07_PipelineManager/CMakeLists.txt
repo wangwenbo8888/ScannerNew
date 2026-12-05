@@ -48,6 +48,12 @@ jmw_add_contract(PipelineManager pm ${CMAKE_CURRENT_SOURCE_DIR}
     EXTRA_DIRS ${CMAKE_SOURCE_DIR}/base
               ${CMAKE_SOURCE_DIR}/modules/06_DataManager
               ${CMAKE_SOURCE_DIR}/modules/09_OperatorLib)
+# 261205 现场排障：链接期产出 PDB（仅公共符号——源码未开 /Zi；代码与优化不变）——
+# Release 下 07/09 两个 DLL 此前无 PDB，真机崩溃/卡死调用栈只见「未知」。exe 由
+# CMake 默认已带 /DEBUG；/INCREMENTAL:NO 免增量链接垫入改变代码布局。
+if(MSVC)
+    target_link_options(PipelineManager PRIVATE /DEBUG /INCREMENTAL:NO)
+endif()
 if(BUILD_CUDA)
     # CUDAToolkit v12.6 pin/守卫已上移根 CMakeLists（enable_language 后、任何消费方之前，
     # 原 P1-T1 模块内块于 T31 清偿）；此处仅消费其缓存结果（REQUIRED 保证未找到即失败）

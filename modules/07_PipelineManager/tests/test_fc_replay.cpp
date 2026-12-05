@@ -22,6 +22,7 @@
 #include <iomanip>
 #include <sstream>
 #include <string>
+#include <string_view>
 #include <vector>
 #include <memory>
 #include <atomic>
@@ -240,6 +241,28 @@ bool buildRig(const fs::path& sb, ReplayRig& rig, std::string& err) {
         json cfg; f >> cfg;
         rig.nominalTemp = cfg.at("runtime").value("nominalTemperature", 22.5);
         rig.operators = cfg.value("operators", json::object());
+        // 261205 conic 代偿工作点离线定档（原 conic_offline 工具已不在库）：环境变量
+        // JMW_FC_CONIC_JSON=<json 对象> 逐字段覆盖 operators.conic_reconstruct——
+        // 仅本测试装配生效，生产 config/fivechain_operators.json 不动（见
+        // FcReplay.ConicWorkingPointScan）
+        if (const char* e = getenv("JMW_FC_CONIC_JSON")) {
+            try {
+                rig.operators["conic_reconstruct"].merge_patch(json::parse(e));
+            } catch (const std::exception& ex) {
+                err = std::string("JMW_FC_CONIC_JSON 解析失败: ") + ex.what();
+                return false;
+            }
+        }
+        // 261205 算子参数整节覆盖 JMW_FC_OPS_JSON=<json 对象，键＝算子名>（仅测试装配）
+        // ——如 {"ellipse_fit":{"retryRoundOnShapeFail":true}}；生产配置不动
+        if (const char* e = getenv("JMW_FC_OPS_JSON"); e != nullptr && e[0] != '\0') {
+            try {
+                rig.operators.merge_patch(json::parse(e));
+            } catch (const std::exception& ex) {
+                err = std::string("JMW_FC_OPS_JSON 解析失败: ") + ex.what();
+                return false;
+            }
+        }
     }
     // 标定
     if (!loadTestCalib(dataRoot / "camera_calib.json",
@@ -1287,6 +1310,555 @@ TEST(FcReplay, FineCropSolve) {
     fprintf(stderr, "\n[FC-FINE] %s\n", ss.str().c_str());
     SUCCEED() << ss.str();
 }
+// ============================================================================
+// conic 代偿工作点离线定档：JMW_FC_CONIC_DIR=<真机转储帧目录>（裁剪前 L/R png）
+// ＋ JMW_FC_CONIC_JSON=<conic_reconstruct 字段覆盖>（buildRig 内并入 operators）
+// ——沙箱标定须＝当前生产标定（build/fcsb/newcal05：camera_calib.json＋温表＋
+// config_flat.json 的 runtime.nominalTemperature＝在线逐帧快照档温）。
+// 跑现役标志点链全量（居中裁剪/矫正/CCL/椭圆/匹配/conic），逐帧出 det/valid
+// 与通过/失败对的 vL−vR 中位；一进程一工作点，外层脚本扫参汇总 [FC-ROFF] 行。
+// 背景 261205：重标定后 rowOffsetPx 归零未重定档——真机 conic 通过率 29%，
+// 通过对 vL−vR 中位 +0.80px（NoRealRoot/NotCircle 为主）。
+// ============================================================================
+TEST(FcReplay, ConicWorkingPointScan) {
+    const char* dirEnv = getenv("JMW_FC_CONIC_DIR");
+    if (dirEnv == nullptr) GTEST_SKIP() << "JMW_FC_CONIC_DIR=<真机转储帧目录> 未设";
+    const fs::path frameDir(dirEnv);
+    std::error_code ec;
+    if (!fs::exists(frameDir / "L_000000.png", ec))
+        GTEST_SKIP() << "帧目录缺失: " << frameDir.string();
+    int maxFrames = 400;   // JMW_FC_CONIC_N 限帧（缺省目录内全量）
+    if (const char* e = getenv("JMW_FC_CONIC_N")) maxFrames = std::max(1, atoi(e));
+    std::vector<cv::Mat> framesL, framesR;
+    for (int i = 0; i < maxFrames; ++i) {
+        char buf[64];
+        std::snprintf(buf, sizeof(buf), "%06d", i);
+        const fs::path pl = frameDir / ("L_" + std::string(buf) + ".png");
+        const fs::path pr = frameDir / ("R_" + std::string(buf) + ".png");
+        if (!fs::exists(pl, ec) || !fs::exists(pr, ec)) break;
+        cv::Mat l = cv::imread(pl.string(), cv::IMREAD_GRAYSCALE);
+        cv::Mat r = cv::imread(pr.string(), cv::IMREAD_GRAYSCALE);
+        ASSERT_FALSE(l.empty() || r.empty()) << pl.string();
+        framesL.push_back(std::move(l));
+        framesR.push_back(std::move(r));
+    }
+    ASSERT_GT(framesL.size(), 0u) << "无帧对";
+    ASSERT_GE(framesL[0].cols, 1688) << "帧宽 <1688（非裁剪前原图？）";
+    ASSERT_GE(framesL[0].rows, 1400) << "帧高 <1400（非裁剪前原图？）";
+    const int nFrames = static_cast<int>(framesL.size());
+
+    const fs::path sb = locateSandbox();
+    ASSERT_FALSE(sb.empty()) << "沙盒根未定位（JMW_FC_SANDBOX）";
+    ReplayRig rig;
+    std::string err;
+    ASSERT_TRUE(buildRig(sb, rig, err)) << err;
+    auto* h = rig.h.get();
+    fs::path outDir = fs::temp_directory_path() / "fc07_conicwp";
+    fs::create_directories(outDir, ec);
+    h->outDir_ = outDir.string();
+
+    // 帧源：居中裁剪到算法几何（生产口径「裁剪=居中裁剪」）
+    // 可选：分眼裁剪原点偏置 JMW_FC_CONIC_CROP="dxL,dyL,dxR,dyR"（相对居中，像素）
+    // ——检验列/行方向整数错位假设（右目裁剪挪 1px ≡ 右目椭圆整体平移 1px）
+    int cropDx[2] = {0, 0}, cropDy[2] = {0, 0};
+    if (const char* e = getenv("JMW_FC_CONIC_CROP"))
+        if (std::sscanf(e, "%d,%d,%d,%d", &cropDx[0], &cropDy[0], &cropDx[1], &cropDy[1]) != 4)
+            ADD_FAILURE() << "JMW_FC_CONIC_CROP 须为 dxL,dyL,dxR,dyR";
+    const double rGain = [] {
+        const char* e = getenv("JMW_FC_CONIC_RGAIN");
+        return (e && atof(e) > 0.0) ? atof(e) : 1.0;   // 右目亮度模拟增益（缺省 1=不动）
+    }();
+    rig.src.cycles.fs = &rig.src;
+    rig.src.cycleAt = [&](size_t i) {
+        scr::FrameCycleInfo ci;
+        ci.laserIdx = static_cast<int>(i);
+        ci.tubeIdx = (i % 2) == 1;
+        return ci;
+    };
+    rig.src.readFrame = [&](int idx, bool left, cv::Mat& out, std::string& e) -> bool {
+        const cv::Mat& src = (left ? framesL : framesR)[static_cast<size_t>(idx % nFrames)];
+        if (src.cols < 1688 || src.rows < 1400) { e = "帧小于算法几何"; return false; }
+        const int side = left ? 0 : 1;
+        const int x0 = (src.cols - 1688) / 2 + cropDx[side];
+        const int y0 = (src.rows - 1400) / 2 + cropDy[side];
+        if (x0 < 0 || y0 < 0 || x0 + 1688 > src.cols || y0 + 1400 > src.rows) {
+            e = "裁剪偏置越界";
+            return false;
+        }
+        out = src(cv::Rect(x0, y0, 1688, 1400)).clone();
+        // 可选：右目亮度模拟增益 JMW_FC_CONIC_RGAIN=<倍数>（线性放大、255 封顶）——
+        // 验证「左右亮度不平衡（真机右图灰度均值比左图低约 25%）→ 左右椭圆大小
+        // 不一致 → conic 圆性闸拒」假设；只动测试帧源，生产不动
+        if (!left && rGain != 1.0) {
+            cv::Mat g;
+            out.convertTo(g, CV_8U, rGain);
+            out = g;
+        }
+        return true;
+    };
+
+    h->prevState_ = calib::PrevFrameState{};
+    h->globalSet_ = {}; h->globalIndexById_.clear(); h->nextGid_ = 0;
+    h->candidates_.clear(); h->holdStreak_ = 0; h->cycleCount_ = 0;
+    h->diagConicValid_ = 0; h->diagMatchPairs_ = 0;
+
+    long detSum = 0, validSum = 0, ge4 = 0, ge3 = 0, served = 0;
+    std::array<long, calib::kFailReasonCount> failHist{};
+    std::vector<double> dvPass, dvFailPlaus, rPass, resPass;
+    std::vector<int> detSeq, validSeq;
+    // 可选：第 0 帧全部组边缘点（原图坐标）JMW_FC_CONIC_PTS=<路径>——漏检归因：看组里除了标志点
+    // 圆环还有哪些点（激光线边缘点混入会把椭圆拟合拉长 → 圆度闸拒）
+    std::ofstream ptsF;
+    if (const char* e = getenv("JMW_FC_CONIC_PTS")) {
+        ptsF.open(e);
+        ptsF << "side,gi,x,y\n";
+    }
+    // 可选：第 0 帧矫正系边缘点 JMW_FC_CONIC_RPTS=<路径>（椭圆拟合算子的真实输入——
+    // 单测夹具取材，复现「圆度不足」漏检）
+    std::ofstream rptsF;
+    if (const char* e = getenv("JMW_FC_CONIC_RPTS")) {
+        rptsF.open(e);
+        rptsF << std::setprecision(10) << "side,gi,x,y\n";
+    }
+    std::ofstream mkF;   // 261205 最终有效标志点清单
+    if (const char* e = getenv("JMW_FC_CONIC_MKCSV")) {
+        mkF.open(e);
+        mkF << std::setprecision(10) << "f,li,rj,msg,x,y,z\n";
+    }
+    std::array<long, 5> regCnt{};   // 261205 配准来源计数 first/flow/fuse/hold/skip
+    // 可选：逐对明细 JMW_FC_CONIC_CSV=<路径>＋全部椭圆 JMW_FC_CONIC_ELLCSV=<路径>
+    // ——离线分析行差/列差随位置、深度、椭圆大小的规律（含椭圆角，分析用）
+    std::ofstream csvP, csvE;
+    if (const char* e = getenv("JMW_FC_CONIC_CSV")) {
+        csvP.open(e);
+        csvP << "f,seed,li,rj,reason,dropped,sol,r_mm,resid_px,axis,etaB,etaV,uL,vL,aL,bL,angL,inL,totL,"
+                "uR,vR,aR,bR,angR,inR,totR\n";
+    }
+    if (const char* e = getenv("JMW_FC_CONIC_ELLCSV")) {
+        csvE.open(e);
+        csvE << "f,side,idx,ok,u,v,a,b,ang,in,tot,nraw,uc,vc,msg\n";
+    }
+    auto ellCsv = [&](int f, const char* side, const std::vector<calib::EllipseFitCPUResult>& es,
+                      const calib::ImageMergeCPUResult& mg) {
+        if (!csvE.is_open()) return;
+        for (size_t i = 0; i < es.size(); ++i) {
+            const auto& e = es[i];
+            // 261205 该组边缘点在裁剪原图坐标下的质心——人工标注对齐用（椭圆中心是
+            // 矫正系坐标，直接画到原图会有整体平移＋畸变偏差）
+            double uc = 0.0, vc = 0.0;
+            int ng = 0;
+            for (size_t k = 0; k < mg.mergedEdgePoints.size() && k < mg.groupIds.size(); ++k) {
+                if (mg.groupIds[k] == e.groupId) {
+                    uc += mg.mergedEdgePoints[k].x;
+                    vc += mg.mergedEdgePoints[k].y;
+                    ++ng;
+                }
+            }
+            if (ng > 0) {
+                uc /= ng;
+                vc /= ng;
+            }
+            csvE << f << ',' << side << ',' << i << ',' << (e.success ? 1 : 0) << ','
+                 << e.centerX << ',' << e.centerY << ',' << e.majorAxis << ',' << e.minorAxis << ','
+                 << e.angle << ',' << e.inlierCount << ',' << e.totalPointCount << ','
+                 << ng << ',' << uc << ',' << vc << ','
+                 << (e.success ? std::string("ok") : e.message) << '\n';   // 失败拒因（261205 漏检归因）
+        }
+    };
+    {
+        auto ex = std::make_unique<scr::fc::FiveChainExecutor>(*h, 0, nFrames);
+        for (int c = 0; c < nFrames; ++c) {
+            CycleProducts prod;
+            std::string ce;
+            if (!ex->collect(c, prod, ce)) break;
+            ++served;
+            detSum += prod.markersDetected;
+            validSum += prod.markersValid;
+            detSeq.push_back(prod.markersDetected);
+            validSeq.push_back(prod.markersValid);
+            {
+                const char* rs = prod.regSource.c_str();
+                regCnt[std::string_view(rs) == "first" ? 0 : std::string_view(rs) == "flow" ? 1 : std::string_view(rs) == "fuse" ? 2
+                          : std::string_view(rs) == "hold" ? 3 : 4] += 1;
+            }
+            if (prod.markersValid >= 4) ++ge4;
+            if (prod.markersValid >= 3) ++ge3;
+            for (const auto& dg : prod.conic.diagnostics) {
+                const bool hasEll = dg.leftIdx >= 0 && dg.leftIdx < static_cast<int>(prod.ellL.size())
+                    && dg.rightIdx >= 0 && dg.rightIdx < static_cast<int>(prod.ellR.size());
+                // 行差 vL−vR（rowOffsetPx 已在算子内吃掉——此处看残差是否归零）
+                const double dv = hasEll ? prod.ellL[static_cast<size_t>(dg.leftIdx)].centerY
+                    - prod.ellR[static_cast<size_t>(dg.rightIdx)].centerY : 1e9;
+                ++failHist[static_cast<size_t>(dg.failReason)];
+                if (dg.failReason == calib::ConicFailReason::None) {
+                    if (!dg.droppedByCompetition) {
+                        dvPass.push_back(dv);
+                        rPass.push_back(dg.reconstructedRadiusMm);
+                        resPass.push_back(dg.reprojResidualPx);
+                    }
+                } else if (std::abs(dv) <= 4.0) {
+                    dvFailPlaus.push_back(dv);   // 行差像正确配对的失败对
+                }
+                if (csvP.is_open() && hasEll) {
+                    const auto& eL = prod.ellL[static_cast<size_t>(dg.leftIdx)];
+                    const auto& eR = prod.ellR[static_cast<size_t>(dg.rightIdx)];
+                    csvP << c << ','
+                         << ((dg.leftIdx >= 0 && dg.leftIdx < static_cast<int>(prod.mm.centerMatches.size())
+                              && prod.mm.centerMatches[static_cast<size_t>(dg.leftIdx)] == dg.rightIdx) ? 1 : 0)
+                         << ',' << dg.leftIdx << ',' << dg.rightIdx << ','
+                         << calib::ConicFailReasonName(dg.failReason) << ','
+                         << (dg.droppedByCompetition ? 1 : 0) << ',' << dg.solutionCount << ','
+                         << dg.reconstructedRadiusMm << ',' << dg.reprojResidualPx << ','
+                         << dg.sectionAxisRatio << ',' << dg.etaBaseline << ',' << dg.etaView << ','
+                         << eL.centerX << ',' << eL.centerY << ',' << eL.majorAxis << ',' << eL.minorAxis << ','
+                         << eL.angle << ',' << eL.inlierCount << ',' << eL.totalPointCount << ','
+                         << eR.centerX << ',' << eR.centerY << ',' << eR.majorAxis << ',' << eR.minorAxis << ','
+                         << eR.angle << ',' << eR.inlierCount << ',' << eR.totalPointCount << '\n';
+                }
+            }
+            ellCsv(c, "L", prod.ellL, prod.mergeL);
+            ellCsv(c, "R", prod.ellR, prod.mergeR);
+            // 261205 可选：最终有效标志点清单 JMW_FC_CONIC_MKCSV=<路径>（f,li,rj,msg,x,y,z）——
+            // 人工标注核对「几何一致校验」补收的是不是真标志点
+            if (mkF.is_open())
+                for (const auto& m : prod.conic.markers)
+                    if (m.validCircle)
+                        mkF << c << ',' << m.leftEllipseIdx << ',' << m.rightEllipseIdx << ',' << m.message << ','
+                            << m.centerX << ',' << m.centerY << ',' << m.centerZ << '\n';
+            if (ptsF.is_open() && c == 0) {
+                for (int si = 0; si < 2; ++si) {
+                    const auto& mg = si == 0 ? prod.mergeL : prod.mergeR;
+                    for (size_t k = 0; k < mg.mergedEdgePoints.size(); ++k)
+                        ptsF << (si == 0 ? "L" : "R") << ','
+                             << (k < mg.groupIds.size() ? mg.groupIds[k] : -1) << ','
+                             << mg.mergedEdgePoints[k].x << ',' << mg.mergedEdgePoints[k].y << '\n';
+                }
+            }
+            if (rptsF.is_open() && c == 0) {
+                for (int si = 0; si < 2; ++si) {
+                    const auto& rp = si == 0 ? prod.undistCpu.rectifiedPoints1 : prod.undistCpu.rectifiedPoints2;
+                    const auto& rg = si == 0 ? prod.undistCpu.groupIds1 : prod.undistCpu.groupIds2;
+                    for (size_t k = 0; k < rp.size(); ++k)
+                        rptsF << (si == 0 ? "L" : "R") << ','
+                              << (k < rg.size() ? rg[k] : -1) << ','
+                              << rp[k].x << ',' << rp[k].y << '\n';
+                }
+            }
+        }
+    }
+    // 261205 地图规模诊断（从严门控真机趟：地图 181 点 vs 工件 20 个真标志点——重复发号/
+    // 鬼影入图的离线复现口）：lib＝地图点数，gids＝已发号总数，cands＝未转正候选数
+    fprintf(stderr, "\n[FC-LIB] frames=%ld lib=%zu gids=%d cands=%zu\n", served,
+            h->globalSet_.positions.size(), h->nextGid_, h->candidates_.size());
+    auto med = [](std::vector<double> v) -> double {
+        if (v.empty()) return 0.0;
+        std::sort(v.begin(), v.end());
+        return v[v.size() / 2];
+    };
+    std::ostringstream fl;
+    for (size_t r = 1; r < failHist.size(); ++r)
+        if (failHist[r] > 0) fl << calib::ConicFailReasonName(static_cast<calib::ConicFailReason>(r))
+                                << '=' << failHist[r] << ' ';
+    const char* ov = getenv("JMW_FC_CONIC_JSON");
+    std::ostringstream ss;
+    ss << std::fixed << std::setprecision(2)
+       << "conic={" << (ov ? ov : "") << "} tempTier=" << rig.nominalTemp << "C frames=" << served
+       << " | det=" << detSum << " valid=" << validSum << " valid>=4:" << ge4
+       << " valid>=3:" << ge3
+       << " | dv pass=" << (dvPass.empty() ? 0.0 : med(dvPass)) << "(n=" << dvPass.size() << ")"
+       << " fail(|dv|<=4px)=" << (dvFailPlaus.empty() ? 0.0 : med(dvFailPlaus))
+       << "(n=" << dvFailPlaus.size() << ")"
+       << " | rMed=" << med(rPass) << "mm residMed=" << med(resPass) << "px"
+       << " | reg first/flow/fuse/hold/skip=" << regCnt[0] << '/' << regCnt[1] << '/' << regCnt[2] << '/'
+       << regCnt[3] << '/' << regCnt[4]
+       << " | fail{" << fl.str() << "}";
+    std::ostringstream ds, vs;
+    for (int v : detSeq) ds << v << ' ';
+    for (int v : validSeq) vs << v << ' ';
+    fprintf(stderr, "\n[FC-ROFF] %s\n[FC-ROFF] 逐帧 det: %s\n[FC-ROFF] 逐帧 valid: %s\n",
+            ss.str().c_str(), ds.str().c_str(), vs.str().c_str());
+    SUCCEED() << ss.str();
+}
+// ============================================================================
+// 261205 从严门控测试辅助（人工裁决：「宁可错杀，不能放一个错误进来」）：对一个真机转储
+// 帧目录逐帧跑现役标志点链（开关由 opsJson 指定），汇总每帧有效标志点明细——来源
+// （补收／圆性）、左右目椭圆下标、深度、两目椭圆内点率（inlierCount/totalPointCount）。
+// ============================================================================
+namespace {
+
+struct GeomMarkerOut {
+    bool isGeom = false;                 // true＝几何一致校验补收；false＝圆性检验来源
+    int li = -1, rj = -1;                // 左/右目椭圆下标（p.ellL/p.ellR 全表）
+    double z = 0.0;                      // centerZ(mm)
+    double ratioL = -1.0, ratioR = -1.0; // 左/右目椭圆内点率；<0＝不可得（下标越界或 tot=0）
+};
+
+bool runGeomFrames(const fs::path& frameDir, const char* opsJson, int maxFrames,
+                   std::vector<std::vector<GeomMarkerOut>>& outs, std::string& err,
+                   std::vector<cv::Point3d>* libOut = nullptr, int* gidsOut = nullptr) {
+    std::vector<cv::Mat> framesL, framesR;
+    std::error_code ec;
+    for (int i = 0; i < maxFrames; ++i) {
+        char buf[64];
+        std::snprintf(buf, sizeof(buf), "%06d", i);
+        const fs::path pl = frameDir / ("L_" + std::string(buf) + ".png");
+        const fs::path pr = frameDir / ("R_" + std::string(buf) + ".png");
+        if (!fs::exists(pl, ec) || !fs::exists(pr, ec)) break;
+        cv::Mat l = cv::imread(pl.string(), cv::IMREAD_GRAYSCALE);
+        cv::Mat r = cv::imread(pr.string(), cv::IMREAD_GRAYSCALE);
+        if (l.empty() || r.empty() || l.cols < 1688 || l.rows < 1400 || r.cols < 1688 || r.rows < 1400) {
+            err = "帧缺失或小于算法几何: " + pl.string();
+            return false;
+        }
+        framesL.push_back(std::move(l));
+        framesR.push_back(std::move(r));
+    }
+    if (framesL.empty()) { err = "无帧对"; return false; }
+    const int nFrames = static_cast<int>(framesL.size());
+    const fs::path sb = locateSandbox();
+    if (sb.empty()) { err = "沙盒根未定位（JMW_FC_SANDBOX）"; return false; }
+    _putenv_s("JMW_FC_OPS_JSON", opsJson);
+    ReplayRig rig;
+    if (!buildRig(sb, rig, err)) { _putenv_s("JMW_FC_OPS_JSON", ""); return false; }
+    auto* h = rig.h.get();
+    rig.src.cycles.fs = &rig.src;
+    rig.src.cycleAt = [&](size_t i) {
+        scr::FrameCycleInfo ci;
+        ci.laserIdx = static_cast<int>(i);
+        ci.tubeIdx = (i % 2) == 1;
+        return ci;
+    };
+    rig.src.readFrame = [&](int idx, bool left, cv::Mat& out, std::string&) -> bool {
+        const cv::Mat& src = (left ? framesL : framesR)[static_cast<size_t>(idx % nFrames)];
+        out = src(cv::Rect((src.cols - 1688) / 2, (src.rows - 1400) / 2, 1688, 1400)).clone();
+        return true;
+    };
+    h->prevState_ = calib::PrevFrameState{};
+    h->globalSet_ = {}; h->globalIndexById_.clear(); h->nextGid_ = 0;
+    h->candidates_.clear(); h->holdStreak_ = 0; h->cycleCount_ = 0;
+    h->diagConicValid_ = 0;
+    outs.clear();
+    auto ratioOf = [](const std::vector<calib::EllipseFitCPUResult>& es, int idx) -> double {
+        if (idx < 0 || idx >= static_cast<int>(es.size())
+            || es[static_cast<size_t>(idx)].totalPointCount <= 0)
+            return -1.0;
+        return static_cast<double>(es[static_cast<size_t>(idx)].inlierCount)
+             / static_cast<double>(es[static_cast<size_t>(idx)].totalPointCount);
+    };
+    auto ex = std::make_unique<scr::fc::FiveChainExecutor>(*h, 0, nFrames);
+    for (int c = 0; c < nFrames; ++c) {
+        CycleProducts prod;
+        std::string ce;
+        if (!ex->collect(c, prod, ce)) break;
+        std::vector<GeomMarkerOut> fo;
+        for (const auto& m : prod.conic.markers) {
+            if (!m.validCircle) continue;
+            GeomMarkerOut g;
+            g.isGeom = m.message == "geom";
+            g.li = m.leftEllipseIdx;
+            g.rj = m.rightEllipseIdx;
+            g.z = m.centerZ;
+            g.ratioL = ratioOf(prod.ellL, g.li);
+            g.ratioR = ratioOf(prod.ellR, g.rj);
+            fo.push_back(g);
+        }
+        outs.push_back(std::move(fo));
+    }
+    // 261205 回放结束时的地图（位置＋已发号总数）——「地图里不该有近重复点」用例用
+    if (libOut) *libOut = h->globalSet_.positions;
+    if (gidsOut) *gidsOut = h->nextGid_;
+    _putenv_s("JMW_FC_OPS_JSON", "");
+    return true;
+}
+
+bool geomFrameDirUsable(const char*& reason) {
+    const char* dirEnv = getenv("JMW_FC_CONIC_DIR");
+    if (dirEnv == nullptr) { reason = "JMW_FC_CONIC_DIR=<真机转储帧目录> 未设"; return false; }
+    std::error_code ec;
+    if (!fs::exists(fs::path(dirEnv) / "L_000000.png", ec)) { reason = "帧目录缺失"; return false; }
+    return true;
+}
+
+} // namespace
+
+// ============================================================================
+// 几何一致校验兜底·从严门控（261205，人工裁决「宁可错杀，不能放一个错误进来」——扫描仪
+// 产品不容误匹配）。背景：下午真机飞点根因＝激光亮斑被认成标志点——长轴下限 15→10 放进
+// 小亮斑，几何一致校验又只查同行/大小/视差半径，一串相似亮斑错配一对也能过。本用例对
+// 转储目录逐帧断言补做＋兜底全开时的硬不变量：
+//   ① 两目椭圆内点率 ≥0.65（圆性来源也要——补做出来的椭圆过了圆性检验的亮斑实测存在）；
+//   ② 左/右目椭圆在有效标志点间一对一；
+//   ③ 补收点必须有锚：同帧存在圆性来源的有效标志点，且深度在锚深度中位的 0.6~1.5 倍内；
+//      无锚帧不补收。
+// 需 JMW_FC_CONIC_DIR=<真机转储帧目录>（宜用含亮斑的目录，如 build/fcsb/newcal05/
+// frames_1546——其第 17 帧一串激光光点曾被兜底收成 z≈343mm 的假标志点）＋沙盒；缺席 SKIP。
+// ============================================================================
+TEST(FcReplay, GeomFallbackStrictGates) {
+    const char* reason = nullptr;
+    if (!geomFrameDirUsable(reason)) GTEST_SKIP() << reason;
+    int maxFrames = 120;
+    if (const char* e = getenv("JMW_FC_CONIC_N")) maxFrames = std::max(1, atoi(e));
+    std::vector<std::vector<GeomMarkerOut>> on;
+    std::string err;
+    ASSERT_TRUE(runGeomFrames(fs::path(getenv("JMW_FC_CONIC_DIR")),
+        R"({"ellipse_fit":{"retryRoundOnShapeFail":true},"conic_reconstruct":{"geomFallback":true}})",
+        maxFrames, on, err)) << err;
+    ASSERT_FALSE(on.empty()) << "没有跑出任何帧";
+    constexpr double kMinRatio = 0.65;
+    long lowInlier = 0, dup = 0, noAnchor = 0, outOfBand = 0, nGeom = 0;
+    int shown = 0;
+    for (size_t f = 0; f < on.size(); ++f) {
+        std::vector<double> zA;
+        for (const auto& m : on[f]) if (!m.isGeom) zA.push_back(m.z);
+        double zmed = 0.0;
+        if (!zA.empty()) { std::sort(zA.begin(), zA.end()); zmed = zA[zA.size() / 2]; }
+        std::vector<int> li, rj;
+        for (const auto& m : on[f]) {
+            const char* kind = m.isGeom ? "补收" : "圆性";
+            if (m.ratioL < kMinRatio || m.ratioR < kMinRatio) {
+                ++lowInlier;
+                if (shown++ < 12)
+                    ADD_FAILURE() << "帧 " << f << ' ' << kind << " L" << m.li << "/R" << m.rj
+                                  << " z=" << m.z << " 内点率 左 " << m.ratioL << " 右 " << m.ratioR
+                                  << " < " << kMinRatio;
+            }
+            if (std::find(li.begin(), li.end(), m.li) != li.end()
+                || std::find(rj.begin(), rj.end(), m.rj) != rj.end()) {
+                ++dup;
+                if (shown++ < 12)
+                    ADD_FAILURE() << "帧 " << f << ' ' << kind << " L" << m.li << "/R" << m.rj
+                                  << " 的椭圆已被别的有效标志点占用";
+            }
+            li.push_back(m.li);
+            rj.push_back(m.rj);
+            if (!m.isGeom) continue;
+            ++nGeom;
+            if (zA.empty()) {
+                ++noAnchor;
+                if (shown++ < 12)
+                    ADD_FAILURE() << "帧 " << f << " 无锚（圆性来源有效点为 0）却补收 L" << m.li
+                                  << "/R" << m.rj << " z=" << m.z;
+            } else if (m.z < 0.6 * zmed || m.z > 1.5 * zmed) {
+                ++outOfBand;
+                if (shown++ < 12)
+                    ADD_FAILURE() << "帧 " << f << " 补收 L" << m.li << "/R" << m.rj << " z=" << m.z
+                                  << " 超出锚深度带 [0.6,1.5]×" << zmed;
+            }
+        }
+    }
+    std::cout << "[GeomStrict] frames=" << on.size() << " geom=" << nGeom
+              << " 低内点率=" << lowInlier << " 椭圆复用=" << dup << " 无锚补收=" << noAnchor
+              << " 深度带外=" << outOfBand << std::endl;
+    EXPECT_EQ(lowInlier, 0) << "从严门①：有效标志点两目内点率须 ≥" << kMinRatio;
+    EXPECT_EQ(dup, 0) << "从严门②：左右目椭圆须一对一";
+    EXPECT_EQ(noAnchor, 0) << "从严门③：无锚帧不得补收";
+    EXPECT_EQ(outOfBand, 0) << "从严门③：补收点深度须在锚深度带内";
+}
+
+// ============================================================================
+// 几何一致校验兜底（261205）：conic 被拒的真配对在 conic_reconstruct.geomFallback=true
+// 时被补收。真机转储帧目录逐帧关/开各跑一遍：开后有效点 ≥ 关时；补收只发生在有锚帧
+// （圆性来源有效点 ≥1，从严门控）；有锚帧上应有补收；深度在窗口内。需
+// JMW_FC_CONIC_DIR=<真机转储帧目录>＋沙盒；缺席 SKIP。目录内没有有锚帧时 SKIP
+// （如仅有 frames_1259 帧 0——该帧 conic 对 5 对真配对 0 通过，从严门控下按设计不补收）。
+// ============================================================================
+TEST(FcReplay, GeomFallbackRescuesConicRejectedPairs) {
+    const char* reason = nullptr;
+    if (!geomFrameDirUsable(reason)) GTEST_SKIP() << reason;
+    int maxFrames = 40;
+    if (const char* e = getenv("JMW_FC_CONIC_N")) maxFrames = std::max(1, atoi(e));
+    std::vector<std::vector<GeomMarkerOut>> off, on;
+    std::string err;
+    ASSERT_TRUE(runGeomFrames(fs::path(getenv("JMW_FC_CONIC_DIR")),
+        R"({"ellipse_fit":{"retryRoundOnShapeFail":true},"conic_reconstruct":{"geomFallback":false}})",
+        maxFrames, off, err)) << err;
+    ASSERT_TRUE(runGeomFrames(fs::path(getenv("JMW_FC_CONIC_DIR")),
+        R"({"ellipse_fit":{"retryRoundOnShapeFail":true},"conic_reconstruct":{"geomFallback":true}})",
+        maxFrames, on, err)) << err;
+    ASSERT_EQ(off.size(), on.size());
+    ASSERT_FALSE(on.empty());
+    long anchored = 0, noAnchorGeom = 0, rescued = 0;
+    double zMin = 1e9, zMax = -1e9;
+    for (size_t f = 0; f < on.size(); ++f) {
+        const long conicN = std::count_if(on[f].begin(), on[f].end(),
+                                          [](const GeomMarkerOut& m) { return !m.isGeom; });
+        if (conicN > 0) ++anchored;
+        for (const auto& m : on[f]) {
+            if (!m.isGeom) continue;
+            if (conicN == 0) ++noAnchorGeom;
+            zMin = std::min(zMin, m.z);
+            zMax = std::max(zMax, m.z);
+        }
+        EXPECT_GE(static_cast<long>(on[f].size()), static_cast<long>(off[f].size()))
+            << "帧 " << f << "：开兜底后有效点不应变少";
+        rescued += static_cast<long>(on[f].size()) - static_cast<long>(off[f].size());
+    }
+    std::cout << "[GeomFallback] frames=" << on.size() << " anchored=" << anchored
+              << " rescued=" << rescued << " noAnchorGeom=" << noAnchorGeom
+              << " depth=[" << zMin << "," << zMax << "]mm" << std::endl;
+    EXPECT_EQ(noAnchorGeom, 0) << "从严门控：无锚帧（圆性来源有效点为 0）不得补收";
+    if (anchored == 0) GTEST_SKIP() << "目录内没有有锚帧——从严门控下无处补收";
+    EXPECT_GT(rescued, 0) << "有锚帧上开兜底后应有被补收的标志点（真机帧 conic 拒真配对实证）";
+    EXPECT_GT(zMin, 100.0);
+    EXPECT_LT(zMax, 2000.0);
+}
+
+// ============================================================================
+// 地图身份统一口径（261205，人工裁定「只根据位置判断是否是同一个标志点」「统一」）：
+// 是不是同一个地图点只看位置——离最近地图点 <10mm 且明显最近则并入；离所有地图点 ≥20mm
+// 才是新点；10~20mm 或同时靠近两个地图点＝拿不准，本帧不入图。不分标志点来源、不分
+// 配准路径，法线不参与身份判定。背景：从严门控真机趟地图 181 点 vs 工件 20 个真标志点——
+// 逐条发号记录全是「超出 2mm 合并半径」，重复点离已有地图点 2.0~7.6mm（各帧位姿误差）。
+// 本用例对转储目录回放后断言地图里没有近重复点。需 JMW_FC_CONIC_DIR＋沙盒；缺席 SKIP；
+// 开关取 JMW_FC_OPS_JSON（未设＝全关）。
+// ============================================================================
+TEST(FcReplay, MapNoNearDuplicates) {
+    const char* reason = nullptr;
+    if (!geomFrameDirUsable(reason)) GTEST_SKIP() << reason;
+    int maxFrames = 120;
+    if (const char* e = getenv("JMW_FC_CONIC_N")) maxFrames = std::max(1, atoi(e));
+    const char* ops = getenv("JMW_FC_OPS_JSON");
+    const char* opsJson = (ops && ops[0] != '\0')
+        ? ops : R"({"ellipse_fit":{},"conic_reconstruct":{}})";
+    // 判定半径＝配置 map_identity.mergeRadiusMm（未配置＝代码缺省 10mm，与
+    // FiveChainAdapter.cpp kFcMapMergeDefaultMm 同值）
+    double mergeMm = 10.0;
+    if (ops && ops[0] != '\0') {
+        try {
+            const auto j = nlohmann::json::parse(ops);
+            if (j.contains("map_identity") && j.at("map_identity").contains("mergeRadiusMm"))
+                mergeMm = j.at("map_identity").at("mergeRadiusMm").get<double>();
+        } catch (const std::exception& ex) {
+            ADD_FAILURE() << "JMW_FC_OPS_JSON 解析失败: " << ex.what();
+        }
+    }
+    std::vector<std::vector<GeomMarkerOut>> outs;
+    std::vector<cv::Point3d> lib;
+    int gids = -1;
+    std::string err;
+    ASSERT_TRUE(runGeomFrames(fs::path(getenv("JMW_FC_CONIC_DIR")), opsJson, maxFrames, outs, err,
+                              &lib, &gids)) << err;
+    ASSERT_FALSE(outs.empty()) << "没有跑出任何帧";
+    double minD = 1e9;
+    size_t nNear = 0;
+    for (size_t a = 0; a < lib.size(); ++a) {
+        for (size_t b = a + 1; b < lib.size(); ++b) {
+            const double d = cv::norm(lib[a] - lib[b]);
+            minD = std::min(minD, d);
+            if (d < mergeMm) ++nNear;
+        }
+    }
+    std::cout << "[MapId] frames=" << outs.size() << " lib=" << lib.size() << " gids=" << gids
+              << " mergeMm=" << mergeMm << " minDist=" << (lib.size() >= 2 ? minD : -1.0)
+              << "mm pairs<mergeMm=" << nNear << std::endl;
+    EXPECT_GE(gids, 0);
+    EXPECT_EQ(static_cast<size_t>(gids), lib.size()) << "发的号应全部在地图里（无孤儿号）";
+    if (lib.size() >= 2) {
+        EXPECT_EQ(nNear, 0u) << "地图里有相距 < 判定半径的点（同一标志点重复发号）";
+        EXPECT_GE(minD, 0.8 * mergeMm) << "地图内最近两点的距离（mm）";
+    }
+}
+
 TEST(FcReplay, ConicRejectDiagnosis) {
     fs::path frameDir = "diagnostics/fc_frames";
     if (const char* e = getenv("JMW_FC_DIAG")) frameDir = fs::path(e);
@@ -2167,6 +2739,12 @@ TEST(FcReplay, GbaOnCheckpoint) {
     sp::FrameObsAccumulator acc(size_t{1} << 30);
     const auto lr = acc.loadCheckpoint(ckPath);
     ASSERT_TRUE(lr.success) << lr.message;
+    // 261205 离线验证口：JMW_FC_MINOBS=<n> 打开全局优化输入门（全程被观测 <n 帧的标志点不进）
+    if (const char* mo = getenv("JMW_FC_MINOBS")) {
+        acc.setMinObsPerMarker(std::max(1, atoi(mo)));
+        fprintf(stderr, "[GBA-CK] 全局优化输入门=%d（全程被观测少于该帧数的标志点不进）\n",
+                acc.minObsPerMarker());
+    }
     sp::GlobalOptimObject go;
     sp::PipelineDeps deps;
     ASSERT_TRUE(go.configure(deps).success);
@@ -3301,6 +3879,407 @@ TEST(FcReplay, StartRealtimeNoLaserTable) {
     std::this_thread::sleep_for(std::chrono::milliseconds(2000));
     adapter->stopRealtime();
     SUCCEED() << "缺温表在线链 " << N << " 帧存活＋干净停（261120 回归）";
+}
+
+// ============================================================================
+// 【261205】激光点视线法线（头灯着色原料）：人工定义法线＝激光点与左相机光心的
+// 连线（采集视线）＝normalize(q − T采集)。实时链喂 60 帧（带激光温表——激光链出点）、
+// 假 SceneFeed 收推送，验收：
+//   ①带点推送必带法线且与点等长；②法线单位长（未知 (0,0,0) 计数=0）；
+//   ③方向正确——每点法线与「点 − 某个已见位姿光心」同向（余弦 ≥0.995）；
+//   ④终局全量推送复用缓存：旧点法线仍齐全（非增量、点数≥历次增量之和）。
+// env JMW_FC_RT=1 启用（同 StartRealtimeNoLaserTable 家族）；需沙盒数据，缺席 SKIP。
+// ============================================================================
+namespace {
+struct FakeLaserFeed : Scanner::pipeline::ISceneFeed {
+    struct Push {
+        bool append = false;
+        std::vector<cv::Point3f> pts;
+        std::vector<cv::Vec3f> nrm;
+        size_t total = 0;
+    };
+    std::mutex mtx;
+    std::vector<Push> pushes;
+    std::vector<cv::Vec3d> poses;   // 每帧位姿平移（notifyScannerPose——collector 线程调）
+    std::atomic<uint64_t> freezes{0};
+
+    void pushPostureView(const Scanner::Pose&, int, const std::vector<uint8_t>&) override {}
+    void pushCloudSnapshot(Scanner::pipeline::CloudViewHandle cloud) override {
+        std::lock_guard<std::mutex> lk(mtx);
+        Push p;
+        p.append = cloud.laserAppend;
+        p.total = cloud.laserTotal;
+        if (cloud.hostLaser && cloud.laserCount > 0) {
+            p.pts.reserve(cloud.laserCount);
+            for (size_t i = 0; i < cloud.laserCount; ++i)
+                p.pts.emplace_back(cloud.hostLaser[i * 3], cloud.hostLaser[i * 3 + 1],
+                                   cloud.hostLaser[i * 3 + 2]);
+            if (cloud.hostLaserNormal) {
+                p.nrm.reserve(cloud.laserCount);
+                for (size_t i = 0; i < cloud.laserCount; ++i)
+                    p.nrm.emplace_back(cloud.hostLaserNormal[i * 3],
+                                       cloud.hostLaserNormal[i * 3 + 1],
+                                       cloud.hostLaserNormal[i * 3 + 2]);
+            }
+        }
+        pushes.push_back(std::move(p));
+    }
+    void notifyFreeze(bool) override { freezes.fetch_add(1); }
+    void notifyScannerPose(const double R[9], const double T[3]) override {
+        (void)R;
+        std::lock_guard<std::mutex> lk(mtx);
+        poses.emplace_back(T[0], T[1], T[2]);
+    }
+};
+} // namespace
+
+TEST(FcReplay, LaserViewNormals) {
+    if (getenv("JMW_FC_RT") == nullptr)
+        GTEST_SKIP() << "JMW_FC_RT=1 未设";
+
+    const fs::path sb = locateSandbox();
+    ASSERT_FALSE(sb.empty()) << "沙盒根未定位（JMW_FC_SANDBOX 或 CWD 向上搜索）";
+    ReplayRig rig;
+    std::string err;
+    ASSERT_TRUE(buildRig(sb, rig, err)) << err;
+
+    auto feed = std::make_unique<FakeLaserFeed>();
+    FakeLaserFeed* ff = feed.get();
+    Scanner::data::SlotRing<Scanner::data::EnhancedFrame> ring(4);
+    // 产线形态：带激光温表＋名义立体标定；假 feed 收显示推送（仓库=nullptr）
+    auto adapter = std::make_unique<Scanner::pipeline::FiveChainAdapter>(
+        Scanner::pipeline::FiveChainConfig{}, *rig.obs, nullptr, ff, &rig.operators);
+    adapter->attachCalib(rig.tc.K1, rig.tc.D1, rig.tc.K2, rig.tc.D2,
+                         rig.tc.W, rig.tc.H, rig.tc.laserTable);
+    adapter->attachStereoNominal(rig.tc.R1, rig.tc.R2, rig.tc.P1, rig.tc.P2,
+                                 rig.tc.Q, rig.tc.K1c, rig.tc.K2c,
+                                 rig.tc.D1, rig.tc.D2, rig.tc.Rext, rig.tc.Tcomp);
+    auto sr = adapter->startRealtime(ring, 0);
+    ASSERT_TRUE(sr.success) << sr.message;
+
+    const int N = std::min(60, rig.total);
+    const size_t frameBytes = static_cast<size_t>(rig.rawW) * static_cast<size_t>(rig.rawH);
+    for (int i = 0; i < N; ++i) {
+        auto f = std::make_shared<Scanner::data::EnhancedFrame>();
+        f->frameId = static_cast<uint64_t>(i);
+        cv::Mat rawL(rig.rawH, rig.rawW, CV_8UC1,
+                     rig.rawL.data() + frameBytes * static_cast<size_t>(i));
+        cv::Mat rawR(rig.rawH, rig.rawW, CV_8UC1,
+                     rig.rawR.data() + frameBytes * static_cast<size_t>(i));
+        f->grayL = rawL.clone();
+        f->grayR = rawR.clone();
+        f->temperature = 25.0;
+        f->tvKnown = true;
+        f->tvLeftSkew = (i % 2 == 0);
+        f->scanMode = Scanner::ScanMode::MarkerPlusLaser;
+        f->snapshot.R1 = rig.tc.R1; f->snapshot.R2 = rig.tc.R2;
+        f->snapshot.P1 = rig.tc.P1; f->snapshot.P2 = rig.tc.P2;
+        f->snapshot.Q = rig.tc.Q;
+        f->snapshot.stereoTier = 35;
+        f->snapshot.laserTier = 35;
+        ring.write(f);
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    // 尾帧走完全链（ch2/fuse/collector 尾延迟＋E 池回收）＋至少两次节流推送
+    std::this_thread::sleep_for(std::chrono::milliseconds(2500));
+    adapter->stopRealtime();
+
+    std::vector<FakeLaserFeed::Push> pushes;
+    std::vector<cv::Vec3d> poses;
+    {
+        std::lock_guard<std::mutex> lk(ff->mtx);
+        pushes = ff->pushes;
+        poses = ff->poses;
+    }
+    ASSERT_FALSE(poses.empty()) << "未收到位姿通道";
+    size_t nWithPts = 0, nWithNrm = 0, nUnknown = 0, nBadLen = 0, nBadDir = 0, totalPts = 0;
+    double worstCos = 1.0;
+    for (const auto& p : pushes) {
+        if (p.pts.empty()) continue;
+        ++nWithPts;
+        totalPts += p.pts.size();
+        if (p.nrm.size() != p.pts.size()) {
+            // 无法线的带点推送＝着色关闭（JMW_LASER_SHADE=0）——此时只验①不被违反
+            EXPECT_TRUE(p.nrm.empty()) << "法线数与点数不对齐 " << p.nrm.size() << "/" << p.pts.size();
+            continue;
+        }
+        ++nWithNrm;
+        for (size_t i = 0; i < p.pts.size(); ++i) {
+            const cv::Vec3f n = p.nrm[i];
+            const float l = std::sqrt(n.dot(n));
+            if (l < 0.5f) { ++nUnknown; continue; }
+            if (std::fabs(l - 1.f) > 0.01f) ++nBadLen;
+            // 几何：存在已见位姿光心 T 使 normalize(q − T) 与 n 同向
+            double best = -1.0;
+            const cv::Point3f& q = p.pts[i];
+            for (const cv::Vec3d& T : poses) {
+                const double dx = q.x - T(0), dy = q.y - T(1), dz = q.z - T(2);
+                const double dl = std::sqrt(dx * dx + dy * dy + dz * dz);
+                if (dl < 1e-9) continue;
+                const double c = (n(0) * dx + n(1) * dy + n(2) * dz) / (l * dl);
+                if (c > best) best = c;
+            }
+            if (best < worstCos) worstCos = best;
+            if (best < 0.995) ++nBadDir;
+        }
+    }
+    EXPECT_GT(nWithPts, 0u) << "全程无带点推送（激光链未出点？）";
+    if (nWithPts == 0) return;
+    // JMW_LASER_SHADE=0 时允许全程无法线；否则带点推送必须全部带法线
+    const char* sh = getenv("JMW_LASER_SHADE");
+    const bool shadeOff = sh != nullptr && sh[0] == '0';
+    if (!shadeOff) EXPECT_EQ(nWithNrm, nWithPts) << "带点推送缺法线";
+    EXPECT_EQ(nUnknown, 0u) << "未知法线(0,0,0)数量";
+    EXPECT_EQ(nBadLen, 0u) << "非法线长度的法线数量";
+    EXPECT_EQ(nBadDir, 0u) << "法线与「点−光心」方向不符的点数（最差余弦 " << worstCos << "）";
+    // ④终局全量推送：非增量、覆盖全部点、法线齐全
+    const auto& last = pushes.back();
+    EXPECT_FALSE(last.append) << "终局应为全量推送";
+    EXPECT_EQ(last.nrm.size(), last.pts.size()) << "终局全量推送法线数≠点数";
+    std::cout << "[LaserViewNormals] pushes=" << pushes.size() << " withPts=" << nWithPts
+              << " withNrm=" << nWithNrm << " pts=" << totalPts << " final=" << last.pts.size()
+              << " worstCos=" << worstCos << " poses=" << poses.size() << std::endl;
+}
+
+// ============================================================================
+// 【261205】真机崩溃的离线复现尝试：会话末尾「激光已熄」的空帧（steger 0 中心点／
+// interp 计数 -1／ccl 无组件）之后停止——真机第二趟会话停止时执行器排空卡死
+//（FC-RSTAT-FINAL／Destroy 未出现），3.7s 后线程在 OperatorLib 读空指针崩溃。
+// 口径：正常帧→全黑空帧→stopRealtime；stop 15s 不返回＝卡死复现→写 minidump
+//（%TEMP%\opencode\fc_stop_hang_<ms>.dmp）并终止进程。多轮（JMW_FC_STOP_REPS，缺省 5）。
+// env JMW_FC_RT=1 启用；需沙盒数据，缺席 SKIP。
+// ============================================================================
+#ifdef _WIN32
+#define WIN32_LEAN_AND_MEAN
+#define NOMINMAX
+#include <windows.h>
+#include <dbghelp.h>
+#pragma comment(lib, "dbghelp.lib")
+#endif
+
+static void fcWriteHangDump(const char* tag) {
+#ifdef _WIN32
+    char path[512];
+    const char* tmp = std::getenv("TEMP");
+    std::snprintf(path, sizeof(path), "%s\\opencode\\fc_stop_hang_%s_%lu.dmp",
+                  tmp ? tmp : ".", tag, static_cast<unsigned long>(GetTickCount()));
+    HANDLE h = CreateFileA(path, GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
+                           FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE) {
+        std::cout << "[StopAfterBlank] minidump 创建失败 " << path << std::endl;
+        return;
+    }
+    const BOOL ok = MiniDumpWriteDump(GetCurrentProcess(), GetCurrentProcessId(), h,
+        static_cast<MINIDUMP_TYPE>(MiniDumpNormal | MiniDumpWithThreadInfo
+                                   | MiniDumpWithUnloadedModules),
+        nullptr, nullptr, nullptr);
+    CloseHandle(h);
+    std::cout << "[StopAfterBlank] minidump " << (ok ? "OK " : "FAIL ") << path << std::endl;
+#else
+    (void)tag;
+#endif
+}
+
+// ============================================================================
+// 稀疏融合即时上屏（261205 人工指令「开始帧不要等激光点数量够了再显示，后面
+// 出于效率的原因可以等」）：只有 1 帧配准成功（其后全是空帧）时，该帧激光点
+// 必须在停机之前就推送到界面。原 P0-b「下一融合帧 Finish 上一帧」设计下，孤立
+// 融合帧要等停机尾帧 Flush 才落地，主机侧融合点数一直为 0——真机 13:12/13:26
+// 两趟「开扫只出标志点、关闭才蹦出激光点」实证（扫描中推送 137 次全 0）。
+// 判据：首个位姿通知（＝首帧配准成功）后 2.5s 内、stopRealtime 之前，收到带
+// 激光点的推送。env JMW_FC_RT=1 启用（同 StartRealtimeNoLaserTable 家族）；
+// 需沙盒数据，缺席 SKIP。
+// ============================================================================
+TEST(FcReplay, SparseFusePushesBeforeStop) {
+    if (getenv("JMW_FC_RT") == nullptr)
+        GTEST_SKIP() << "JMW_FC_RT=1 未设";
+
+    const fs::path sb = locateSandbox();
+    ASSERT_FALSE(sb.empty()) << "沙盒根未定位（JMW_FC_SANDBOX 或 CWD 向上搜索）";
+    ReplayRig rig;
+    std::string err;
+    ASSERT_TRUE(buildRig(sb, rig, err)) << err;
+
+    auto feed = std::make_unique<FakeLaserFeed>();
+    FakeLaserFeed* ff = feed.get();
+    auto nPoses = [&]() -> size_t {
+        std::lock_guard<std::mutex> lk(ff->mtx);
+        return ff->poses.size();
+    };
+    auto sawLaserPush = [&]() -> bool {
+        std::lock_guard<std::mutex> lk(ff->mtx);
+        for (const auto& p : ff->pushes)
+            if (!p.pts.empty()) return true;
+        return false;
+    };
+    Scanner::data::SlotRing<Scanner::data::EnhancedFrame> ring(4);
+    // 产线形态：带激光温表＋名义立体标定；假 feed 收显示推送（仓库=nullptr）
+    auto adapter = std::make_unique<Scanner::pipeline::FiveChainAdapter>(
+        Scanner::pipeline::FiveChainConfig{}, *rig.obs, nullptr, ff, &rig.operators);
+    adapter->attachCalib(rig.tc.K1, rig.tc.D1, rig.tc.K2, rig.tc.D2,
+                         rig.tc.W, rig.tc.H, rig.tc.laserTable);
+    adapter->attachStereoNominal(rig.tc.R1, rig.tc.R2, rig.tc.P1, rig.tc.P2,
+                                 rig.tc.Q, rig.tc.K1c, rig.tc.K2c,
+                                 rig.tc.D1, rig.tc.D2, rig.tc.Rext, rig.tc.Tcomp);
+    auto sr = adapter->startRealtime(ring, 0);
+    ASSERT_TRUE(sr.success) << sr.message;
+
+    const size_t frameBytes = static_cast<size_t>(rig.rawW) * static_cast<size_t>(rig.rawH);
+    auto fillMeta = [&](Scanner::data::EnhancedFrame& f, int i) {
+        f.frameId = static_cast<uint64_t>(i);
+        f.temperature = 25.0;
+        f.tvKnown = true;
+        f.tvLeftSkew = (i % 2 == 0);
+        f.scanMode = Scanner::ScanMode::MarkerPlusLaser;
+        f.snapshot.R1 = rig.tc.R1; f.snapshot.R2 = rig.tc.R2;
+        f.snapshot.P1 = rig.tc.P1; f.snapshot.P2 = rig.tc.P2;
+        f.snapshot.Q = rig.tc.Q;
+        f.snapshot.stereoTier = 35;
+        f.snapshot.laserTier = 35;
+    };
+    // ① 正常帧 0（沙盒数据首帧：first 配准、带激光）——等到首个位姿通知再继续
+    {
+        auto f = std::make_shared<Scanner::data::EnhancedFrame>();
+        fillMeta(*f, 0);
+        f->grayL = cv::Mat(rig.rawH, rig.rawW, CV_8UC1, rig.rawL.data()).clone();
+        f->grayR = cv::Mat(rig.rawH, rig.rawW, CV_8UC1, rig.rawR.data()).clone();
+        ring.write(f);
+    }
+    const auto tStart = std::chrono::steady_clock::now();
+    while (nPoses() == 0 && std::chrono::steady_clock::now() - tStart < std::chrono::seconds(5))
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    if (nPoses() == 0) {
+        adapter->stopRealtime();
+        GTEST_SKIP() << "沙盒数据首帧未配准——用例前提不成立";
+    }
+    const auto tPose = std::chrono::steady_clock::now();
+    // ② 其后全是空帧（无标志点→不再配准→不再融合）：孤立成功帧形态
+    const int nBlank = 120;
+    cv::Mat blankL = cv::Mat::zeros(rig.rawH, rig.rawW, CV_8UC1);
+    cv::Mat blankR = cv::Mat::zeros(rig.rawH, rig.rawW, CV_8UC1);
+    std::atomic<bool> done{false};
+    std::thread blankTh([&] {
+        for (int k = 0; k < nBlank && !done.load(); ++k) {
+            auto f = std::make_shared<Scanner::data::EnhancedFrame>();
+            fillMeta(*f, 1 + k);
+            f->grayL = blankL;
+            f->grayR = blankR;
+            ring.write(f);
+            std::this_thread::sleep_for(std::chrono::milliseconds(15));
+        }
+    });
+    // ③ 停机前观察：带激光点的推送是否到达（首帧位姿后至多等 2.5s）
+    bool saw = false;
+    double latencyMs = -1.0;
+    while (std::chrono::steady_clock::now() - tPose < std::chrono::milliseconds(2500)) {
+        if (sawLaserPush()) {
+            saw = true;
+            latencyMs = std::chrono::duration<double, std::milli>(
+                            std::chrono::steady_clock::now() - tPose).count();
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+    size_t nPushBefore = 0;
+    {
+        std::lock_guard<std::mutex> lk(ff->mtx);
+        nPushBefore = ff->pushes.size();
+    }
+    done.store(true);
+    blankTh.join();
+    adapter->stopRealtime();
+    std::cout << "[SparseFuse] 停机前" << (saw ? "已" : "未") << "收到带激光点的推送"
+              << (saw ? "（首个位姿后 " + std::to_string(static_cast<long>(latencyMs)) + " ms）" : "")
+              << "；停机前共推送 " << nPushBefore << " 次" << std::endl;
+    EXPECT_TRUE(saw) << "停机前未收到带激光点的推送（只在停机终局全量才出）"
+                        "——孤立融合帧未即时落地";
+}
+
+TEST(FcReplay, StopAfterBlankFrames) {
+    if (getenv("JMW_FC_RT") == nullptr)
+        GTEST_SKIP() << "JMW_FC_RT=1 未设";
+
+    const fs::path sb = locateSandbox();
+    ASSERT_FALSE(sb.empty()) << "沙盒根未定位（JMW_FC_SANDBOX 或 CWD 向上搜索）";
+    ReplayRig rig;
+    std::string err;
+    ASSERT_TRUE(buildRig(sb, rig, err)) << err;
+
+    static const int reps = [] {
+        const char* e = getenv("JMW_FC_STOP_REPS");
+        return e ? std::max(1, atoi(e)) : 5;
+    }();
+    const int nNormal = std::min(40, rig.total);
+    const int nBlank = 150;                 // 真机停止前约 1s+ 的空帧（激光已熄）
+    const size_t frameBytes = static_cast<size_t>(rig.rawW) * static_cast<size_t>(rig.rawH);
+    cv::Mat blankL = cv::Mat::zeros(rig.rawH, rig.rawW, CV_8UC1);
+    cv::Mat blankR = cv::Mat::zeros(rig.rawH, rig.rawW, CV_8UC1);
+    auto fillMeta = [&](Scanner::data::EnhancedFrame& f, int i) {
+        f.frameId = static_cast<uint64_t>(i);
+        f.temperature = 25.0;
+        f.tvKnown = true;
+        f.tvLeftSkew = (i % 2 == 0);
+        f.scanMode = Scanner::ScanMode::MarkerPlusLaser;
+        f.snapshot.R1 = rig.tc.R1; f.snapshot.R2 = rig.tc.R2;
+        f.snapshot.P1 = rig.tc.P1; f.snapshot.P2 = rig.tc.P2;
+        f.snapshot.Q = rig.tc.Q;
+        f.snapshot.stereoTier = 35;
+        f.snapshot.laserTier = 35;
+    };
+    for (int rep = 0; rep < reps; ++rep) {
+        Scanner::data::SlotRing<Scanner::data::EnhancedFrame> ring(4);
+        auto adapter = std::make_unique<Scanner::pipeline::FiveChainAdapter>(
+            Scanner::pipeline::FiveChainConfig{}, *rig.obs, nullptr, nullptr, &rig.operators);
+        adapter->attachCalib(rig.tc.K1, rig.tc.D1, rig.tc.K2, rig.tc.D2,
+                             rig.tc.W, rig.tc.H, rig.tc.laserTable);
+        adapter->attachStereoNominal(rig.tc.R1, rig.tc.R2, rig.tc.P1, rig.tc.P2,
+                                     rig.tc.Q, rig.tc.K1c, rig.tc.K2c,
+                                     rig.tc.D1, rig.tc.D2, rig.tc.Rext, rig.tc.Tcomp);
+        auto sr = adapter->startRealtime(ring, 0);
+        ASSERT_TRUE(sr.success) << sr.message;
+        for (int i = 0; i < nNormal; ++i) {
+            auto f = std::make_shared<Scanner::data::EnhancedFrame>();
+            fillMeta(*f, i);
+            f->grayL = cv::Mat(rig.rawH, rig.rawW, CV_8UC1,
+                               rig.rawL.data() + frameBytes * static_cast<size_t>(i)).clone();
+            f->grayR = cv::Mat(rig.rawH, rig.rawW, CV_8UC1,
+                               rig.rawR.data() + frameBytes * static_cast<size_t>(i)).clone();
+            ring.write(f);
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+        // 空帧：尽快写入（桥抓最新——多数被跳过，与真机 139fps 空帧期同量级）
+        for (int k = 0; k < nBlank; ++k) {
+            auto f = std::make_shared<Scanner::data::EnhancedFrame>();
+            fillMeta(*f, nNormal + k);
+            f->grayL = blankL;
+            f->grayR = blankR;
+            ring.write(f);
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(400));
+        // 停止并计时：15s 未返回＝卡死复现
+        std::atomic<bool> stopped{false};
+        const auto t0 = std::chrono::steady_clock::now();
+        std::thread stopTh([&] {
+            adapter->stopRealtime();
+            stopped.store(true);
+        });
+        while (!stopped.load() && std::chrono::steady_clock::now() - t0 < std::chrono::seconds(15))
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        const auto costMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now() - t0).count();
+        if (!stopped.load()) {
+            std::cout << "[StopAfterBlank] 第 " << rep << " 轮 stopRealtime 15s 未返回——卡死复现"
+                      << std::endl;
+            fcWriteHangDump("repro");
+            std::cout << "[  FAILED  ] FcReplay.StopAfterBlankFrames (hang reproduced, rep "
+                      << rep << ")" << std::endl;
+            std::fflush(stdout);
+            std::_Exit(3);   // 停止线程仍卡着——不走静态析构，直接终止
+        }
+        stopTh.join();
+        std::cout << "[StopAfterBlank] rep " << rep << " stop 用时 " << costMs << " ms" << std::endl;
+    }
+    SUCCEED() << reps << " 轮「正常帧→空帧→停止」均正常返回";
 }
 
 // ============================================================================
