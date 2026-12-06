@@ -56,6 +56,17 @@ void FrameObsAccumulator::push(FrameObs obs, const std::vector<float>& laserXyz)
                     usedBytes_, bytes, budgetBytes_);
         }
     }
+    // 261206 断档补帧：这一帧若已被融合线程标记为「已按插值位姿补融合」→ 换位姿、计入重放
+    //（融合线程处理恢复帧时，采集线程可能还没把断档里的帧推进来）
+    {
+        const auto gn = gapNotes_.find(obs.frameId);
+        if (gn != gapNotes_.end()) {
+            std::memcpy(obs.R_init, gn->second.R, sizeof(obs.R_init));
+            std::memcpy(obs.t_init, gn->second.T, sizeof(obs.t_init));
+            obs.laserFuse = 1;
+            gapNotes_.erase(gn);
+        }
+    }
     obsList_.push_back(std::move(obs));             // markerObs 照常累加，整体不失败
 }
 
@@ -137,6 +148,7 @@ void FrameObsAccumulator::clear() {
     obsList_.clear();
     laserFrames_.clear();
     excludedIds_.clear();
+    gapNotes_.clear();
     usedBytes_ = 0;
     degradedLaser_.store(false, std::memory_order_relaxed);
 }
@@ -162,6 +174,23 @@ void FrameObsAccumulator::setMinObsPerMarker(int n) {
 int FrameObsAccumulator::minObsPerMarker() const {
     std::lock_guard<std::mutex> lock(mu_);
     return minObsPerMarker_;
+}
+
+// 261206 断档补帧标记（调用方＝融合线程）：帧已在缓存里 → 当即改位姿并计入重放；
+// 尚未 push 进来 → 先记下，push 时自动应用（顺序无关）
+bool FrameObsAccumulator::markGapFilled(uint64_t frameId, const double R[9], const double T[3]) {
+    std::lock_guard<std::mutex> lock(mu_);
+    for (size_t k = obsList_.size(); k-- > 0;) {      // 断档帧都是最近几帧：倒序找
+        if (obsList_[k].frameId != frameId) continue;
+        std::memcpy(obsList_[k].R_init, R, sizeof(obsList_[k].R_init));
+        std::memcpy(obsList_[k].t_init, T, sizeof(obsList_[k].t_init));
+        obsList_[k].laserFuse = 1;
+        return true;
+    }
+    GapNote& n = gapNotes_[frameId];
+    std::memcpy(n.R, R, sizeof(n.R));
+    std::memcpy(n.T, T, sizeof(n.T));
+    return true;
 }
 
 Scanner::Result FrameObsAccumulator::saveCheckpoint(const std::string& path) const {

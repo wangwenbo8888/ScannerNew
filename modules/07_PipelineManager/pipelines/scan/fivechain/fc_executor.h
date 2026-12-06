@@ -296,6 +296,19 @@ public:
     // 析构抽走脚下对象＝空指针成员读崩（0x748——先软停再 join 根治）
     void requestStop();
 
+    /// 261206 融合线程是否有「已受理、Finish 未落地」的滞后融合（P0-b：下一帧或超时窗才
+    /// 落地）。FiveChainAdapter::pauseRealtime 补全量推送前等它清零
+    bool fusePending() const { return fusePendingPub_.load(std::memory_order_acquire); }
+
+    /// 261206 删除定案（FiveChainAdapter::resumeRealtime 在静默态调用）：丢弃断档缓存。
+    /// 暂停前若有定位断档，断档帧的激光还缓存着没补；续采后跟踪一恢复就会按插值位姿补
+    /// 融合——那是定案之前的数据，会把刚从融合算子删掉的体素用旧点填上。gapBuf_／
+    /// lastRegValid_ 为 fuse 线程私有：仅静默态（暂停排水后、无新帧）可动
+    void dropGapBuffer() {
+        gapBuf_.reset();
+        lastRegValid_ = false;
+    }
+
 private:
     void readerLoop();
     void uploadLoop();
@@ -547,9 +560,54 @@ private:
 
     // —— 【P0-b】融合滞后读 + E 块滞后回收 ——
     bool fusePending_ = false;                // ExecuteDeferred 已受理、Finish 未落地
+    // 261206 上值的原子镜像（fuse 线程写／FiveChainAdapter::pauseRealtime 读）：暂停补全量
+    // 推送前须等滞后 Finish 落地（流同步＋账本），否则下载到的融合云可能缺最后一帧
+    std::atomic<bool> fusePendingPub_{false};
+    void setFusePending_(bool v) {
+        fusePending_ = v;
+        fusePendingPub_.store(v, std::memory_order_release);
+    }
     std::deque<int> pendingERelease_;         // H2D 在飞待回收槽（下一帧 Finish 时批量释放）
     void drainPendingERelease_();             // 前置条件：fS_ 流已排干（Finish/wait 之后调用）
     void accountFuseResult_(const calib::LaserCloudFuseCudaResult& res);
+
+    // —— 261206 定位断档补帧／激光重放原料（config tracking_recovery；fuse 线程私有）——
+    Scanner::pipeline::fc::FcTrackingRecovery recovery_;   // fuseLoop 起线程时自 h_.cfg_.operators 读一次
+    Scanner::pipeline::fc::FcGapBuffer gapBuf_{0};         // 断档期间有激光点的未融合帧（补帧原料）
+    bool lastRegValid_ = false;                // 上一配准成功帧的位姿（插值起点）
+    cv::Matx33d lastRegR_ = cv::Matx33d::eye();
+    cv::Vec3d lastRegT_ = cv::Vec3d(0.0, 0.0, 0.0);
+    int lastRegIdx_ = -1;
+    std::atomic<long long> gapFillFrames_{0};  // 会话累计：已补帧数／点数／断档过长放弃的段数
+    std::atomic<long long> gapFillPts_{0};
+    std::atomic<long long> gapDropSegs_{0};
+    std::atomic<long long> gapDropMotionSegs_{0};   // 261206 补帧运动门放弃的段数
+    std::atomic<long long> laserCachedFrames_{0};   // 激光重放原料：已拷出的帧数
+    // 把一批激光点按给定位姿入队融合（补帧用；先落地上一在飞帧——与常规路径同口径）
+    bool fusePointsNow_(const float* xyz, int n, const cv::Matx33d& R, const cv::Vec3d& T);
+    // 断档补帧：缓存里的断档帧按「上一配准成功位姿 → 本次配准成功位姿」的插值位姿补融合
+    void fillGapFrames_(CycleProducts& cur, int curIdx);
+
+public:
+    /// 261206 断档恢复会话累计（FiveChainAdapter::stopRealtime 在执行器析构前留档）
+    struct RecoveryCounters {
+        long long gapFillFrames = 0;      // 已补帧数
+        long long gapFillPts = 0;         // 已补激光点数
+        long long gapDropSegs = 0;        // 断档过长放弃的段数（＋没有插值起点的段）
+        long long gapDropMotionSegs = 0;  // 261206 补帧运动门放弃的段数（两端运动过大）
+        long long laserCachedFrames = 0;  // 激光重放原料：已拷出的帧数
+    };
+    RecoveryCounters recoveryCounters() const {
+        RecoveryCounters c;
+        c.gapFillFrames = gapFillFrames_.load(std::memory_order_relaxed);
+        c.gapFillPts = gapFillPts_.load(std::memory_order_relaxed);
+        c.gapDropSegs = gapDropSegs_.load(std::memory_order_relaxed);
+        c.gapDropMotionSegs = gapDropMotionSegs_.load(std::memory_order_relaxed);
+        c.laserCachedFrames = laserCachedFrames_.load(std::memory_order_relaxed);
+        return c;
+    }
+
+private:
 
     // —— 对账计数 ——
     std::array<std::atomic<int>, 8> chCount_{};

@@ -28,6 +28,7 @@
 #include "pipelines/scan/FrameObsAccumulator.h"
 #include "pipelines/scan/fivechain/triangle_index.h"
 #include "pipelines/scan/fivechain/fc_map_admission.h"   // 标志点地图准入（身份判定＋候选确认，纯函数）
+#include "pipelines/scan/fivechain/fc_tracking_recovery.h"   // 定位断档的恢复与补帧（配置＋断档缓存＋位姿插值，纯逻辑）
 
 // 沙盒算子（Phase 1 已合入主库——同 namespace calib）
 #include "scanning/preprocess/mask_separation/laser_markingpoint_mask_separation_cuda.h"
@@ -552,6 +553,28 @@ public:
     // JMW_FC_PROMOTE 缺省 2，半径与清理规则见 fc_map_admission.h）。仅帧间跟踪收编路径
     //（adoptRegistration）使用；重定位（fuse）路径对新点首见即发号、不看不动本池（原有行为）。
     std::vector<fc::FcCandidate> candidates_;
+
+    // 261206 定位断档的恢复与补帧（config tracking_recovery；全缺省关＝行为逐位不变）。
+    // 会话启动时自 cfg_.operators 读一次（FiveChainAdapter::startRealtime 在算子参数源
+    // 应用之后）。relockEveryFrame 在 runRegistrationImpl 消费；gapFill／laserReplay 由
+    // fc_executor fuseLoop 自行读同一份配置。
+    fc::FcTrackingRecovery recovery_;
+    int fuseFailDumps_ = 0;                   // 诊断：重定位失败落盘份数（上限 recovery_.fuseFailDump）
+    // 261206 会话内续采（config session_resume.keepChainAlive）：续采后首帧起只认对地图的
+    // 配准——暂停期间设备可能被移动，帧间光流的上帧状态已过期；对地图配准成功一次即清
+    //（runRegistrationImpl 的 fuseOk 分支）。FiveChainAdapter::resumeRealtime 置位、
+    // resumeStats 读（均经 stopMtx_ 串行；配准线程只做 exchange/load）
+    std::atomic<bool> relockPending_{false};
+    std::atomic<uint64_t> resumeRelockFrames_{0};   // 续采后由地图配准接续的次数
+    // 断档补帧回执：融合线程补完一帧 → 观测累加器记下插值位姿并计入激光重放
+    //（实现见 FiveChainAdapter.cpp：转 adapter_->obs().markGapFilled）
+    void noteGapFilled(uint64_t frameId, const cv::Matx33d& R, const cv::Vec3d& T);
+    // 261206 诊断：最后一次地图重定位的算子原话（runRegistrationImpl 写、regDiagEnd 出线，同线程）
+    std::string lastFuseMsg_;
+    // 261206 诊断落盘：重定位失败现场（当前点＋地图子集的位置/法线/来源＋各路径算子原话）
+    void dumpFuseFail_(const scr::CycleProductsCompat& p, const calib::MarkerPointSet& cur,
+                       const std::string& curSrc, const std::vector<int>& sel,
+                       const std::vector<int>& sel2, const std::string& msgs);
     // 兜底算子＋参数（frame_fuse——json 装配；生产实时亦建兜底＝断链自愈）
     calib::FrameFuseCPUParams fuseParams_;
     std::unique_ptr<calib::FrameFuseCPU> fuseOp_;
@@ -591,8 +614,9 @@ public:
                      kRdMkUndist, kRdMkEllipse0, kRdMkMatch, kRdMkPair0, kRdMkConic0,
                      kRdMkOk, kRdMkStageCount };
     // 光流未采纳原因（0=未定——无上帧状态/诊断关闭时留 0；直方下标同序）
+    // 261206 kRdFlowResume：续采后只认地图配准、跳过帧间光流的帧（见 fc_session_resume.h）
     enum RdFlowGate { kRdFlowNone = 0, kRdFlowAdopt, kRdFlowOpFail, kRdFlowFew,
-                      kRdFlowJump, kRdFlowDrift, kRdFlowGateCount };
+                      kRdFlowJump, kRdFlowDrift, kRdFlowResume, kRdFlowGateCount };
     // 光流四门探针主流失门（累计配对数跌幅最大者）
     enum RdFlowLoss { kRdLossNone = 0, kRdLossDist, kRdLossNormal, kRdLossGid,
                       kRdLossLib, kRdLossCount };
@@ -658,7 +682,7 @@ public:
     // —— 会话累计（reg 线程 fetch_add；collector 快照差分出窗口）——
     std::atomic<long> rdSrc_[5]{0, 0, 0, 0, 0};                // [first, flow, fuse, hold, skip]
     std::atomic<long> rdMk_[kRdMkStageCount]{0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
-    std::atomic<long> rdFlowGate_[kRdFlowGateCount]{0, 0, 0, 0, 0, 0};
+    std::atomic<long> rdFlowGate_[kRdFlowGateCount]{0, 0, 0, 0, 0, 0, 0};
     std::atomic<long> rdFlowLoss_[kRdLossCount]{0, 0, 0, 0, 0};
     std::atomic<long> rdFuseBlock_[kRdFuseBlockCount]{0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
     std::atomic<long> rdDet_[kRdHistN]{0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};

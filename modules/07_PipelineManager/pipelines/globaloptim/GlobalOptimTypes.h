@@ -38,6 +38,10 @@ struct GlobalOptimOutput {
     // 终版激光融合云 host 拷贝（n×3 交错 float；260920 完善流程：入仓/显示——
     // 值拷贝长生命周期，消费方无悬垂顾虑）
     std::vector<float> laserXyzFinal;
+    // 261206 终版激光融合云的视线法线（3n 交错 float，与 laserXyzFinal 逐点对齐；空＝重放
+    // 适配器不提供）。定义与扫描中头灯着色一致：法线＝「点位置 − 采集它的那一帧的相机
+    // 光心」方向，光心取修正后位姿的 t（人工「带上法线」——关闭会话后的终版显示带着色）
+    std::vector<float> laserNrmFinal;
 #endif
 };
 

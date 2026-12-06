@@ -1,0 +1,138 @@
+#pragma once
+// ============================================================================
+// fc_session_resume.h — 会话内续采（纯逻辑，261206）
+//
+// 【为什么要】人工报「删除后续采接不上」（真机趟 4 实证）：M 停采时 07 ScanPipeline::pause()
+// 即 stop()——五链无暂停态，stopRealtime 拆链、标志点地图随之销毁；M 启采时 resume() 返回
+// 失败，而 app 的 M 键处理不看返回值、照记「采集重启→工作流恢复续采」——工作流停在暂停
+// 态、设备在采集、帧无人消费。不是删除造成的。
+//
+// 【做什么】M 停采＝链保活暂停，M 启采＝原链续跑（开关 config session_resume.keepChainAlive，
+// 缺省关＝原行为）。本头是其中的纯逻辑三件（编排与线程协同在 FiveChainAdapter／
+// ScanPipeline）：
+//   ① FcSessionResumeConfig——开关解析；
+//   ② FcSessionFrameIds——观测帧号在会话内唯一：设备帧号重启采集后从头重复（真机趟 3 的
+//      3283 帧只有 2383 个不重复号），按帧号查表的逻辑（断档补帧标记、全局优化按号取
+//      位姿）会配错；帧号回退时把基数抬到「上一段最大帧号＋1」——没有重启的会话里帧号
+//      与设备帧号逐个相同；
+//   ③ FcDeletedPositions——已删位置索引：实时推送的显示侧过滤。圈选删除不改融合算子里的
+//      点云，链保活后全量／增量推送会把已删点重新画出来；仓库侧另有同款过滤
+//      （06 syncEditExclusions，容差由调用方给，app 传 0.5mm），本索引与之同口径。
+// ============================================================================
+#include <algorithm>
+#include <atomic>
+#include <cmath>
+#include <cstddef>
+#include <cstdint>
+#include <memory>
+#include <unordered_map>
+#include <vector>
+
+#include <nlohmann/json.hpp>
+#include <opencv2/core.hpp>
+
+namespace Scanner::pipeline::fc {
+
+// ── ① 开关 ──────────────────────────────────────────────────────────────────
+struct FcSessionResumeConfig {
+    /// true＝M 停采为链保活暂停、M 启采原链续跑；false（缺省）＝原行为（停采即停链）
+    bool keepChainAlive = false;
+};
+
+/// 从 fivechain_operators.json 的 operators 节读 session_resume.keepChainAlive；
+/// 节缺失／不是对象／键类型不对一律按缺省
+inline FcSessionResumeConfig fcSessionResumeOf(const nlohmann::json& ops) {
+    FcSessionResumeConfig c;
+    if (ops.contains("session_resume") && ops.at("session_resume").is_object()) {
+        const auto& s = ops.at("session_resume");
+        if (s.contains("keepChainAlive") && s.at("keepChainAlive").is_boolean())
+            c.keepChainAlive = s.at("keepChainAlive").get<bool>();
+    }
+    return c;
+}
+
+// ── ② 观测帧号 ──────────────────────────────────────────────────────────────
+/// 设备帧号 → 会话内帧号（reader 线程单写）。不大于上一号＝采集重启：基数抬到
+/// 「上一段最大帧号＋1」后续号，全程唯一且单调；没有重启的会话里与设备帧号逐个相同
+struct FcSessionFrameIds {
+    uint64_t of(uint64_t deviceId) {
+        if (hasLast_ && deviceId <= last_) {
+            base_ += last_ + 1;
+            restarts_.fetch_add(1, std::memory_order_relaxed);
+        }
+        hasLast_ = true;
+        last_ = deviceId;
+        return base_ + deviceId;
+    }
+    uint64_t restarts() const { return restarts_.load(std::memory_order_relaxed); }
+
+private:
+    uint64_t base_ = 0;        // 当前采集段的帧号基数（reader 线程私有）
+    uint64_t last_ = 0;        // 上一帧的设备帧号（reader 线程私有）
+    std::atomic<uint64_t> restarts_{0};   // 检测到的采集重启次数（诊断口跨线程读）
+    bool hasLast_ = false;
+};
+
+// ── ③ 已删位置索引 ──────────────────────────────────────────────────────────
+/// 「激光已删位置」全集的空间索引：格哈希（格 → 格内已删位置）。查询点与任一已删位置
+/// 距离 ≤ 容差即判已删。格长＝max(1mm, 2×容差)：容差不超过半格，贴格界时每轴至多再查
+/// 一侧邻格。不可变——重建即整体替换（读写经宿主的互斥／原子指针交接）
+class FcDeletedPositions {
+public:
+    static std::shared_ptr<const FcDeletedPositions> build(const std::vector<cv::Point3f>& pts,
+                                                           float tolMm) {
+        auto* raw = new FcDeletedPositions();
+        raw->tol_ = (std::isfinite(tolMm) && tolMm > 0.0f) ? tolMm : 0.0f;
+        raw->cell_ = std::max(1.0f, 2.0f * raw->tol_);
+        raw->tol2_ = raw->tol_ * raw->tol_;
+        raw->grid_.reserve(pts.size() * 2 + 1);
+        for (const auto& q : pts) {
+            if (!(std::isfinite(q.x) && std::isfinite(q.y) && std::isfinite(q.z))) continue;
+            raw->grid_[key(coord(q.x, raw->cell_), coord(q.y, raw->cell_),
+                           coord(q.z, raw->cell_))].push_back(q);
+            ++raw->count_;
+        }
+        return std::shared_ptr<const FcDeletedPositions>(raw);
+    }
+    bool empty() const { return grid_.empty(); }
+    size_t size() const { return count_; }
+    float tolMm() const { return tol_; }
+
+    /// 点 (x,y,z) 与任一已删位置距离 ≤ 容差 ⇒ true（索引为空恒 false）
+    bool isDeleted(float x, float y, float z) const {
+        if (grid_.empty() || tol_ <= 0.0f) return false;
+        const int64_t ix = coord(x, cell_), iy = coord(y, cell_), iz = coord(z, cell_);
+        const int xlo = x - static_cast<float>(ix) * cell_ < tol_ ? -1 : 0;
+        const int xhi = static_cast<float>(ix + 1) * cell_ - x <= tol_ ? 1 : 0;
+        const int ylo = y - static_cast<float>(iy) * cell_ < tol_ ? -1 : 0;
+        const int yhi = static_cast<float>(iy + 1) * cell_ - y <= tol_ ? 1 : 0;
+        const int zlo = z - static_cast<float>(iz) * cell_ < tol_ ? -1 : 0;
+        const int zhi = static_cast<float>(iz + 1) * cell_ - z <= tol_ ? 1 : 0;
+        for (int dx = xlo; dx <= xhi; ++dx)
+            for (int dy = ylo; dy <= yhi; ++dy)
+                for (int dz = zlo; dz <= zhi; ++dz) {
+                    const auto it = grid_.find(key(ix + dx, iy + dy, iz + dz));
+                    if (it == grid_.end()) continue;
+                    for (const auto& q : it->second) {
+                        const float ddx = q.x - x, ddy = q.y - y, ddz = q.z - z;
+                        if (ddx * ddx + ddy * ddy + ddz * ddz <= tol2_) return true;
+                    }
+                }
+        return false;
+    }
+
+private:
+    FcDeletedPositions() = default;
+    /// 三轴各 21 位打包（格坐标 ±2²⁰≈±100 万格——毫米格下即 ±1km，扫描数据远在其内）
+    static int64_t key(int64_t ix, int64_t iy, int64_t iz) {
+        return ((ix + (1 << 20)) << 42) | ((iy + (1 << 20)) << 21) | (iz + (1 << 20));
+    }
+    static int64_t coord(float v, float cell) {
+        return static_cast<int64_t>(std::floor(v / cell));
+    }
+    float tol_ = 0.0f, cell_ = 1.0f, tol2_ = 0.0f;
+    size_t count_ = 0;
+    std::unordered_map<int64_t, std::vector<cv::Point3f>> grid_;
+};
+
+}  // namespace Scanner::pipeline::fc

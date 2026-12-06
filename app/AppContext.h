@@ -234,6 +234,14 @@ public:
         std::function<void(bool ok, const std::string& stlPath)> cb) {
         postProcessFinished_ = std::move(cb);
     }
+    /// 261206 续采成功出口（工作流已恢复；07 在 M 启采时把此前的删除定案）：MainWindow
+    /// 挂钩——deletionsSealed＝是否做了删除定案（有待定案的删除且已从融合算子移除）；
+    /// 为真才把定案过的删除从三维视图撤销历史出账，为假必须留着（关闭会话时仍按原口径
+    /// 排除，否则被删的点会回来）。回调在调用 resume 的线程上执行（M 键路径＝事件总线
+    /// 线程；界面「续采」路径＝调用方线程）——订阅方自行 queued
+    void setOnScanResumed(std::function<void(bool deletionsSealed)> cb) {
+        onScanResumed_ = std::move(cb);
+    }
 void setSimExtract(bool on) { simExtract_.store(on, std::memory_order_relaxed); }
     bool simExtract() const { return simExtract_.load(std::memory_order_relaxed); }
     // —— 抽检转储（五链中间结果抽检转储，07 probe 挂钩）——
@@ -362,6 +370,7 @@ private:
     std::thread finishThread_;                  // finish background (260920: stop()+GBA final pass, minutes — was blocking UI)
     std::function<void(int, const std::string&)> finalBAProgress_;   // 终局遍进度出口（可空）
     std::function<void(bool, const std::string&)> postProcessFinished_;  // 261017 后处理完成出口（可空）
+    std::function<void(bool)> onScanResumed_;     // 261206 续采成功出口（参数＝是否做了删除定案；可空；启动期注入后只读）
                                                 //   stop/shutdown 先 join——防与 stop() 竞态）
     std::atomic<uint64_t> scanActGen_{0};       // 扫描会话代（260911）：每次 start_scan
                                                 //   尝试/finish_scan 递增——后台装配失败

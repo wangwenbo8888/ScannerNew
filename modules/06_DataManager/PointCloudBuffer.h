@@ -66,6 +66,11 @@ public:
     /// 新点（五链融合云不做物理移除，全量推送会把被删点带回）。beginCloudSession()/
     /// clear() 清空记忆（新会话重扫的区域可正常入仓）。返回本次移出的点数；写锁内完成。
     size_t syncEditExclusions(const std::vector<cv::Point3f>& deletedPositions, float tolMm);
+    /// 261206 编辑删除定案（续采时调用）：已删点已从实时融合算子里真正移除，仓库忘掉
+    /// 已删位置记忆与暂存点且不放回——此后重扫到同一位置的点可正常入仓；定案过的删除
+    /// 不再可撤销。与 beginCloudSession() 的「记忆随会话作废」同义，但不折基线。
+    /// 语义见 ICloudWarehouse.h
+    void commitEditExclusions() override;
 
     // 人工按需导出（02-D5 唯一出口）：锁内拷贝后走 fileio，扩展名分派 ply/pcd/xyz
     // markers 导出 globalId 不落盘（标志点格式只有坐标），续扫基准走内存通道

@@ -339,6 +339,23 @@ size_t PointCloudBuffer::syncEditExclusions(const std::vector<cv::Point3f>& dele
     return removedNow;
 }
 
+// ============================================================================
+// 261206 编辑删除定案（续采时调用）。人工报「删除了那一部分的点后，继续扫描，扫描仪
+// 没动，那一部分的点扫描不出来了」：已删点此前只从视图与仓库里删，实时融合算子里体素
+// 还在，重扫被当作重复点。现续采时把已删点从融合算子里真正移除——仓库这边同步忘掉
+// 「已删位置」记忆与暂存点（不放回），重扫到同一位置的点才能正常入仓。
+// ============================================================================
+void PointCloudBuffer::commitEditExclusions() {
+    std::unique_lock lock(rwlock_);
+    const size_t forgotten = editQuarantine_.size();
+    editExclBuckets_.clear();
+    editQuarantine_.clear();
+    if (forgotten > 0)
+        JMW_LOG_WARN("06-PointCloudBuffer",
+            "[仓库] 编辑删除定案: 暂存点 {} 个出账（不放回）、已删位置记忆清空——此后重扫到的区域可正常入仓",
+            forgotten);
+}
+
 bool PointCloudBuffer::exportMarkers(const std::string& path) {
     std::vector<MarkerRecord> markers;
     {

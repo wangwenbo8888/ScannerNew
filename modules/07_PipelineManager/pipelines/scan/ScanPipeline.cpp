@@ -98,6 +98,13 @@ Scanner::Result ScanPipeline::configure(const PipelineDeps& deps) {
 // ============================================================================
 // start — 五链独占：CMTT 曲线表＋算子参数装载 → 适配器 → 实时链
 // ============================================================================
+// 261206 体素生效值（单一事实源，声明处见 ScanPipeline.h 注释）
+float ScanPipeline::effectiveVoxelSizeMm(float configuredMm) {
+    return configuredMm >= kVoxelFloorMm
+               ? configuredMm
+               : static_cast<float>(FiveChainConfig{}.voxelSizeMm);
+}
+
 Scanner::Result ScanPipeline::start() {
     switch (state_.load()) {
         case State::Idle:     return Result::fail("ScanPipeline::start: 须先 configure");
@@ -121,13 +128,14 @@ Scanner::Result ScanPipeline::start() {
         // 不受此影响——golden 对拍口径不变）
         fcCfg.markerLanes = 1;
         if (const char* e = getenv("JMW_FC_LANES")) fcCfg.markerLanes = atoi(e);
-        // 体素下限 0.25mm（五链验证口径；UI 更细档（如 0.01）爆显存/拖垮融合）
-        if (cfg_.voxelSizeMm >= 0.25) {
-            fcCfg.voxelSizeMm = cfg_.voxelSizeMm;
-        } else if (cfg_.voxelSizeMm > 0) {
+        // 体素生效值：档位 ≥ 下限按档位，否则五链默认（261103 用户定档 0.5）。与
+        // 终局遍激光重放同源（effectiveVoxelSizeMm，261206——此前 02 重放自钳
+        //「低于 0.25 用 0.25」，与实时链的「用五链默认」分叉）
+        fcCfg.voxelSizeMm = effectiveVoxelSizeMm(cfg_.voxelSizeMm);
+        if (cfg_.voxelSizeMm > 0 && cfg_.voxelSizeMm < kVoxelFloorMm) {
             JMW_LOG_WARN("07-ScanPipeline",
-                "[ScanPipeline] 五链体素档 {}mm 低于下限——用 0.5mm（261103 口径）",
-                cfg_.voxelSizeMm);
+                "[ScanPipeline] 五链体素档 {}mm 低于下限——用 {}mm（261103 口径）",
+                cfg_.voxelSizeMm, fcCfg.voxelSizeMm);
         }
         // 算子参数源（离线验证同参）：config/fivechain_operators.json
         //（env JMW_FC_OPSJSON 可指定路径；缺文件用产线默认参并 WARN）
@@ -170,6 +178,34 @@ Scanner::Result ScanPipeline::start() {
                 "[ScanPipeline] 全局优化输入门：标志点全程至少被观测 {} 帧才进全局优化"
                 "（config global_ba.minObsPerMarker；1＝不滤）",
                 obs_.minObsPerMarker());
+        }
+        // 261206 全局优化「激光重放位姿一致性门」（终版卫生）：关闭会话的激光重放若用一组
+        // 帧间不自洽的优化位姿，同一批原料点的融合格数会成倍膨胀（真机趟 4 +111%＝「全局
+        // 优化后蹦出来很多点」）。config global_ba.laserPoseVoxelGate（缺省 false＝原行为）／
+        // laserPoseVoxelInflateMax（允许的膨胀率上限，缺省 0.05）；02 装配时取用
+        {
+            if (fcOpsLoaded_ && fcOpsJson_.contains("global_ba")
+                && fcOpsJson_.at("global_ba").is_object()) {
+                const auto& g = fcOpsJson_.at("global_ba");
+                if (g.contains("laserPoseVoxelGate") && g.at("laserPoseVoxelGate").is_boolean())
+                    laserPoseVoxelGate_ = g.at("laserPoseVoxelGate").get<bool>();
+                if (g.contains("laserPoseVoxelInflateMax")
+                    && g.at("laserPoseVoxelInflateMax").is_number())
+                    laserPoseVoxelInflateMax_ = g.at("laserPoseVoxelInflateMax").get<double>();
+            }
+            JMW_LOG_INFO("07-ScanPipeline",
+                "[ScanPipeline] 全局优化激光重放位姿一致性门：{}（config "
+                "global_ba.laserPoseVoxelGate；膨胀率上限 {:.0f}%）",
+                laserPoseVoxelGate_ ? "开" : "关", 100.0 * laserPoseVoxelInflateMax_);
+        }
+        // 261206 会话内续采（config session_resume.keepChainAlive，缺省关＝原行为「M 停采即
+        // 停链」）：开＝M 停采为链保活暂停（地图／发号／融合云／观测保留、在飞帧排空后全量
+        // 推送），M 启采原链续跑——首帧起只认对地图的配准，成功一次后恢复帧间光流
+        {
+            resumeKeepAlive_ = fc::fcSessionResumeOf(fcOpsJson_).keepChainAlive;
+            JMW_LOG_INFO("07-ScanPipeline",
+                "[ScanPipeline] 会话内续采（链保活暂停）：{}（config session_resume.keepChainAlive）",
+                resumeKeepAlive_ ? "开——M 停采暂停、M 启采原链续跑" : "关——M 停采即停链，续扫请新会话");
         }
         fcAdapter_ = new FiveChainAdapter(fcCfg, obs_, cloudWarehouse_, sceneFeed_,
                                           fcOpsLoaded_ ? &fcOpsJson_ : nullptr);
@@ -402,17 +438,50 @@ bool ScanPipeline::isRunning() const {
 }
 
 // ============================================================================
-// pause / resume / recover — 五链 v1 无暂停语义（pause 即停止）
+// pause / resume — 261206 会话内续采（config session_resume.keepChainAlive）
+// 人工报「删除后续采接不上」（真机趟 4）：原 pause 即停止——五链无暂停态，stopRealtime 拆链、
+// 标志点地图随之销毁；M 键再启采 resume() 返回失败而 app 照记「恢复续采」。开关打开时：
+// M 停采＝链保活暂停（地图／发号／融合云／观测保留，在飞帧排空后全量推送），M 启采＝原链
+// 续跑。recover — 原地恢复已随旧 lane 退役
 // ============================================================================
 void ScanPipeline::pause() {
     if (state_.load() != State::Running) return;
+    if (resumeKeepAlive_ && fcActive_ && fcAdapter_) {
+        fcAdapter_->pauseRealtime();
+        state_.store(State::Paused);
+        JMW_LOG_INFO("07-ScanPipeline",
+            "[ScanPipeline] pause: 五链链保活暂停（地图/观测保留，就绪态可编辑）——"
+            "M 键续采走 resume()");
+        return;
+    }
     JMW_LOG_WARN("07-ScanPipeline",
         "[ScanPipeline] pause: 五链无暂停态——转为停止（已融合数据保留，续扫请新会话）");
     stop();
 }
 
 Scanner::Result ScanPipeline::resume() {
-    return Result::fail("ScanPipeline::resume: 五链无暂停态（续扫请新会话 start）");
+    if (state_.load() != State::Paused)
+        return Result::fail("ScanPipeline::resume: 非暂停状态");
+    if (!fcActive_ || !fcAdapter_)
+        return Result::fail("ScanPipeline::resume: 五链无暂停态（续扫请新会话 start）");
+    const Result r = fcAdapter_->resumeRealtime();
+    if (!r.success) return Result::fail("ScanPipeline::resume: " + r.message);
+    state_.store(State::Running);
+    JMW_LOG_INFO("07-ScanPipeline", "[ScanPipeline] resume: 五链原链续跑（{}）", r.message);
+    return r;
+}
+
+void ScanPipeline::setLiveEditExclusions(const std::vector<cv::Point3f>& deletedPositions,
+                                         float tolMm) {
+    if (fcActive_ && fcAdapter_) fcAdapter_->setLiveEditExclusions(deletedPositions, tolMm);
+}
+
+LaserEditLedger ScanPipeline::sealedLaserEditLedger() const {
+    return fcAdapter_ ? fcAdapter_->sealedLaserEditLedger() : LaserEditLedger{};
+}
+
+bool ScanPipeline::lastResumeSealedDeletions() const {
+    return fcAdapter_ && fcAdapter_->lastResumeSealed();
 }
 
 Scanner::Result ScanPipeline::recover() {

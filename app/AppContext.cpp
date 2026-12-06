@@ -184,8 +184,24 @@ void AppContext::initialize() {
                         "[AppContext] 采集停止→工作流暂停（就绪态，可编辑）");
                 }
             } else if (st == WS::Paused) {
-                scanWf_->resume();
-                JMW_LOG_INFO("app-AppContext", "[AppContext] 采集重启→工作流恢复续采");
+                // 261206：如实记录恢复结果——此前不看返回值、恢复失败也记「恢复续采」
+                // （真机趟 4：M 停采即停链，M 启采后设备在采集、帧无人消费）
+                const auto rr = scanWf_->resume();
+                if (rr.success) {
+                    JMW_LOG_INFO("app-AppContext", "[AppContext] 采集重启→工作流恢复续采：{}",
+                                 rr.message);
+                    // 261206 续采＝此前的删除定案——通知 UI 侧（带上是否已定案）
+                    if (onScanResumed_) {
+                        try {
+                            onScanResumed_(scanWf_->lastResumeSealedDeletions());
+                        } catch (...) {
+                        }
+                    }
+                } else {
+                    JMW_LOG_ERROR("app-AppContext",
+                        "[AppContext] 采集重启但工作流恢复失败：{} —— 帧不被处理；"
+                        "请关闭会话后新开会话续扫", rr.message);
+                }
             }
         });
 
@@ -324,8 +340,13 @@ void AppContext::initialize() {
                 const uint64_t gen = scanActGen_.load();
                 if (finishThread_.joinable()) finishThread_.join();   // 旧收尾应已完成（防御）
                 scanWf_->setFinalBAProgress(finalBAProgress_);
-                finishThread_ = std::thread([this, gen]() {
-                    const bool ok = scanWf_->stop().success;
+                // 261206 竞态根治：是否走终局遍在**提交时刻同步取样**、按值带进后台
+                // 线程（02 stop(bool)）。原后台线程 stop() 在流水线停完后才读开关，
+                // 而 ⑤重置（discardScanSession）提交后立即把开关恢复默认——晚读恒
+                //「开」：真机实证重置 3s 后 GBA＋激光重放照跑、153 万点写回刚清空的仓库
+                const bool runFinalBA = scanWf_->isFinalBAEnabled();
+                finishThread_ = std::thread([this, gen, runFinalBA]() {
+                    const bool ok = scanWf_->stop(runFinalBA).success;
                     // 261103 审查②：会话终了——probe 会话快照作废（限量停采闩随
                     // 会话失效；下会话 arm 重新按文件闩入）
                     probeSessionActive_.store(false, std::memory_order_relaxed);
@@ -1227,6 +1248,13 @@ Scanner::Result AppContext::resumeScanSession() {
     if (!isScanSessionPaused()) return Scanner::Result::fail("非就绪态（无暂停会话）");
     const auto r = scanWf_->resume();
     if (!r.success) return r;
+    // 261206 续采＝此前的删除定案——通知 UI 侧（带上是否已定案）
+    if (onScanResumed_) {
+        try {
+            onScanResumed_(scanWf_->lastResumeSealedDeletions());
+        } catch (...) {
+        }
+    }
     // 续采：N10 重启灯组参数＋N11 H1 重启触发（2026-09-06 实测：首次启动
     // N10 即够——MCU 从默认态进入触发；但 N11H0 停触发后仅 N10 不够，
     // MCU 停在「已停」态——串口无声根因；须补 N11H1 才恢复触发）

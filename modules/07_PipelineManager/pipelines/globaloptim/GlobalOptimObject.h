@@ -40,7 +40,11 @@
 #include "pipelines/PipelineEventSink.h"
 #include "pipelines/calibcompute/CalibComputeTypes.h"        // ProgressCb/CancelToken
 #include "pipelines/globaloptim/GlobalOptimTypes.h"
+#include "pipelines/globaloptim/gba_pose_gate.h"
+#include "pipelines/globaloptim/laser_edit_exclusion.h"
+#include "pipelines/globaloptim/laser_pose_consistency.h"
 #include "pipelines/scan/FrameObsAccumulator.h"
+#include "scanning/global_optim/global_ba_cpu.h"   // calib::GlobalBAParams（baParamsOf 返回类型）
 
 namespace Scanner::pipeline {
 
@@ -57,6 +61,9 @@ struct ILaserReplayFuse {
     virtual calib::LaserCloudFuseDeviceContext deviceContext() const { return {}; }
     /// 重放融合云 host 下载（交错 xyz，n×3 float；终版入仓/显示——默认空）
     virtual std::vector<float> downloadFusedXyz() const { return {}; }
+    /// 261206 重放融合云的视线法线 host 下载（交错 nx,ny,nz，n×3 float，与 downloadFusedXyz
+    /// 逐点对齐；默认空＝不提供——终版显示不带着色）
+    virtual std::vector<float> downloadFusedNormal() const { return {}; }
 };
 #endif
 
@@ -93,6 +100,19 @@ public:
         // 261029 D 线激光重放体素（mm）——须与 C 线会话融合同参（否则重放计数/
         // 精度口径漂移；02 按会话体素档注入，默认五链验证口径 0.25）
         float  laserVoxelSizeMm = 0.25f;
+        // ── 261206 PGO 预优化口径与验收门（真机趟 3：PGO 39.7 万边超时未收敛——60s 时限
+        //    内只迭代 3 次、白等 107s，其半成品位姿被当作批量优化的起点；详见 09
+        //    GlobalBAParams 同名字段。验收门判的是最终用于重放的位姿，见 gba_pose_gate.h）──
+        bool   pgoRequireConvergence = true;   // PGO 未收敛（超时）＝回退预优化初值
+        int    pgoMaxEdges = 100000;           // PGO 边数超过即跳过预优化（0＝不限）
+        GbaPoseGateConfig poseGate;            // 位姿修正量验收门（maxExceedFrac<0＝关）
+        // ── 261206 激光重放位姿一致性门（体素膨胀）：真机趟 4 的修正位姿让同一批原料点的
+        //    融合格数 +111%（7.45°/34.7mm，幅度门拦不住）。量「修正位姿 vs 实时位姿下同一批
+        //    原料点占据的体素格数」，膨胀超过 laserPoseVoxelInflateMax＝放弃优化位姿（沿
+        //    实时位姿重放＝扫描中看到的点云）。缺省关＝原行为；config global_ba.*
+        //    （02 装配时注入）。见 laser_pose_consistency.h
+        bool   laserPoseVoxelGate = false;
+        double laserPoseVoxelInflateMax = 0.05;
     };
 
     /// GBA 执行函数（测试注入假 09 适配；空=真 GlobalBundleAdjustmentCPU::Execute）
@@ -113,6 +133,34 @@ public:
     /// sigma 每点一个（空/缺项=09 默认 σ）
     void setExistingPrior(std::vector<int> globalIds, std::vector<double> xyz3n,
                           std::vector<double> sigma);
+
+    /// 261206：Config → 09 GlobalBAParams 映射（含 PGO 预优化口径）。纯映射＋开发期
+    /// env 覆盖（JMW_FC_GB_PGO_CONV=0/1、JMW_FC_GB_PGO_EDGES=边数），真机调参与
+    /// 对照用；生产路径只经 Config
+    static calib::GlobalBAParams baParamsOf(const Config& cfg);
+    /// 261206：生效的验收门阈值（Config.poseGate＋env 覆盖 JMW_FC_GB_GATE_ROT/TRANS/FRAC）
+    static GbaPoseGateConfig gateConfigOf(const Config& cfg);
+    /// 261206：生效的激光重放位姿一致性门配置（Config.laserPoseVoxelGate／InflateMax＋env
+    /// 覆盖 JMW_FC_GB_LVOX=0/1、JMW_FC_GB_LVOX_MAX=膨胀率上限）
+    static LaserPoseVoxelGateConfig laserVoxelGateConfigOf(const Config& cfg);
+
+    /// 261206 激光编辑排除（按来源帧）：livePositions＝扫描中被用户删除的融合点世界位置
+    ///（按实时位姿融合时的位置——03 撤销历史口径，02 在终局遍前注入）。激光重放时对每帧
+    /// 原料点按「实时位姿」求其当时所在体素格（与实时融合同一栅格：laserVoxelSizeMm），
+    /// 落在被删格里的原料点不参与重放——无论全局优化把位姿修正多少，被删体素都不会被
+    /// 同一批原料重新填上（原「终版云按位置 0.5mm 剔除」追不上毫米级位姿修正：趟 3 被
+    /// 删 28.5 万点只拦住 4.5 万）。空集＝不启用。详见 laser_edit_exclusion.h
+    void setLaserEditExclusions(const std::vector<cv::Point3f>& livePositions) {
+        laserEditExclusions_ = livePositions;
+    }
+    /// 261206 激光删除账（带定案水位——见 laser_edit_exclusion.h 的 LaserEditLedger）：续采
+    ///（M 启采）时已定案的删除只对定案之前的帧生效，定案之后重扫进同一格的点是新的、不
+    /// 排除。与 setLaserEditExclusions（关闭会话时尚未定案的删除＝对全部帧生效）可同时
+    /// 使用：run 内两本账合并（逐格取最大水位）
+    void setLaserEditLedger(const LaserEditLedger& ledger) {
+        laserEditLedger_ = ledger;
+        hasLaserEditLedger_ = true;
+    }
 
     // —— IPipelineObject ——
     Scanner::Result configure(const PipelineDeps& deps) override;   // sink/sceneFeed/cloudRepo
@@ -142,6 +190,9 @@ private:
     std::vector<int> priorIds_;                      // setExistingPrior（软先验）
     std::vector<double> priorXyz_;                   // 3n 展平
     std::vector<double> priorSigma_;                 // 每点 σ（空/缺=09 默认）
+    std::vector<cv::Point3f> laserEditExclusions_;   // 261206 被删融合点世界位置（按来源帧排除用）
+    LaserEditLedger laserEditLedger_;                // 261206 已定案的删除账（带帧水位）
+    bool hasLaserEditLedger_ = false;                // 上项是否注入过
     GbaFn gbaFn_;                                    // 空=真 09 GBA
 #ifdef JMW_BUILD_CUDA
     LaserReplayFuseFactory laserFactory_;            // 空=真适配器

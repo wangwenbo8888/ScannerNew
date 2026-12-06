@@ -370,3 +370,81 @@ TEST(FrameObsAccumTest, CheckpointObeysExcludedIds) {
     EXPECT_EQ(gidsOf(snap.obs[0]), (std::vector<int>{100}));
     EXPECT_EQ(gidsOf(snap.obs[1]), (std::vector<int>{100}));
 }
+
+// —— 261206 断档补帧：未配准帧事后按插值位姿补融合——观测累加器里该帧改用插值位姿并计入重放 ——
+
+namespace {
+
+const double kEyeR[9] = {1, 0, 0, 0, 1, 0, 0, 0, 1};
+
+FrameObs outageFrame(uint64_t frameId, int laserFuse, double tx) {
+    FrameObs fo = frameWithGids(frameId, {-1});
+    fo.laserFuse = laserFuse;
+    fo.t_init[0] = tx;
+    return fo;
+}
+
+} // namespace
+
+// 标记后：该帧位姿换成插值位姿、laserFuse=1（重放不再跳过）；其它帧与激光缓存不动
+TEST(FrameObsAccumTest, MarkGapFilledUpdatesPoseAndFuseFlag) {
+    FrameObsAccumulator acc(1 << 20);
+    // 帧 1 配准成功；帧 2、3 断档（位姿＝过期位姿 t=10）；帧 4 恢复（t=40）
+    acc.push(outageFrame(1, 1, 10.0), {1.f, 2.f, 3.f});
+    acc.push(outageFrame(2, 0, 10.0), {4.f, 5.f, 6.f});
+    acc.push(outageFrame(3, 0, 10.0), {7.f, 8.f, 9.f});
+    acc.push(outageFrame(4, 1, 40.0), {1.f, 1.f, 1.f});
+    const double T2[3] = {20.0, 0.0, 0.0}, T3[3] = {30.0, 0.0, 0.0};
+    EXPECT_TRUE(acc.markGapFilled(2, kEyeR, T2)) << "帧已在缓存里＝当即应用";
+    EXPECT_TRUE(acc.markGapFilled(3, kEyeR, T3));
+    const auto snap = acc.snapshot();
+    ASSERT_EQ(snap.obs.size(), 4u);
+    EXPECT_EQ(snap.obs[0].laserFuse, 1);
+    EXPECT_DOUBLE_EQ(snap.obs[0].t_init[0], 10.0);
+    EXPECT_EQ(snap.obs[1].laserFuse, 1) << "补帧后计入重放";
+    EXPECT_DOUBLE_EQ(snap.obs[1].t_init[0], 20.0) << "改用插值位姿";
+    EXPECT_EQ(snap.obs[2].laserFuse, 1);
+    EXPECT_DOUBLE_EQ(snap.obs[2].t_init[0], 30.0);
+    EXPECT_EQ(snap.obs[3].laserFuse, 1);
+    EXPECT_DOUBLE_EQ(snap.obs[3].t_init[0], 40.0);
+    ASSERT_EQ(snap.laserFrames.size(), 4u);
+    EXPECT_EQ(snap.laserFrames[1], (std::vector<float>{4.f, 5.f, 6.f}));
+    for (const auto& fo : snap.obs)
+        EXPECT_NE(fo.laserCacheSlot, FrameObs::kNoLaserSlot);
+}
+
+// 融合线程先于采集线程处理到：帧还没 push 进来就标记 → 先记下，push 时自动应用
+TEST(FrameObsAccumTest, MarkGapFilledBeforePushIsAppliedOnPush) {
+    FrameObsAccumulator acc(1 << 20);
+    const double T[3] = {25.0, 1.0, -1.0};
+    EXPECT_TRUE(acc.markGapFilled(5, kEyeR, T)) << "帧未到＝先记下";
+    acc.push(outageFrame(4, 1, 10.0), {});
+    acc.push(outageFrame(5, 0, 10.0), {1.f, 2.f, 3.f});     // push 进来的是过期位姿、laserFuse=0
+    acc.push(outageFrame(6, 1, 40.0), {});
+    const auto snap = acc.snapshot();
+    ASSERT_EQ(snap.obs.size(), 3u);
+    EXPECT_EQ(snap.obs[1].laserFuse, 1);
+    EXPECT_DOUBLE_EQ(snap.obs[1].t_init[0], 25.0);
+    EXPECT_DOUBLE_EQ(snap.obs[1].t_init[1], 1.0);
+    EXPECT_DOUBLE_EQ(snap.obs[1].t_init[2], -1.0);
+    EXPECT_DOUBLE_EQ(snap.obs[0].t_init[0], 10.0) << "别的帧不受影响";
+    EXPECT_DOUBLE_EQ(snap.obs[2].t_init[0], 40.0);
+}
+
+// 永远不来的帧号：记录留着不影响现有观测；clear() 清掉
+TEST(FrameObsAccumTest, MarkGapFilledMissingFrameDoesNotDisturbOthers) {
+    FrameObsAccumulator acc(1 << 20);
+    acc.push(outageFrame(1, 1, 10.0), {});
+    const double T[3] = {7.0, 0.0, 0.0};
+    EXPECT_TRUE(acc.markGapFilled(99, kEyeR, T));
+    const auto snap = acc.snapshot();
+    ASSERT_EQ(snap.obs.size(), 1u);
+    EXPECT_EQ(snap.obs[0].laserFuse, 1);
+    EXPECT_DOUBLE_EQ(snap.obs[0].t_init[0], 10.0);
+    acc.clear();
+    acc.push(outageFrame(99, 0, 0.0), {});                  // clear 之后才来的帧：不再套用旧记录
+    const auto snap2 = acc.snapshot();
+    ASSERT_EQ(snap2.obs.size(), 1u);
+    EXPECT_EQ(snap2.obs[0].laserFuse, 0);
+    EXPECT_DOUBLE_EQ(snap2.obs[0].t_init[0], 0.0);
+}

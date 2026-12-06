@@ -18,6 +18,8 @@
 #include <QSvgRenderer>
 
 #include "OSGWidget.h"
+
+#include "LassoRegionDelete.h"   // 261206 圈选按区域补删未上屏点：隐藏点批次账本（纯逻辑）
 #include "base/EventBus.h"   // SubscriberId（P1-2 UI 状态图标订阅句柄）
 
 class QProgressBar;
@@ -199,6 +201,13 @@ protected:
     std::vector<cv::Point3f> m_laserBasePts;
     bool m_laserSessionLatched = false;
     size_t m_laserDispPts = 0;          // 261018 增量帽锚：当前显示激光点数（全量路径重置）
+    // 261206 圈选按区域补删未上屏点（人工选 A）：显示减负隐藏的点圈选删不到——视图在
+    // 圈选确认时把圈内全量点通知这里，按动作号成批登记，随仓库同步一起真删
+    std::vector<float> m_lassoFullCloud;          // 最近一次圈选时的仓库全量点（交错 xyz）
+    std::vector<Scanner::app::lasso_region::HiddenBatch> m_lassoHiddenBatches;   // 圈内全量点批次
+    /// 当前有效的「激光已删位置」全集＝视图撤销历史里的已删位置 ∪ 仍有效的隐藏点批次
+    ///（先按视图撤销账本收敛）。仓库同步与终局遍排除集（02）都用它
+    std::vector<cv::Point3f> editDeletedPositionsUnion();
     // 261205：原 applyMarkerPreset()/applyMeshPreset()（新启会话强制套推荐亮度档）已删——
     //   亮度档走账本（设置），扫描沿用当前档；首次无账本的初始档见
     //   DeviceManager::kDefaultBrightnessLadder
@@ -239,6 +248,7 @@ void startPostProcessUi(const QString& path);    // 261121 后处理统一 UI �
     void requestClientCalibUiUpdate();                     // 任意线程入口：合并排队 updateClientCalibUi
     void showScanHint(const QString& text);                 // 261205 扫描提示（UI 线程；全黑帧等——红色横幅＋状态栏）
     void syncEditDeletionsToWarehouse(const char* cause);   // 261205 编辑删除落库：三维视图已删位置 → 仓库真删（含日志＋计数刷新）
+    void sealEditsAfterResume(bool deletionsSealed);        // 261206 续采＝此前的删除定案：撤销历史出账＋全集重同步（UI 线程；未定案则保留历史）
     uint64_t m_clientCalibLastTick = 0;      // 上次看到的帧流计数（判帧流是否已停）
     QElapsedTimer m_clientCalibTickAt;       // 计数最近一次变化的时刻
     bool m_clientCalibDoneHandled = false;   // 完成收口只做一次

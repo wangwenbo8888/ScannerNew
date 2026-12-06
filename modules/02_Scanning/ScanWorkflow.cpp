@@ -284,6 +284,15 @@ Result ScanWorkflow::resume() {
     return Result::ok();
 }
 
+// 261206 实时推送显示侧过滤：已删激光位置全集同步给实时链（链未装配/已停＝空操作）
+void ScanWorkflow::setLiveLaserEditExclusions(const std::vector<cv::Point3f>& pts, float tolMm) {
+    if (pipeline_) pipeline_->setLiveEditExclusions(pts, tolMm);
+}
+
+bool ScanWorkflow::lastResumeSealedDeletions() const {
+    return pipeline_ && pipeline_->lastResumeSealedDeletions();
+}
+
 // —— P3 可观测薄转发（渲染加固计划：pipeline_ 会话私有，未装配=0）——
 uint64_t ScanWorkflow::processedFrameCount() const {
     return pipeline_ ? pipeline_->consumedFrames() : 0;
@@ -391,6 +400,10 @@ ScanWorkflow::outputQueue() {
 }
 
 Result ScanWorkflow::stop() {
+    return stop(finalBAEnabled_);
+}
+
+Result ScanWorkflow::stop(bool withFinalBA) {
     if (state_ == WorkflowState::Idle) return Result::ok();
     // 完成回报（P5-T15）只在「活跃会话终止」时恰一次：重复 stop / 停后析构 /
     // Error 态（start 同步失败已由 gate 回滚 S2）不重报——重报=gate 侧非法转换噪声
@@ -400,8 +413,17 @@ Result ScanWorkflow::stop() {
     if (pipeline_) {
         pipeline_->stop();          // 停止顺序归 07：lane 停止在释放槽、consumer 排空
         // —— 02-⑦ 尾批算（Q5 接线 260919）：终局遍＝GBA 全局优化＋重融合。
+        //    261206：走不走由**提交时刻取样**的 withFinalBA 决定，不在此时才读开关
+        //    （⑤重置提交后立即把开关恢复默认——后台线程晚读恒「开」，真机实证
+        //    重置 3s 后 GBA＋激光重放照跑并把 153 万点写回刚清空的仓库）。
         //    必须在 pipeline_.reset() 前（obs 逐帧观测随 pipeline 存活）
-        if (finalBAEnabled_) runFinalBA();
+        if (withFinalBA) {
+            runFinalBA();
+        } else {
+            JMW_LOG_WARN("02-ScanWorkflow",
+                "[ScanWorkflow] 收尾跳过终局遍（提交时刻取样=不走）——⑤重置「不落库」口径："
+                "不做全局优化／激光重放／入仓");
+        }
         pipeline_.reset();          // 会话私有件（stop 后销毁，续扫=全新建）
     }
     state_ = WorkflowState::Completed;
@@ -447,13 +469,48 @@ void ScanWorkflow::runFinalBA() {
         // ::Config.skipBatchSolve 注释；激光会话（B/C/D）保留批算
         sp::GlobalOptimObject::Config goCfg;
         goCfg.skipBatchSolve = (scanMode_ == ScanMode::MarkerOnly);
-        // 261029 D 线激光重放体素与 C 线同参：会话体素档快照（07 五链下限同钳
-        // 0.25——否则重放计数/精度口径与扫描中融合云漂移）
-        {
-            const double vm = ctx_ ? ctx_->voxelDensityMm() : 0.0;
-            goCfg.laserVoxelSizeMm = static_cast<float>(vm >= 0.25 ? vm : 0.25);
+        // 261029 D 线激光重放体素与 C 线同参 → 261206 改取 07 单一事实源
+        // ScanPipeline::effectiveVoxelSizeMm（界面档→生效值）。原自钳「低于 0.25
+        // 用 0.25」与实时链「低于下限用五链默认 0.5」分叉——界面档 0.1mm 时同趟
+        // 重放点数虚高近一倍（真机实证：实时 225 万 → 终版 417 万，飞点过滤
+        // 0.7s→8.9s）
+        const float uiVoxelMm = static_cast<float>(ctx_ ? ctx_->voxelDensityMm() : 0.0);
+        goCfg.laserVoxelSizeMm = sp::ScanPipeline::effectiveVoxelSizeMm(uiVoxelMm);
+        JMW_LOG_INFO("02-ScanWorkflow",
+            "[终局遍] 激光重放体素 {}mm（界面档 {}mm——与实时链同源 ScanPipeline::effectiveVoxelSizeMm）",
+            goCfg.laserVoxelSizeMm, uiVoxelMm);
+        // 261206 激光重放位姿一致性门（config global_ba.* 由 07 ScanPipeline 读入）：修正位姿
+        // 若让同一批原料点的融合格数膨胀超限，放弃优化位姿、沿实时位姿重放
+        if (pipeline_) {
+            goCfg.laserPoseVoxelGate = pipeline_->laserPoseVoxelGate();
+            goCfg.laserPoseVoxelInflateMax = pipeline_->laserPoseVoxelInflateMax();
         }
         sp::GlobalOptimObject go(goCfg);
+        // 261206 激光编辑排除（按来源帧）：被删融合点所在体素格里的原料点不参与重放——
+        // 原先只有下方「终版云按位置 0.5mm 剔除」一道，追不上全局优化的位姿修正
+        //（趟 3：被删 28.5 万点只拦住 4.5 万）。重放体素与实时链同源（上面 effectiveVoxelSizeMm）
+        // ——排除按实时体素格判，栅格必须一致
+        // 261206 激光编辑排除（按来源帧）改走「删除账」，两本账合并（逐格取最大水位）：
+        //   · 已定案的（续采时——07 在 M 启采时把已删点从融合算子真正移除）带帧水位，只对
+        //     定案之前的帧生效：不动扫描仪重扫出来的点是新的，留在终版里；
+        //   · 未定案的（关闭会话时仍有效的撤销历史）对全部帧生效（原口径）。
+        // 原「终版云按位置 0.5mm 剔除」第二道随之撤掉：它分不清新旧点，会把定案后重扫
+        // 出来的点一并剔掉（见下方入仓段）
+        sp::LaserEditLedger editLedger =
+            pipeline_ ? pipeline_->sealedLaserEditLedger() : sp::LaserEditLedger{};
+        // 账本的格键按其建格时的体素（实时链融合算子的实际体素）算——不覆盖成重放体素
+        //（两侧本应同源；不一致时 GlobalOptimObject 告警并按账本体素判格）。
+        // 账本为空而只有未定案的删除时，按重放体素建格（原口径）
+        const size_t sealedGroups = editLedger.groupCount();
+        if (editLedger.empty()) editLedger.voxelSizeMm = static_cast<double>(goCfg.laserVoxelSizeMm);
+        if (!laserEditExclusions_.empty())
+            editLedger.add(laserEditExclusions_, sp::LaserEditLedger::kAllFrames);
+        if (!editLedger.empty()) {
+            go.setLaserEditLedger(editLedger);
+            JMW_LOG_INFO("02-ScanWorkflow",
+                "[终局遍] 激光编辑排除（按来源帧）: 未定案 {} 个位置＋已定案 {} 组（{} 个位置）",
+                laserEditExclusions_.size(), sealedGroups, editLedger.positionCount());
+        }
         sp::PipelineDeps deps;
         deps.sceneFeed = ctx_ ? ctx_->sceneFeed() : nullptr;
         if (!go.configure(deps).success) {
@@ -506,63 +563,16 @@ void ScanWorkflow::runFinalBA() {
         }
         // 终版激光融合云入 06 仓库（260920：优化后顶掉优化前 C 线版）
         if (ctx_ && ctx_->pointCloudBuffer() && !out.laserXyzFinal.empty()) {
-            // 261018 激光编辑排除：GBA 重放不知道软删（重放重排后下标也找不回）
-            // ——按删除位置空间剔除（1mm 体素哈希＋27 邻域查，容差 0.5mm 覆盖
-            // 位姿修正残余位移）；计数/导出随终版云一致变少。out 为 const——
-            // 过滤结果落局部副本再入仓
+            // 261018 激光编辑排除原在此按「删除位置 0.5mm」空间剔除终版云；261206 起改由
+            // GlobalOptimObject 按来源帧的「删除账」在重放时排除（见上方装配段）——按位置
+            // 剔除分不清新旧点，会把续采定案后重扫出来的点一并剔掉。out 为 const——过滤
+            // 结果（飞点过滤）落局部副本再入仓
             std::vector<float> finalLaser = out.laserXyzFinal;
-            if (!laserEditExclusions_.empty()) {
-                constexpr float kCell = 1.0f;             // 哈希格边长 mm
-                constexpr float kTol2 = 0.5f * 0.5f;      // 命中容差平方
-                const auto hCoord = [](float v) -> int32_t {
-                    return static_cast<int32_t>(std::floor(v / 1.0f));
-                };
-                const auto keyOf = [&hCoord](float x, float y, float z) -> int64_t {
-                    return (static_cast<int64_t>(hCoord(x) & 0x1FFFFF) << 42) |
-                           (static_cast<int64_t>(hCoord(y) & 0x1FFFFF) << 21) |
-                           static_cast<int64_t>(hCoord(z) & 0x1FFFFF);
-                };
-                std::unordered_map<int64_t, std::vector<cv::Point3f>> grid;
-                grid.reserve(laserEditExclusions_.size() * 2);
-                for (const auto& p : laserEditExclusions_)
-                    grid[keyOf(p.x, p.y, p.z)].push_back(p);
-                std::vector<float> kept;
-                kept.reserve(finalLaser.size());
-                size_t removed = 0;
-                for (size_t i = 0; i + 2 < finalLaser.size(); i += 3) {
-                    const float x = finalLaser[i], y = finalLaser[i + 1],
-                                z = finalLaser[i + 2];
-                    bool hit = false;
-                    const int32_t cx = hCoord(x), cy = hCoord(y), cz = hCoord(z);
-                    for (int32_t dx = -1; dx <= 1 && !hit; ++dx)
-                        for (int32_t dy = -1; dy <= 1 && !hit; ++dy)
-                            for (int32_t dz = -1; dz <= 1 && !hit; ++dz) {
-                                const int64_t k = (static_cast<int64_t>((cx + dx) & 0x1FFFFF) << 42) |
-                                                  (static_cast<int64_t>((cy + dy) & 0x1FFFFF) << 21) |
-                                                  static_cast<int64_t>((cz + dz) & 0x1FFFFF);
-                                const auto it = grid.find(k);
-                                if (it == grid.end()) continue;
-                                for (const auto& p : it->second) {
-                                    const float ddx = p.x - x, ddy = p.y - y, ddz = p.z - z;
-                                    if (ddx * ddx + ddy * ddy + ddz * ddz <= kTol2) {
-                                        hit = true;
-                                        break;
-                                    }
-                                }
-                            }
-                    if (hit) {
-                        ++removed;
-                    } else {
-                        kept.push_back(x);
-                        kept.push_back(y);
-                        kept.push_back(z);
-                    }
-                }
-                JMW_LOG_WARN("02-ScanWorkflow",
-                    "[终局遍] 激光编辑排除: 排除集 {} 点 → 终版剔除 {} 点（容差 0.5mm）",
-                    laserEditExclusions_.size(), removed);
-                finalLaser = std::move(kept);
-            }
+            // 261206 视线法线随终版云（人工「带上法线」）：与点逐点对齐，随下面的编辑排除／
+            // 飞点过滤同步剔除，入仓后经 setSessionCloudNormals 交仓库——关闭会话后的显示
+            // 走扫描中同一条着色路径。与点数不齐＝弃用（防错位）
+            std::vector<float> finalNrm = out.laserNrmFinal;
+            if (finalNrm.size() != finalLaser.size()) finalNrm.clear();
             // —— 261030 飞点过滤（终版入仓前）：半径邻域统计——真表面点在
             // 5mm 半径内有邻域支撑（体素云密度 ~15 点/cm²），错配飞点随机
             // 落点孤立无邻。溯源实证：飞点 91% ＝帧内 2-5% 错配长尾（8.4%
@@ -591,6 +601,7 @@ void ScanWorkflow::runFinalBA() {
                             .push_back(static_cast<uint32_t>(i));
                     std::vector<float> kept2;
                     kept2.reserve(finalLaser.size());
+                    std::vector<float> keptN2;             // 261206 与 kept2 同步保留的法线
                     size_t dropped = 0;
                     for (size_t i = 0; i < n; ++i) {
                         const float x = finalLaser[i * 3], y = finalLaser[i * 3 + 1],
@@ -620,6 +631,11 @@ void ScanWorkflow::runFinalBA() {
                                 }
                         if (nb >= kMinNb) {
                             kept2.push_back(x); kept2.push_back(y); kept2.push_back(z);
+                            if (!finalNrm.empty()) {
+                                keptN2.push_back(finalNrm[i * 3]);
+                                keptN2.push_back(finalNrm[i * 3 + 1]);
+                                keptN2.push_back(finalNrm[i * 3 + 2]);
+                            }
                         } else {
                             ++dropped;
                         }
@@ -632,11 +648,27 @@ void ScanWorkflow::runFinalBA() {
                         n, n - dropped, dropped,
                         100.0 * dropped / n, kMinNb, el);
                     finalLaser = std::move(kept2);
+                    if (!finalNrm.empty()) finalNrm = std::move(keptN2);
                 }
             }
             ctx_->pointCloudBuffer()->pushSessionCloud(finalLaser);
             JMW_LOG_INFO("02-ScanWorkflow",
                 "[终局遍] 激光终版入仓: {} 点（替换 C 线中间版）", finalLaser.size() / 3);
+            // 261206 视线法线入仓（仓库会话法线通道）：关闭会话后的显示走扫描中同一条着色
+            // 路径。入仓时仓库按「已删位置记忆」滤过的点会让法线错位——02 侧同一容差的
+            // 编辑排除已先行剔除，正常对齐；不齐则不设（显示不带着色，不崩不错位）
+            if (!finalNrm.empty() && finalNrm.size() == finalLaser.size()) {
+                ctx_->pointCloudBuffer()->setSessionCloudNormals(finalNrm);
+                JMW_LOG_INFO("02-ScanWorkflow",
+                    "[终局遍] 终版激光视线法线入仓: {} 点（关闭会话后的显示带着色）",
+                    finalNrm.size() / 3);
+            } else if (out.laserNrmFinal.empty()) {
+                JMW_LOG_INFO("02-ScanWorkflow", "[终局遍] 终版激光无法线（重放未提供）——显示不带着色");
+            } else {
+                JMW_LOG_WARN("02-ScanWorkflow",
+                    "[终局遍] 终版激光法线数 {} 与点数×3 {} 不齐——不设（显示不带着色）",
+                    finalNrm.size(), finalLaser.size());
+            }
         }
         // —— L4 产物仓库持久化（260920：优化后位姿＋GBA 标志点＋会话元信息
         //    落盘——隔天离线重优化/后处理重跑可用；仓目录=exe 旁 artifacts/）

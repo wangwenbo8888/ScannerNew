@@ -7,6 +7,7 @@
 //   激光缓存降级=不重放（Degraded 近似）；取消=检查点安全退出。
 // ============================================================================
 #include "pipelines/globaloptim/GlobalOptimObject.h"
+#include "pipelines/globaloptim/marker_live_summary.h"   // 被拒绝的优化位姿下标志点按 id 汇总
 #include <cuda_runtime.h>   // cudaMemcpy（终版激光 host 下载）
 
 #include <algorithm>
@@ -14,6 +15,7 @@
 #include <cstdlib>
 #include <exception>
 #include <limits>
+#include <numeric>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -40,6 +42,11 @@ constexpr int32_t kEvtDone = 1606;           // D 完成（Normal/Degraded 按 o
 constexpr int32_t kEvtRepoWriteFail = 1607;  // 点云入库失败（Fault）
 constexpr int32_t kEvtLaserNoReplay = 1608;  // 激光缓存降级：未重放（Degraded 近似）
 constexpr int32_t kEvtLaserReplayFail = 1609; // 激光重放融合部分帧失败（Degraded，每 run 一次）
+// 261206 GBA 劣解拒绝（Degraded；位姿修正量超限或激光重放位姿一致性门不过，守门回退：
+// 沿用实时位姿重融合/重放）。码取 1611：1610 已被 10 FaultHandler 留作「看门狗 lane 卡死」
+// 诊断件——FaultOccurred 不分级别不分源，param2==1610 即当场抓全线程栈转储（lane1610）；
+// 劣解拒绝若用 1610，每次守门回退都会白落一个转储
+constexpr int32_t kEvtGbaRejected = 1611;
 
 cv::Matx33d matxFromArr9(const double* a) {
     return cv::Matx33d(a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7], a[8]);
@@ -83,11 +90,16 @@ public:
                          const_cast<float*>(xyz.data()));   // 视图（upload 只读）
             cv::cuda::GpuMat dev;
             dev.upload(host);                               // host→device（默认流同步）
+            // 261206 视线法线：记下融合前的融合点数——本帧新增的融合点（体素格内首个
+            // 原料点）追加在 [before, after) 段，其采集光心即本帧位姿的 t（同步 Execute
+            // 返回后计数已是最新值）
+            const size_t before = fuse_.GetDeviceContext().fusedPointCount;
             auto r = fuse_.Execute(dev, matxFromArr9(R), vec3FromArr3(T));
             if (!r.success) {
                 JMW_LOG_WARN("07-GlobalOptim", "[GlobalOptim] 激光重放融合失败: {}", r.message);
                 return false;
             }
+            appendSegmentNormals_(before, T);
             return true;
         } catch (const std::exception& e) {
             JMW_LOG_WARN("07-GlobalOptim", "[GlobalOptim] 激光重放上传/融合异常: {}", e.what());
@@ -117,8 +129,45 @@ public:
         return host;
     }
 
+    // 261206 视线法线 host 下载（与 downloadFusedXyz 逐点对齐）
+    std::vector<float> downloadFusedNormal() const override { return nrm_; }
+
 private:
+    // 261206 视线法线（人工「带上法线」；定义同扫描中 FiveChainAdapter::laserNormalsCacheUpdate）：
+    // 融合点＝体素格内落进来的首个原料点，其光心即创建它的那一帧位姿的 t——法线＝
+    // normalize(p − t)。每帧融合后把新增段 [from, 当前融合点数) 下载到 host 逐点算，
+    // 追加顺序＝融合点序（与 downloadFusedXyz 对齐）
+    void appendSegmentNormals_(size_t from, const double T[3]) {
+        const auto ctx = fuse_.GetDeviceContext();
+        if (ctx.fusedPointCount <= from) return;            // 本帧零新增
+        const size_t n = ctx.fusedPointCount - from;
+        std::vector<float> seg(n * 3, 0.0f);
+        if (!ctx.d_fusedXyz ||
+            cudaMemcpy(seg.data(), ctx.d_fusedXyz + from * 3, seg.size() * sizeof(float),
+                       cudaMemcpyDeviceToHost) != cudaSuccess) {
+            JMW_LOG_WARN("07-GlobalOptim",
+                "[GlobalOptim] 激光重放新增段下载失败 {} 点——本段法线按未知 (0,0,0) 补齐"
+                "（显示端不着色）", n);
+            seg.assign(n * 3, 0.0f);
+        }
+        nrm_.reserve(nrm_.size() + n * 3);
+        for (size_t i = 0; i < n; ++i) {
+            const double dx = static_cast<double>(seg[3 * i]) - T[0];
+            const double dy = static_cast<double>(seg[3 * i + 1]) - T[1];
+            const double dz = static_cast<double>(seg[3 * i + 2]) - T[2];
+            const double len = std::sqrt(dx * dx + dy * dy + dz * dz);
+            if (len > 1e-9) {
+                nrm_.push_back(static_cast<float>(dx / len));
+                nrm_.push_back(static_cast<float>(dy / len));
+                nrm_.push_back(static_cast<float>(dz / len));
+            } else {
+                nrm_.push_back(0.0f); nrm_.push_back(0.0f); nrm_.push_back(0.0f);
+            }
+        }
+    }
+
     calib::LaserCloudFuseCuda fuse_;
+    std::vector<float> nrm_;   // 视线法线（交错 nx,ny,nz；序＝融合点序）
 };
 #endif
 
@@ -158,14 +207,7 @@ void GlobalOptimObject::attachTestLaserFuseFactory(LaserReplayFuseFactory f) {
 #endif
 
 calib::GlobalBAParams GlobalOptimObject::gbaParams() const {
-    calib::GlobalBAParams p;        // 09 默认（软先验 σ 默认亦 09 默认 0.001）
-    p.maxIterations = cfg_.maxIterations;
-    p.tolerance = cfg_.tolerance;
-    p.enablePoseGraphPreopt = cfg_.enablePoseGraphPreopt;
-    p.useSoftPrior = cfg_.useSoftPrior;
-    p.defaultPriorSigma = cfg_.defaultPriorSigma;
-    p.sigmaObserved = cfg_.sigmaObserved;
-    p.maxSolveSecondsPerPhase = cfg_.maxSolveSecondsPerPhase;   // 261004 加固透传
+    calib::GlobalBAParams p = baParamsOf(cfg_);   // 261206：公共映射（含 PGO 预优化口径）
     // 261103 坏帧剔除 3→2（env JMW_FC_MINPT 可调回 3）：白板 26 真点实测丢
     // 3——晚生 id 的观测集中在弱帧（<3 点被整帧剔除＝51/399 帧），帧被剔→
     // 观测全灭→点被丢。2 点帧＋位姿软先验＝可解（先验正则化）；防劣解＝
@@ -176,6 +218,43 @@ calib::GlobalBAParams GlobalOptimObject::gbaParams() const {
         p.minPointsPerFrame = minPt;
     }
     return p;
+}
+
+calib::GlobalBAParams GlobalOptimObject::baParamsOf(const Config& cfg) {
+    calib::GlobalBAParams p;        // 09 默认（软先验 σ 默认亦 09 默认 0.001）
+    p.maxIterations = cfg.maxIterations;
+    p.tolerance = cfg.tolerance;
+    p.enablePoseGraphPreopt = cfg.enablePoseGraphPreopt;
+    p.useSoftPrior = cfg.useSoftPrior;
+    p.defaultPriorSigma = cfg.defaultPriorSigma;
+    p.sigmaObserved = cfg.sigmaObserved;
+    p.maxSolveSecondsPerPhase = cfg.maxSolveSecondsPerPhase;   // 261004 加固透传
+    // 261206 PGO 预优化口径（真机趟 3：PGO 39.7 万边超时未收敛、白等 107s，半成品位姿
+    // 被当作批量优化起点）：未收敛＝回退预优化初值；边数超限直接跳过预优化
+    p.pgoRequireConvergence = cfg.pgoRequireConvergence;
+    p.pgoMaxEdges = cfg.pgoMaxEdges;
+    if (const char* e = std::getenv("JMW_FC_GB_PGO_CONV"))
+        p.pgoRequireConvergence = std::atoi(e) != 0;
+    if (const char* e = std::getenv("JMW_FC_GB_PGO_EDGES"))
+        p.pgoMaxEdges = std::max(0, std::atoi(e));
+    return p;
+}
+
+GbaPoseGateConfig GlobalOptimObject::gateConfigOf(const Config& cfg) {
+    GbaPoseGateConfig g = cfg.poseGate;
+    if (const char* e = std::getenv("JMW_FC_GB_GATE_ROT")) g.maxRotDeg = std::atof(e);
+    if (const char* e = std::getenv("JMW_FC_GB_GATE_TRANS")) g.maxTransMm = std::atof(e);
+    if (const char* e = std::getenv("JMW_FC_GB_GATE_FRAC")) g.maxExceedFrac = std::atof(e);
+    return g;
+}
+
+LaserPoseVoxelGateConfig GlobalOptimObject::laserVoxelGateConfigOf(const Config& cfg) {
+    LaserPoseVoxelGateConfig g;
+    g.enabled = cfg.laserPoseVoxelGate;
+    g.maxInflate = cfg.laserPoseVoxelInflateMax;
+    if (const char* e = std::getenv("JMW_FC_GB_LVOX")) g.enabled = std::atoi(e) != 0;
+    if (const char* e = std::getenv("JMW_FC_GB_LVOX_MAX")) g.maxInflate = std::atof(e);
+    return g;
 }
 
 const GlobalOptimOutput& GlobalOptimObject::output() const { return out_; }
@@ -308,6 +387,17 @@ Scanner::Result GlobalOptimObject::runLocked(FrameObsAccumulator& obsAcc,
         gba.success = false;
         gba.message = "GBA 未知异常";
     }
+    // 261206 诊断留痕：原始解（多项式建模前）的位姿修正量。观测点少的帧在优化里约束不足，
+    // 原始解里常有跑偏的，由下方「位姿修正多项式建模」的鲁棒拟合剔除——这里只记录，
+    // 不作判定（判定的对象是最终用于重融合/重放的位姿，见建模之后的验收门）
+    if (gba.success) {
+        const GbaPoseGateConfig gc = gateConfigOf(cfg_);
+        const GbaPoseGateReport raw = gbaPoseGate(gba.optimizedPoses, snap.obs, gc);
+        JMW_LOG_INFO("07-GlobalOptim",
+            "[GlobalOptim] 原始解位姿修正量（多项式建模前）: 有解帧={} 超限帧={}（占 {:.1f}%）｜"
+            "最大旋转 {:.2f}°｜最大平移 {:.2f}mm",
+            raw.solved, raw.exceed, 100.0 * raw.exceedFrac, raw.maxRotDeg, raw.maxTransMm);
+    }
     out_.gbaSuccess = gba.success;
     out_.gbaMessage = gba.success ? std::string() : gba.message;
     out_.gbaStats = gba.statistics;
@@ -327,6 +417,13 @@ Scanner::Result GlobalOptimObject::runLocked(FrameObsAccumulator& obsAcc,
             sink_->report(Scanner::QualityFlag::Fault, kEvtGbaFail,
                           "GBA 失败: " + gba.message + " —— 沿初值位姿重融合兜底");
     }
+    // 261206 PGO 过程留痕（09 统计透传）：是否求解/收敛/弃用/跳过＋迭代数与边数
+    if (gba.statistics.pgoEdges > 0 || gba.statistics.pgoSkipped)
+        JMW_LOG_INFO("07-GlobalOptim",
+            "[GlobalOptim] PGO 预优化: 边={} 迭代={} 收敛={} 弃用={} 跳过={}（pgoRequireConvergence={} pgoMaxEdges={}）",
+            gba.statistics.pgoEdges, gba.statistics.pgoIterations,
+            gba.statistics.pgoConverged ? 1 : 0, gba.statistics.pgoReverted ? 1 : 0,
+            gba.statistics.pgoSkipped ? 1 : 0, cfg_.pgoRequireConvergence, cfg_.pgoMaxEdges);
 
     // —— 取消检查点（GBA 后）：安全退出（解冻恢复、不重融合/不推送/不入库）——
     if (cancel.cancelled()) {
@@ -609,14 +706,153 @@ Scanner::Result GlobalOptimObject::runLocked(FrameObsAccumulator& obsAcc,
         }
     }
 
+    // —— 261206 位姿修正量验收门：判定对象＝**最终**用于重融合/重放的位姿（建模之后）。
+    // 实时位姿每次重定位都对齐标志点地图，全局优化只应做小修正；最终修正量离谱＝劣解
+    // ——放弃优化位姿与优化标志点，位姿回到初值，下方步骤 4a/4b 即沿「GBA 失败」同一条
+    // 兜底路径（激光按实时位姿重放；标志点按 id 汇总，见步骤 4a）。质量 Degraded、事件 1611
+    //（守门回退不是系统故障，不报 Fault）。maxExceedFrac<0＝关闭
+    // 放弃优化位姿的统一回退（下面两道验收门共用）：位姿回到初值，步骤 4a/4b 即沿
+    //「GBA 失败」同一条兜底路径（激光按实时位姿重放）
+    bool posesRejected = false;      // 261206：本次 run 是否发生过验收门拒绝（步骤 4a 分流）
+    auto rejectPoses = [&](const std::string& why) {
+        posesRejected = true;
+        gba.success = false;
+        gba.message = why;
+        out_.gbaSuccess = false;
+        out_.gbaMessage = gba.message;
+        out_.gbaMarkers.clear();
+        for (size_t i = 0; i < snap.obs.size(); ++i) {
+            for (int k = 0; k < 9; ++k) out_.poses[i].R[k] = snap.obs[i].R_init[k];
+            for (int k = 0; k < 3; ++k) out_.poses[i].t[k] = snap.obs[i].t_init[k];
+        }
+        JMW_LOG_WARN("07-GlobalOptim",
+            "[GlobalOptim] {} —— 放弃优化位姿，沿用实时位姿重融合/重放", gba.message);
+        quality = Scanner::QualityFlag::Degraded;
+        if (sink_)
+            sink_->report(Scanner::QualityFlag::Degraded, kEvtGbaRejected,
+                          "GBA 劣解拒绝: " + gba.message + " —— 沿用实时位姿重融合/重放");
+    };
+    if (gba.success) {
+        const GbaPoseGateConfig gc = gateConfigOf(cfg_);
+        const GbaPoseGateReport gate = gbaPoseGatePoses(out_.poses, snap.obs, gc);
+        JMW_LOG_INFO("07-GlobalOptim",
+            "[GlobalOptim] 位姿修正量验收门（最终位姿）: 有解帧={} 超限帧={}（占 {:.1f}%，"
+            "上限 {:.0f}%）｜最大旋转 {:.2f}°（上限 {}）｜最大平移 {:.2f}mm（上限 {}）",
+            gate.solved, gate.exceed, 100.0 * gate.exceedFrac, 100.0 * gc.maxExceedFrac,
+            gate.maxRotDeg, gc.maxRotDeg, gate.maxTransMm, gc.maxTransMm);
+        if (gate.reject) {
+            rejectPoses("GBA 劣解拒绝：位姿修正量超限（超限帧占 "
+                        + std::to_string(static_cast<long>(100.0 * gate.exceedFrac + 0.5))
+                        + "%，最大旋转 "
+                        + std::to_string(static_cast<long>(gate.maxRotDeg + 0.5))
+                        + "°，最大平移 "
+                        + std::to_string(static_cast<long>(gate.maxTransMm + 0.5)) + "mm）");
+        }
+    }
+
+    // —— 261206 激光重放位姿一致性门（体素膨胀；人工「可以，按建议」）。真机趟 4：同一批
+    // 780 万原料点按实时位姿融合 186 万点、按优化位姿 392 万点（+111%）——修正位姿每 10 帧
+    // 变化 0.4~1.2mm，同一表面上的点被摊进两倍多的体素格＝「全局优化后蹦出来很多点、位置
+    // 也不对」；上面的幅度门（10°/50mm）拦不住（最大 7.45°/34.7mm）。这里直接量「修正位姿
+    // vs 实时位姿下、同一批参与重放的原料点占据的体素格数」：正确的修正只会让点更重合
+    //（格数不变或变少），帧间不自洽的修正才让格数膨胀。超过上限＝位姿修正不可信，放弃
+    // 优化位姿（与上面同一条回退路径：激光按实时位姿重放＝扫描中看到的点云，法线照常）
+    if (gba.success) {
+        const LaserPoseVoxelGateConfig lc = laserVoxelGateConfigOf(cfg_);
+        if (lc.enabled) {
+            std::vector<LaserVoxelFrame> frames;
+            for (size_t i = 0; i < snap.obs.size(); ++i) {
+                const FrameObs& fo = snap.obs[i];
+                if (fo.laserCacheSlot == FrameObs::kNoLaserSlot || fo.laserFuse == 0) continue;
+                if (fo.laserCacheSlot >= snap.laserFrames.size()) continue;
+                LaserVoxelFrame f;
+                for (int k = 0; k < 9; ++k) {
+                    f.R0[k] = fo.R_init[k];
+                    f.R1[k] = out_.poses[i].R[k];
+                }
+                for (int k = 0; k < 3; ++k) {
+                    f.t0[k] = fo.t_init[k];
+                    f.t1[k] = out_.poses[i].t[k];
+                }
+                f.xyz = &snap.laserFrames[fo.laserCacheSlot];
+                frames.push_back(f);
+            }
+            const LaserPoseVoxelGateReport vg =
+                laserPoseVoxelGate(frames, cfg_.laserVoxelSizeMm, lc);
+            if (vg.inflation.frames > 0) {
+                if (vg.inflation.valid)
+                    JMW_LOG_INFO("07-GlobalOptim",
+                        "[GlobalOptim] 激光重放位姿一致性（体素膨胀）: 帧={} 原料点={}｜融合格数 "
+                        "实时位姿={} 修正位姿={}（膨胀 {:.1f}%，上限 {:.0f}%）",
+                        vg.inflation.frames, vg.inflation.points, vg.inflation.voxLive,
+                        vg.inflation.voxOpt, 100.0 * (vg.inflation.ratio - 1.0),
+                        100.0 * lc.maxInflate);
+                else
+                    JMW_LOG_INFO("07-GlobalOptim",
+                        "[GlobalOptim] 激光重放位姿一致性（体素膨胀）: 帧={} 原料点={} 少于 {}"
+                        "——不判定",
+                        vg.inflation.frames, vg.inflation.points, lc.minPoints);
+            }
+            if (vg.reject) {
+                rejectPoses("GBA 劣解拒绝：位姿修正在帧间不自洽（同一批激光原料点的融合格数"
+                            "膨胀 "
+                            + std::to_string(
+                                  static_cast<long>(100.0 * (vg.inflation.ratio - 1.0) + 0.5))
+                            + "%）");
+            }
+        }
+    }
+
     // —— 步骤 4a：marker 终版云——GBA 成功直接采用 BA 最优解（261017：原一律体素
     // 重放——重放无 id 概念，同一标志点逐帧观测散布跨体素边界即分裂＋链断观测
     // （globalId<0）入云，真机 30 真实点重放出 52；optimizedMarkers 是逐 globalId
     // 的 BA 最优位置，直接就是答案）。仅 GBA 失败（或解空）兜底走 5mm 体素重放
-    // （沿初值位姿，与 C 线同参）
-    if (cb) cb(50, gba.success ? "marker BA 最优解" : "marker 重融合兜底");
+    // （沿初值位姿，与 C 线同参）。
+    // 261206 验收门拒绝的位姿不走 5mm 重放，改按 id 汇总（见 marker_live_summary.h）：
+    // 重放会把配准失败帧的匿名观测（globalId<0、位姿过期）一并摊进云——真机趟 4 得
+    // 378 点、趟 3 得 940 点，而真标志点只有 20 个；这份云经「末次快照落库」成为下一
+    // 会话的续扫基准，净化后超过 150 点即被判「脏账、零种子起步」——补片接不上
+    if (cb) cb(50, posesRejected ? "marker 实时位姿逐 id 汇总"
+                                 : gba.success ? "marker BA 最优解" : "marker 重融合兜底");
     size_t markerFuseFails = 0;
-    if (gba.success && !out_.gbaMarkers.empty()) {
+    if (posesRejected) {
+        const auto live = summarizeMarkersWithLivePoses(snap.obs);
+        out_.markerCloud.clear();
+        out_.markerCloud.reserve(live.size());
+        for (const auto& m : live) {
+            calib::MarkerCloudPoint p;
+            p.x = static_cast<float>(m.X[0]);
+            p.y = static_cast<float>(m.X[1]);
+            p.z = static_cast<float>(m.X[2]);
+            out_.markerCloud.push_back(p);
+        }
+        size_t anonObs = 0;
+        for (const auto& fo : snap.obs)
+            for (const auto& mo : fo.markerObs)
+                if (mo.globalId < 0) ++anonObs;
+        double spreadP50 = 0.0, spreadMax = 0.0;
+        {
+            std::vector<double> sp;
+            sp.reserve(live.size());
+            for (const auto& m : live) sp.push_back(m.spreadMm);
+            if (!sp.empty()) {
+                std::sort(sp.begin(), sp.end());
+                spreadP50 = sp[sp.size() / 2];
+                spreadMax = sp.back();
+            }
+        }
+        JMW_LOG_INFO("07-GlobalOptim",
+            "[GlobalOptim] marker 终版云=实时位姿逐 id 汇总 {} 点（观测 {} 条；观测到中位点距离 "
+            "中位 {:.3f}mm 最大 {:.3f}mm；链断匿名观测 {} 条不入）——验收门拒绝后的兜底，"
+            "与终版激光同在实时位姿系",
+            live.size(),
+            std::accumulate(live.begin(), live.end(), size_t{0},
+                            [](size_t s, const LiveMarkerPoint& m) { return s + m.obsCount; }),
+            spreadP50, spreadMax, anonObs);
+        if (live.empty())
+            JMW_LOG_WARN("07-GlobalOptim",
+                "[GlobalOptim] 验收门拒绝且无带编号的标志点观测——终版标志点云为空");
+    } else if (gba.success && !out_.gbaMarkers.empty()) {
         // 按共视数降序拷贝：链断重锚的重复 id 中观测多者（id 可信）先入列——
         // 后续近距合并保留先到者，即保留可信 id 的 BA 位置
         auto byCovis = out_.gbaMarkers;
@@ -817,6 +1053,28 @@ Scanner::Result GlobalOptimObject::runLocked(FrameObsAccumulator& obsAcc,
                         dzSm[i] = dzSm[static_cast<size_t>(R)];
                 }
             }
+            // 261206 激光编辑排除（按来源帧）：被删融合点所在体素格里的原料点不参与重放
+            //（按实时位姿判格——用户删除时它所在的位置；详见 laser_edit_exclusion.h）。
+            // 261206 续：改走「删除账」——续采时已定案的删除带帧水位，只对定案之前的帧
+            // 排除（定案之后重扫进同一格的点是新的）；未定案的删除对全部帧生效
+            LaserEditLedger editLedger;
+            if (hasLaserEditLedger_) {
+                // 账本的格键是按它自己的体素算的——查表必须用同一口径（覆盖成重放体素会
+                // 让格键对不上、一格也排不掉）；与重放体素不一致只告警
+                editLedger = laserEditLedger_;
+                if (std::fabs(editLedger.voxelSizeMm - static_cast<double>(cfg_.laserVoxelSizeMm))
+                    > 1e-9)
+                    JMW_LOG_WARN("07-GlobalOptim",
+                        "[GlobalOptim] 删除账体素 {}mm ≠ 重放体素 {}mm——排除按账本体素判格",
+                        editLedger.voxelSizeMm, static_cast<double>(cfg_.laserVoxelSizeMm));
+            } else {
+                editLedger.voxelSizeMm = static_cast<double>(cfg_.laserVoxelSizeMm);
+            }
+            editLedger.add(laserEditExclusions_, LaserEditLedger::kAllFrames);
+            const bool hasEditExcl = !editLedger.empty();
+            const size_t editPosCount = laserEditExclusions_.size();
+            size_t editDroppedPts = 0, editDroppedFrames = 0, editEmptyFrames = 0;
+            std::vector<float> keptXyz;
             for (size_t i = 0; i < snap.obs.size(); ++i) {
                 if (cancel.cancelled()) break;     // 帧间检查点
                 if (cb && (i % 64) == 0)           // 261017 逐段进度（70→84%）
@@ -851,9 +1109,25 @@ Scanner::Result GlobalOptimObject::runLocked(FrameObsAccumulator& obsAcc,
                     }
                 }
                 // 帧级兜异常（同 marker 重放口径——260927：异常帧计失败降级，不炸终局遍）
+                const std::vector<float>* xyzIn = &snap.laserFrames[slot];
+                if (hasEditExcl) {
+                    const size_t before = xyzIn->size() / 3;
+                    keptXyz.clear();
+                    const size_t kept = editLedger.filter(*xyzIn, snap.obs[i].R_init,
+                                                          snap.obs[i].t_init,
+                                                          static_cast<uint64_t>(i), keptXyz);
+                    if (kept < before) {
+                        editDroppedPts += before - kept;
+                        ++editDroppedFrames;
+                        if (kept == 0) {
+                            ++editEmptyFrames;
+                            continue;              // 整帧原料都在被删格里：无事可做
+                        }
+                    }
+                    xyzIn = &keptXyz;
+                }
                 try {
-                    if (!replayLaser_->fuse(snap.laserFrames[slot], out_.poses[i].R,
-                                             tUse))
+                    if (!replayLaser_->fuse(*xyzIn, out_.poses[i].R, tUse))
                         ++laserFuseFails;
                 } catch (const std::exception& e) {
                     ++laserFuseFails;
@@ -866,6 +1140,12 @@ Scanner::Result GlobalOptimObject::runLocked(FrameObsAccumulator& obsAcc,
                         "[GlobalOptim] 激光重放融合未知异常（slot={}，计失败续跑）", slot);
                 }
             }
+            if (hasEditExcl)
+                JMW_LOG_WARN("07-GlobalOptim",
+                    "[GlobalOptim] 激光重放按来源排除已删点: 未定案 {} 个位置＋已定案 {} 组（{} 个位置，定案之前/全部帧按位置容差判）→ "
+                    "不参与重放的原料点 {}（涉及 {} 帧，其中整帧 {} 帧）",
+                    editPosCount, editLedger.groupCount(), editLedger.positionCount(),
+                    editDroppedPts, editDroppedFrames, editEmptyFrames);
             if (dzAlign) {
                 JMW_LOG_INFO("07-GlobalOptim",
                     "[GlobalOptim] 激光重放 DUAL-Z 对齐: 对齐={} 丢弃={} 无数据={} "
@@ -886,6 +1166,15 @@ Scanner::Result GlobalOptimObject::runLocked(FrameObsAccumulator& obsAcc,
                 // run 返回后 replayLaser_ 可能随下次 run 重建，host 拷贝长存）
                 if (cb) cb(85, "终版激光下载");
                 out_.laserXyzFinal = replayLaser_->downloadFusedXyz();
+                // 261206 视线法线随终版云下发（人工「带上法线」）；与点数不齐＝弃用不错位
+                out_.laserNrmFinal = replayLaser_->downloadFusedNormal();
+                if (!out_.laserNrmFinal.empty() &&
+                    out_.laserNrmFinal.size() != out_.laserXyzFinal.size()) {
+                    JMW_LOG_WARN("07-GlobalOptim",
+                        "[GlobalOptim] 重放法线数 {} ≠ 终版点数×3 {} —— 弃用（防错位）",
+                        out_.laserNrmFinal.size(), out_.laserXyzFinal.size());
+                    out_.laserNrmFinal.clear();
+                }
             }
             if (laserFuseFails > 0) {
                 // 部分帧融合失败：修正后激光点云可能不全 → Degraded（每 run 上报一次，

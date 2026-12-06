@@ -133,6 +133,14 @@ public:
     void setLaserEditExclusions(std::vector<cv::Point3f> pts) {
         laserEditExclusions_ = std::move(pts);
     }
+    /// 261206 最近一次续采是否做了删除定案（07 转发）——app 据此决定能否把定案过的删除
+    /// 从三维视图撤销历史出账；未定案的必须留着（关闭会话时经 setLaserEditExclusions
+    /// 交给终版排除，否则被删的点会回来）
+    bool lastResumeSealedDeletions() const;
+    /// 261206 实时推送显示侧过滤：已删激光位置全集同步给实时链（07 ScanPipeline →
+    /// FiveChainAdapter）——圈选删除不改融合算子里的点云，M 停采（链保活）后 M 启采续跑
+    /// 期间的推送会把已删点重新画出来；与仓库 syncEditExclusions 同一全集、同一容差
+    void setLiveLaserEditExclusions(const std::vector<cv::Point3f>& pts, float tolMm);
 
     /// 输出队列透传（调试注入口：SimScanSource→真融合链，2026-09-13 模拟调通；
     /// pipeline_ 未装配/已停＝nullptr——调方保证会话期访问，停止链先停注入线程）
@@ -154,12 +162,22 @@ public:
     Result pause() override;
     Result resume() override;
     Result stop() override;
+    /// 261206 竞态根治：收尾是否走终局遍（GBA＋激光重放）由调用方**在提交时刻**
+    /// 取样后按值传入。原 stop() 在流水线停完后才读 finalBAEnabled_——⑤重置
+    ///「置关→提交 finish_scan→立即恢复默认」之后开关已复原，后台收尾线程照跑
+    /// 终局遍并把结果写回刚清空的仓库（真机实证 12-06 08:58：重置 3s 后终版
+    /// 153 万点入仓）。withFinalBA=false＝开关置关同语义（GBA/L4/入仓全跳）
+    ///（参数名不取 runFinalBA——会遮蔽同名成员函数）
+    Result stop(bool withFinalBA);
     WorkflowState getState() const override { return state_.load(); }
     Result setProgressCallback(WorkflowCallback cb) override;
 
     /// 261004：⑤重置 discard 链置 false → stop() 跳过 runFinalBA（GBA/L4/入仓
-    /// 全跳＝「不落库」语义）；armScanSession 时恢复 true（下次会话默认走全链）
+    /// 全跳＝「不落库」语义）；armScanSession 时恢复 true（下次会话默认走全链）。
+    /// 261206：后台收尾须「提交时刻 isFinalBAEnabled() 取样 → stop(bool)」——
+    /// 开关在提交后被恢复默认时，线程里晚读恒得「开」（竞态见 stop(bool) 注释）
     void setFinalBAEnabled(bool on) { finalBAEnabled_ = on; }
+    bool isFinalBAEnabled() const { return finalBAEnabled_; }
 
 private:
     /// 激光温度表装载：06 仓库档表 JSON → 09 LaserPlaneMapTempTable（mapData 格式，

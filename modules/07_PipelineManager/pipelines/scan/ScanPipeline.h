@@ -21,6 +21,7 @@
 #include "core/common/calib_result_types.h"       // calib::LaserPlaneMapTempTable
 #include "pipelines/IPipelineObject.h"
 #include "pipelines/PipelineEventSink.h"
+#include "pipelines/globaloptim/laser_edit_exclusion.h"   // 261206 LaserEditLedger（已定案的删除账）
 #include "pipelines/scan/FrameObsAccumulator.h"
 #include "pipelines/scan/ScanTypes.h"
 #include "sched/FrameResultQueue.h"
@@ -58,6 +59,29 @@ public:
     sched::FrameResultQueue<FrameResult>& outputQueue() { return queue_; }
     /// 逐帧观测累加器（D GBA 读）
     FrameObsAccumulator& obs();
+    /// 261206 五链体素生效值（单一事实源——实时链 start() 与终局遍激光重放
+    /// 02 ScanWorkflow::runFinalBA 同取）：档位 ≥ 下限 kVoxelFloorMm 用档位，否则
+    /// 用五链默认（FiveChainConfig::voxelSizeMm）。此前 02 重放自钳「低于 0.25
+    /// 用 0.25」而实时链落五链默认 0.5——界面档 0.1mm 时同趟重放点数虚高近一倍
+    ///（真机实证 12-06：实时 225 万 → 终版 417 万，飞点过滤 0.7s→8.9s）
+    static constexpr float kVoxelFloorMm = 0.25f;
+    static float effectiveVoxelSizeMm(float configuredMm);
+    /// 261206 全局优化「激光重放位姿一致性门」配置（config global_ba.laserPoseVoxelGate／
+    /// laserPoseVoxelInflateMax，start() 读入；02 装配 GlobalOptimObject 时取用）
+    bool   laserPoseVoxelGate() const { return laserPoseVoxelGate_; }
+    double laserPoseVoxelInflateMax() const { return laserPoseVoxelInflateMax_; }
+    /// 261206 会话内续采（config session_resume.keepChainAlive，start() 读入）：true＝M 停采
+    /// 为链保活暂停、M 启采原链续跑（pause()/resume()）；缺省 false＝原行为（停采即停链）
+    bool resumeKeepAlive() const { return resumeKeepAlive_; }
+    /// 261206 实时推送显示侧过滤：已删激光位置全集同步给实时链（与仓库 syncEditExclusions
+    /// 同源同容差；链未运行＝空操作）
+    void setLiveEditExclusions(const std::vector<cv::Point3f>& deletedPositions, float tolMm);
+    /// 261206 已定案的删除账（续采时定案的删除带帧水位——关闭会话的重放只对此前的帧
+    /// 排除；02 终局遍与未定案的删除合并后交给 GlobalOptimObject）。链未装配＝空账；
+    /// 停链后仍可取（账随适配器存活到会话对象销毁）
+    LaserEditLedger sealedLaserEditLedger() const;
+    /// 261206 最近一次续采是否做了删除定案（见 FiveChainAdapter::lastResumeSealed）
+    bool lastResumeSealedDeletions() const;
     /// 【退役桩】编辑账本访问（05）——五链 v1 无 marker 编辑账本，恒空
     IMarkerFuse* markerFuse() { return nullptr; }
 #ifdef JMW_BUILD_CUDA
@@ -70,9 +94,11 @@ public:
     Scanner::Result start() override;
     void stop() override;
     bool isRunning() const override;
-    /// 【退役桩】五链无暂停语义——转为停止（已融合数据保留；续扫请新会话）
+    /// 261206 会话内续采（config session_resume.keepChainAlive）：开＝链保活暂停，M 键续采
+    /// resume() 原链续跑；关（缺省）＝转为停止（已融合数据保留；续扫请新会话）
     void pause();
-    Scanner::Result resume();                      // 恒失败（无暂停态）
+    /// 261206：暂停态且链保活 → 原链续跑；其余情形恒失败（无暂停态）
+    Scanner::Result resume();
     Scanner::Result recover();                     // 恒失败（原地恢复退役）
     State state() const { return state_.load(); }
 
@@ -104,6 +130,9 @@ private:
     bool fcActive_ = false;
     nlohmann::json fcOpsJson_;                     // 算子参数（config/fivechain_operators.json）
     bool fcOpsLoaded_ = false;
+    bool   laserPoseVoxelGate_ = false;            // 261206 config global_ba.laserPoseVoxelGate（缺省关＝原行为）
+    double laserPoseVoxelInflateMax_ = 0.05;       // 261206 允许的融合格数膨胀率上限
+    bool   resumeKeepAlive_ = false;               // 261206 config session_resume.keepChainAlive（缺省关＝停采即停链）
 
     // —— 运行时观测 ——
     FrameObsAccumulator obs_;    // 激光缓存预算＝cfg.laserCacheBudgetMB（261029 前
