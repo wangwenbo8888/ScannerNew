@@ -133,7 +133,7 @@ struct LaserMarkingSeparationParams {
         if (j.contains("markingEdgeDilateSize"))  p.markingEdgeDilateSize  = j.at("markingEdgeDilateSize").get<int>();
         if (j.contains("kernelShape"))            p.kernelShape            = j.at("kernelShape").get<int>();
         if (j.contains("dumpAllSteps"))           p.dumpAllSteps           = j.at("dumpAllSteps").get<bool>();
-        p.adaptive = AdaptiveThresholdParams::fromJson(j);   // 缺键＝默认（enabled=false）
+        p.adaptive = AdaptiveThresholdParams::fromJson(j);   // 缺键＝默认（261202 起 enabled=true；261206 勘误：原注「enabled=false」是 261201 初版口径）
         p.validate();
         return p;
     }

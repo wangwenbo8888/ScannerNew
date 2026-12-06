@@ -158,7 +158,7 @@ __global__ void adaptiveThresholdKernel(unsigned int* __restrict__ hist, Adaptiv
 //   的 bin；N=0 → 0。只用 0 号 warp：每线程管 8 个 bin（读 8 个计数求和）→ warp 内 shfl 包含前缀和（5 步）→ 命中线程在自己
 //   的 8 个 bin 里顺序找到首个越线者 → warp 内寄存器归约把命中的 bin 号带给 0 号线程（不经共享内存、不需要任何同步）。
 //   全体线程调用（rank ≥ 32 立即返回 0）；返回值只对 rank 0 有意义。全程整数加法、与顺序前缀和逐位同
-//   （原实现：256 线程 Hillis–Steele 16 步 32 次同步 → 本版 0 次同步；261206 核级计时见 lt_ts_report.md §4.4）
+//   （原实现：256 线程 Hillis–Steele 16 步 32 次同步 → 本版 0 次同步；261206 核级计时见 docs/plans/2026-12-06-分块与两尺度阈值-实验记录.md）
 __device__ inline int atPeakOfBins(const unsigned int* __restrict__ sh, int rank, int permille) {
     int hitBin = 256;                                         // 无命中/非 0 号 warp
     if (rank < 32) {
@@ -346,7 +346,7 @@ __global__ void adaptiveCellsTKernel(const int* __restrict__ pk, const int* __re
 
 // ============================================================
 // Kernel: Binary Erode / Dilate with shared memory
-// circle=true 闁哄啫澧庨悰銉╁矗閿濆嫯绀嬬痪鍙ヨ兌濞插繘鏁嶉崸澧勯搹?dy閾忓繘鍩夐ˉ鐩欰LF閾忓繘鏁嶆径娑氱闁告熬绠戦崹顖炲棘閻熸媽鍩?k閼寸牰
+// circle=true 时按圆盘核（dy²+dx²≤KHALF²）；越界像素按「腐蚀补 255／膨胀补 0」填充（见下方 smem 装载的 IS_ERODE ? 255 : 0）
 // ============================================================
 template<int KHALF, bool IS_ERODE>
 __global__ void binaryMorphKernel(
@@ -401,8 +401,8 @@ __global__ void binaryMorphKernel(
 }
 
 // ============================================================
-// Kernel: Fused Dilate + Subtract (top-hat 闁告垵绻戠涵?
-// dst = subtrahend 闁?閸楊晩ilate(src)闁挎稒鐭焥t_dilated闁挎稑鐗嗚ぐ鑼矚閻氬绀嗗銈呮惈閻㈩偅娼忛幘鍐叉瘔 dilate(src)
+// Kernel: Fused Dilate + Subtract（顶帽：从被减数里减去膨胀结果）
+// dst = subtrahend − dilate(src)：被减数为 255 且膨胀结果为 0 处取 255；dst_dilated 可空，非空时输出 dilate(src)
 // ============================================================
 template<int KHALF>
 __global__ void fusedDilateSubtractKernel(
@@ -438,12 +438,12 @@ __global__ void fusedDilateSubtractKernel(
 }
 
 // ============================================================
-// 閵嗘劕鍙忛柧楣冣偓鐔峰娴兼ê瀵?2026-10-16閵嗘垵銇囬弽姝屽帿閾撯偓 prevZero 韫囶偉鐭惧鍕剁窗
-//   Pass A閿涙岸鈧劘顢?prevZero[x]閿涙繆顢戦崘?x 閸欏﹤鍙惧锔挎櫠閺堚偓鏉╂垹娈?0 娴ｅ秶鐤嗛敍鍫氬灊1 閺冪媴绱氶敍?
-//   Pass B閿涙氨娲?閺傚湱鐛ラ崘鍛槨閸嬪繒些鐞?dy 閻ㄥ嫭鎸夐獮铏唽 [x閳姍w, x+hw] 閸?255 閸掋倕鐣?
-//           閴?prevZero[x+hw] < x閳姍w閿涘湦(1)/鐞涘矉绱氶妴鍌濆帿閾撯偓閿涙槐ND閳ユ柡鈧柧绗岄崢鐔尖偓鎰仯
-//           閹殿偅寮跨拠顓濈疅閿涘牆鎯堥悾灞筋樆閿?55閵嗕礁娓鹃惄?dx铏?dy铏忛埉顥歌檹閿涘鈧劒缍呮稉鈧懛娣偓?
-//   婢跺秵娼呮惔?O(N璺疪) 閼辨艾鎮庣拠缁樻禌 O(N璺疪铏? smem 閹殿偀鈧柡鈧?9鑴?9 閻╂ü绮?~17ms 閳?娴滄碍顕犵粔鎺嬧偓?
+// 【速度优化】2026-10-16 两遍法：行内「最近 0／最近非 0」预计算＋区间端点查询（261206 重写：原注释乱码不可逆，按代码重写）
+//   Pass A（prevZeroRowKernel／prevOneRowKernel）：prevZero[x]＝该行 x 处及其左侧最近的 0 的位置（编码＝位置+1，0＝无）；
+//                                               prevOne 同理取最近的非 0。64 位整字快速路径：整字全 0／全非 0 时直接批量写，否则逐字节
+//   Pass B（diskErodePrevZeroKernel／fusedDilateSubPrevOneKernel）：逐 dy 只查区间右端点——
+//           prevZero[yy][x+hw] > x−hw ⇔ 区间 [x−hw, x+hw] 内存在 0（腐蚀：置 0 并结束）
+//           prevOne [yy][x+hw] > x−hw ⇔ 区间内存在非 0（膨胀：命中）；越界行不参与；复杂度 O(N·K²) → O(N·K)，不用共享内存
 // ============================================================
 __global__ void prevZeroRowKernel(
     const uint8_t* __restrict__ src, unsigned short* __restrict__ prevZero,
@@ -461,13 +461,13 @@ __global__ void prevZeroRowKernel(
         for (int i = 0; i < width / 8; ++i) {
             const uint64_t v = row64[i];
             const uint64_t t = ((v & 0x7F7F7F7F7F7F7F7Full) + 0x7F7F7F7F7F7F7F7Full) | v;
-            if (~(t) & 0x8080808080808080ull) {  // 閺堫剛绮嶉崥顐︽祩鐎涙濡垾鏂衡偓鏃堚偓鎰摟閼?
+            if (~(t) & 0x8080808080808080ull) {  // 整字内存在 0 字节 → 逐字节更新 last
                 for (int k = 0; k < 8; ++k) {
                     if (((v >> (8 * k)) & 0xFFull) == 0) last = (unsigned short)(x + 1);
                     out[x] = last;
                     ++x;
                 }
-            } else {                             // 閸?255 缂佸嫧鈧柡鈧梹澹掗柌蹇撴倱閸?
+            } else {  // 整字全非 0：last 不变，直接批量写
                 for (int k = 0; k < 8; ++k) out[x++] = last;
             }
         }
@@ -480,9 +480,9 @@ __global__ void prevZeroRowKernel(
     }
 }
 
-// 閵嗘劙鈧喎瀹虫导妯哄閵嗘唲revOne 鐎电懓浼撻敍姘愁攽閸?x 閸欏﹤鍙惧锔挎櫠閺堚偓鏉?255 娴ｅ秶鐤嗛敍鍫氬灊1 閺冪媴绱氶妴?
-// 濞?[a,b] 閸?255 閴?prevOne[b] 閳?a閳ユ柡鈧棁鍟懗鈧敍鍦閿涘(1)/閸嬪繒些鐞涘苯鍨界€规哎鈧?
-// 閸氭垿鍣洪崠鏍閿? 鐎涙濡?濮濄儻绱欑€硅棄瀹?8 閺佹挳娅庨弮璁圭礆閿涘苯鍙忛梿?8 鐎涙濡紒鍕闁插繐鍟撻敍鍫熷负閼舵粎鈻堥悿蹇撶埗閹緤绱氶妴?
+// 【速度优化】同上，prevOne[x]＝该行 x 处及其左侧最近的非 0 的位置（编码＝位置+1，0＝无）
+// 用途：区间 [a,b] 内存在非 0 ⇔ prevOne[b] > a（fusedDilateSubPrevOneKernel 的端点查询）
+// 64 位整字快速路径：位技巧一次判断整字内是否存在非 0 字节（t 的各字节最高位＝该字节非 0）
 __global__ void prevOneRowKernel(
     const uint8_t* __restrict__ src, unsigned short* __restrict__ prevOne,
     int width, int height)
@@ -499,13 +499,13 @@ __global__ void prevOneRowKernel(
         for (int i = 0; i < width / 8; ++i) {
             const uint64_t v = row64[i];
             const uint64_t t = ((v & 0x7F7F7F7F7F7F7F7Full) + 0x7F7F7F7F7F7F7F7Full) | v;
-            if (t & 0x8080808080808080ull) {   // 閺堫剛绮嶉崥顐︽姜闂嗚泛鐡ч懞鍌椻偓鏂衡偓鏃堚偓鎰摟閼?
+            if (t & 0x8080808080808080ull) {  // 整字内存在非 0 字节 → 逐字节更新 last
                 for (int k = 0; k < 8; ++k) {
                     if (((v >> (8 * k)) & 0xFFull) != 0) last = (unsigned short)(x + 1);
                     out[x] = last;
                     ++x;
                 }
-            } else {                            // 閸忋劑娴傜紒鍕ㄢ偓鏂衡偓鏃€澹掗柌蹇撴倱閸?
+            } else {  // 整字全 0：last 不变，直接批量写
                 for (int k = 0; k < 8; ++k) out[x++] = last;
             }
         }
@@ -518,8 +518,8 @@ __global__ void prevOneRowKernel(
     }
 }
 
-// 閵嗘劙鈧喎瀹虫导妯哄閵嗘垵銇囬弽姝屽暙閼斥偓閿涘鍣哄▔鏇礄fused dilate-subtract 韫囶偉鐭惧鍕剁礆閿涙俺鍟懗鈧紒?prevOne
-// 閸掋倕鐣鹃敍鍫滅瑢闁劗鍋?OR 鐠囶厺绠熼柅鎰秴娑撯偓閼风补鈧柡鈧柨鎯堥悾灞筋樆閿?閵嗕礁娓鹃惄?dx铏?dy铏忛埉顥歌檹閿涘绱遍崙蹇旂《閸氬苯甯弽鎼炩偓?
+// 【速度优化】基于 prevOne 的融合「膨胀＋减法」：替代 fusedDilateSubtractKernel 的共享内存逐邻域扫描——
+//   对每个 dy 只查区间 [x−hw, x+hw] 右端点的 prevOne（区间内是否存在非 0＝OR），命中即停；输出与 fusedDilateSubtractKernel 同
 template<int KHALF>
 __global__ void fusedDilateSubPrevOneKernel(
     const unsigned short* __restrict__ prevOne,
@@ -534,7 +534,7 @@ __global__ void fusedDilateSubPrevOneKernel(
     uint8_t dilated = 0;
     for (int dy = -KHALF; dy <= KHALF && dilated == 0; ++dy) {
         const int yy = y + dy;
-        if (yy < 0 || yy >= height) continue;          // 閻ｅ苯顦婚敍?閿涘牆甯弽绋挎倱鐠囶厺绠熼敍?
+        if (yy < 0 || yy >= height) continue;  // 越界行不参与（界外不提供非 0）
         int hw = circle ? (int)sqrtf((float)(R2 - dy * dy)) : KHALF;
         int a = x - hw, b = x + hw;
         if (a < 0) a = 0;
@@ -558,13 +558,13 @@ __global__ void diskErodePrevZeroKernel(
     constexpr int R2 = KHALF * KHALF;
     for (int dy = -KHALF; dy <= KHALF; ++dy) {
         const int yy = y + dy;
-        if (yy < 0 || yy >= height) continue;          // 閻ｅ苯顦婚敍?55閿涘牆甯弽绋挎倱鐠囶厺绠熼敍?
+        if (yy < 0 || yy >= height) continue;  // 越界行不参与（界外不当作 0，不因出界腐蚀掉边缘）
         int hw = circle ? (int)sqrtf((float)(R2 - dy * dy)) : KHALF;
         int a = x - hw, b = x + hw;
         if (a < 0) a = 0;
         if (b > width - 1) b = width - 1;
         if (a > b) continue;
-        if ((int)prevZero[(size_t)yy * width + b] > a) {   // 濞堥潧鍞撮張?0 閳?閼垫劘娈屾稉?0
+        if ((int)prevZero[(size_t)yy * width + b] > a) {  // 区间 [a,b] 内存在 0（最近 0 的位置 ≥ a）→ 腐蚀输出 0
             dst[(size_t)y * width + x] = 0;
             return;
         }
@@ -912,7 +912,7 @@ static void launchBlockDilateSubDispatch(const uint8_t* s, const uint8_t* sub,
 
 static dim3 gridSz(int w, int h) { return dim3((w+BW-1)/BW, (h+BH-1)/BH); }
 
-// 婢堆勭壋閼垫劘娈?prevZero 韫囶偉鐭惧鍕剁礄kh閳?閿涙矚uf 娑?w*h int32 娑擃叀娴嗛敍宀冪殶閻劍鏌熼幐浣规箒閿?
+// 【速度优化】两遍法腐蚀快速路径：prevZeroRowKernel 行内「最近 0」预计算（uint16，w*h）→ diskErodePrevZeroKernel（核半径 8..31）；261206：全文件检索无调用，保留备查
 static void launchErodeFast(const uint8_t* s, uint8_t* d, int w, int h, int kh,
                             bool circle, cudaStream_t st, unsigned short* prevZeroBuf) {
     {
@@ -1074,7 +1074,7 @@ static void launchFusedDilateSub(const uint8_t* s, const uint8_t* sub,
     }
 }
 
-// 閵嗘劙鈧喎瀹虫导妯哄閵嗘垵銇囬弽?fused dilate-sub 韫囶偉鐭惧鍕埠娑撯偓閸忋儱褰涢敍鍧榟閳溂6,31] 鐠?prevOne閿?
+// 【速度优化】基于 prevOne 的 fused dilate-sub 快速路径：核半径 6..31 走两遍法（行预计算 uint16，w*h），其余回退 fusedDilateSub；261206：全文件检索无调用，保留备查
 static void launchFusedDilateSubFast(const uint8_t* s, const uint8_t* sub,
                                      uint8_t* dst, uint8_t* dstDil,
                                      int w, int h, int ks, bool circle,
@@ -1323,14 +1323,14 @@ void LaserMarkingSeparationCUDA::Impl::executePipeline(
 {
     auto cs = cv::cuda::StreamAccessor::getStream(stream);
     int w = d_inputBuffer.cols, h = d_inputBuffer.rows;
-    const bool circle = (params_.kernelShape == 1);   // 0=閺傜懓鑸?1=閸﹀棗鑸扮壕浣烘磸
-    // 鏉╂ê甯弽?= 閺夆偓閺?2閿涙岸妲婚獮绋跨摠閼?1px 鏉堝湱绱悳顖涚濠曞繗绻橀崙蹇旂《鏉堟挸鍤敍?2 閹媽藟楠?閳?閻?-2px
-    // 閳?閳?闂冨牆鈧壈顕㈡稊?= 閻喎鐤勭€硅棄瀹抽崺?
+    const bool circle = (params_.kernelShape == 1);  // kernelShape：0＝方形核，1＝圆盘核
+    // 还原核（膨胀）尺寸＝杀除核＋2，即半径比腐蚀多 1px：按 kill 尺寸腐蚀后，用大一号的核膨胀回来——
+    // 【尺寸平衡】腐蚀 −r、膨胀 ＋(r+1)：幸存结构比原形每边多 1px；细于 kill 尺寸的结构腐蚀后不剩，膨胀不回来（即被杀掉）
     const int laserRestore  = params_.laserKillSize + 2;
     const int markerRestore = params_.markerKillSize + 2;
 
-    // 濞夘煉绱癳vent_start_ 閻㈣精鐨熼悽銊︽煙閿涘澃eparate/warmup閿涘婀稉濠佺炊閸撳秷顔囪ぐ鏇椻偓鏂衡偓鏃€顒濇径鍕瑝闁插秴缍嶉敍?
-    // 閸氾箑鍨?upload_ms 閻ㄥ嫬灏梻纾嬫崳閻愯娅勬禍搴ｇ矒閻愮櫢绱橦istorical bug閿涙碍娴橀崷銊︻劃闁插秴缍嶉懛?upload_ms 閹帟绀嬮敍?
+    // 计时（recordEvents＝诊断路径，不用图）：event_start_／event_upload_done_ 由调用方在上传前后记录（separate/separateDev），
+    // 本函数只记各步完成事件，末尾在 JMW_SEPTIME 下同步并统一取差；常规路径不记事件、不同步
 
     // ① Fused Gaussian + Threshold
     //    261201 自适应：先在设备端算本帧 T（子采样直方图核 → 分位/公式/平滑核，+2 个图节点，
@@ -1387,7 +1387,6 @@ void LaserMarkingSeparationCUDA::Impl::executePipeline(
     }
     if (recordEvents) cudaEventRecord(event_step1_done_, cs);
 
-    // 閳?閸樿鐨崳顏嗗仯閼垫劘娈?閳?閸忋劑鍣虹紒鎾寸€崶?X閿涘牆鎮囩紒鎾寸€?-1px/鏉堢櫢绱?
     // ② 去小噪点腐蚀 → 全量结构图 X（各结构 -1px/边）——【块内融合核】
     launchBlockMorphDispatch(gp(d_binary), gp(d_structures), w, h,
                              params_.noiseErodeSize, circle, true, cs);
@@ -1403,9 +1402,6 @@ void LaserMarkingSeparationCUDA::Impl::executePipeline(
                                  gp(d_survivor), w, h, laserRestore, circle, cs);
     if (recordEvents) cudaEventRecord(event_step3_done_, cs);
 
-    // 閳?閺夆偓閺嶅洩顔囬悙鐧哥窗閼垫劘娈?閳?閾诲秴鎮嶽閼躲劏鍎夋潻妯哄斧+閸戝繑纭禲 閳?markingRaw閿涘牆銇囬崳顏嗗仯閳妿_discard 瀵喛绱?
-    //    markingRaw = survivor 閳?鏉╂ê甯獮绋跨摠閼板拑绱欓弽鍥唶閻愯顒撮柅蹇氭儰閸忋儻绱辨稉顓炴珨閻愮懓鎮撻崗銉礉
-    //    闂堢姳绗呭〒?ccl 闂堛垻袧闂傛瓕绻冨銈忕礆
     // ④ 杀标记点：腐蚀 → 融合[膨胀还原+减法] → markingRaw（大噪点→d_discard 弃）
     //    markingRaw = survivor − 还原幸存者（标记点死透落入；中噪点同入，
     //    靠下游 ccl 面积闸过滤）——【块内融合核】

@@ -1,7 +1,7 @@
 // exp_threshold_dump.cpp -- 261206 实验·两尺度阈值验证工具（不入 ctest；CMake 目标 exp_threshold_dump，EXCLUDE_FROM_ALL）
 //
 //   用真实 LaserMarkingSeparationCUDA 跑一批灰度帧，导出 激光掩膜 / 标志点掩膜 / 激光原始掩膜（膨胀前）/ 第①步二值图
-//   （PNG，0/255），供离线评估脚本按原型测试同一口径统计指标（%TEMP%\opencode\lt_ts_eval.py，不入库）。
+//   （PNG，0/255），供离线评估脚本按原型测试同一口径统计指标（评估脚本不入库；指标与结论见 docs/plans/2026-12-06-分块与两尺度阈值-实验记录.md）。
 //   每幅图用一个全新算子实例（首帧、无时域状态）——与原型探索脚本（逐帧独立、无 EMA）同口径。
 //
 //   用法：exp_threshold_dump <list.txt> <outDir> [--time N] [key=value ...]
