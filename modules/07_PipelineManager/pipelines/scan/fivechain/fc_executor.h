@@ -45,6 +45,7 @@
 
 #include "fc_probe.h"   // 【probe v2】jmw::probe::ProbeSnapshot/FrameProbe（快照制）
 
+#include "fc_tv_phase.h"   // 261206 T/V 管号相位自纠偏（纯逻辑）
 #include "laser_match_scan_v3_split.h"
 #include "laser_reconstruct_cpu.h"
 
@@ -539,6 +540,13 @@ private:
     //    E 锁页块（融合只吃 xyz 浮点——与分体路径 E 块契约一致）。
     bool fullGpu_ = false;
     std::unique_ptr<calib::LaserMatchScanCudaV3> matchFull_;
+    // 261206 T/V 管号相位自纠偏（fc_tv_phase.h）：08 按交付计数奇偶推管号，滑相后
+    // 整体反掉→拿错温表→激光匹配为 0。整体版臂在 ch2FullGpu_ 内「当前表匹配 0→另一张表
+    // 同帧重试」，连续 3 帧证据即翻转软件相位（tubeFor 对 T/V 互换）。两表齐备且不同才启用。
+    // （261206 实测门槛取 3 不取 5：出点稀少的趟里错表幻影匹配会清零连胜，5 帧时端到端只找回
+    // 87% 有效帧、3 帧 96%；代价是偶发误翻——380 帧里 1 次，丢 2~3 帧后自愈。）
+    TvPhaseGuard tvPhase_{3};
+    bool tvRetryOn_ = false;
     std::unique_ptr<calib::LaserReconstructCuda> reconGpu_;
     cv::cuda::Stream cS_{cudaStreamNonBlocking};   // ch2 全GPU臂专用流（捕获流：非阻塞，见 upS_ 注）
     std::vector<cv::cuda::GpuMat> iRingPtsL_, iRingIdsL_, iRingPtsR_, iRingIdsR_;

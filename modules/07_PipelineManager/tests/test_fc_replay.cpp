@@ -338,6 +338,14 @@ bool buildRig(const fs::path& sb, ReplayRig& rig, std::string& err) {
     h->imageWidth_ = rig.tc.W;  h->imageHeight_ = rig.tc.H;
     h->tableOdd_ = rig.tc.laserTable;
     h->tableEven_ = rig.tc.laserTable;
+    // 261206 可选：JMW_FC_TABLE_V=<cmtt 路径>——回放夹具按生产方式给 V 管装独立表
+    //（对应 ScanPipeline 装的 config/curve_map_temp_table_V.bin）。缺省两管共表＝旧行为。
+    // 背景：管号决定用哪张温表，标错即激光匹配为 0（T/V 相位自纠偏的验证口）。
+    if (const char* e = getenv("JMW_FC_TABLE_V")) {
+        std::string e2;
+        auto tv = calib::LoadTempTableFromCmtt(e, rig.nominalTemp, e2);
+        if (tv) h->tableEven_ = tv;
+    }
     h->sepLaserL_ = &rig.adapter->sepL();
     h->sepLaserR_ = &rig.adapter->sepR();
     h->voxelFuseOp_ = &rig.adapter->fuse();
@@ -1371,11 +1379,22 @@ TEST(FcReplay, ConicWorkingPointScan) {
         const char* e = getenv("JMW_FC_CONIC_RGAIN");
         return (e && atof(e) > 0.0) ? atof(e) : 1.0;   // 右目亮度模拟增益（缺省 1=不动）
     }();
+    // 261206 可选：JMW_FC_TVSEQ=<路径>——逐帧管号序列（每行一个 0/1，行号＝帧序），用于构造
+    //「整体错位」的标签（T/V 相位自纠偏的验证口）；序列未覆盖的帧回落到奇偶规则
+    std::vector<int> tvSeq;
+    if (const char* e = getenv("JMW_FC_TVSEQ")) {
+        std::ifstream tf(e);
+        std::string ln;
+        while (std::getline(tf, ln))
+            if (!ln.empty() && (ln[0] == '0' || ln[0] == '1')) tvSeq.push_back(ln[0] - '0');
+    }
     rig.src.cycles.fs = &rig.src;
     rig.src.cycleAt = [&](size_t i) {
         scr::FrameCycleInfo ci;
         ci.laserIdx = static_cast<int>(i);
-        ci.tubeIdx = (i % 2) == 1;
+        // 261206 可选：JMW_FC_TVFLIP=1——每帧管号取反（模拟 08 交付计数滑相：标签整体颠倒）
+        if (i < tvSeq.size()) ci.tubeIdx = tvSeq[static_cast<size_t>(i)] != 0;
+        else ci.tubeIdx = (i % 2) == (getenv("JMW_FC_TVFLIP") ? 0 : 1);
         return ci;
     };
     rig.src.readFrame = [&](int idx, bool left, cv::Mat& out, std::string& e) -> bool {

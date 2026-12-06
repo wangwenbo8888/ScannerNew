@@ -478,6 +478,14 @@ FiveChainExecutor::FiveChainExecutor(Harness& h, int firstIdx, int totalCycles,
         const char* fg = getenv("JMW_FC_FULLGPU");
         fullGpu_ = (fg != nullptr && fg[0] == '1');
     }
+    // 261206 T/V 相位自纠偏启用条件：T/V 两表齐备且不是同一张（单表回退模式下换表无意义）
+    tvRetryOn_ = h_.tableFor(0) && h_.tableFor(1) && h_.tableFor(0) != h_.tableFor(1);
+    const char* tvpOff = getenv("JMW_FC_TVPHASE");          // 逃生门：=0 显式关＝旧行为
+    if (tvpOff != nullptr && tvpOff[0] == '0') tvRetryOn_ = false;
+    if (fullGpu_ && tvRetryOn_)
+        JMW_LOG_INFO("07-FiveChain",
+                     "[FC-TVPHASE] T/V 管号相位自纠偏启用（整体版臂；T/V 两表分立，"
+                     "连续 3 帧「当前表 0、另一张表 >0」即翻转）");
     if (fullGpu_) {
         matchFull_ = std::make_unique<calib::LaserMatchScanCudaV3>(v3p);
         matchFull_->Warmup(40000, 40000);   // 与 splitGpu_ 同容量口径
@@ -2449,8 +2457,8 @@ void FiveChainExecutor::ch2FullGpu_(FcJob* j) {
                              cv::Rect(0, 0, nr, 1));
         cv::cuda::GpuMat vIR(iRingIdsR_[static_cast<size_t>(s)],
                              cv::Rect(0, 0, nr, 1));
-        const int tubeIdx =
-            h_.src_->cycles[static_cast<size_t>(j->idx)].tubeIdx;
+        const int tubeIdx = tvPhase_.tubeFor(
+            h_.src_->cycles[static_cast<size_t>(j->idx)].tubeIdx);   // 261206 相位自纠偏后的生效管号
         // 等 1b 的 D2D 拷贝完成（跨流事件）——之后 cS_ 流才可读环槽
         cudaStreamWaitEvent(cv::cuda::StreamAccessor::getStream(cS_),
                             evIRing_[static_cast<size_t>(s)], 0);
@@ -2465,7 +2473,29 @@ void FiveChainExecutor::ch2FullGpu_(FcJob* j) {
             matchFull_->SetCurrentTemperature(
                 fcLaserTableTemp_(j->prod.temperature, h_.cfg_.runtime.nominalTemperature));
             mr = matchFull_->Execute(vPL, vIL, vPR, vIR, cS_);
+            // 261206 T/V 相位自纠偏（fc_tv_phase.h）：当前表匹配为 0 → 另一张表同帧重试
+            //（整体版前后段同在此线程；环槽视图在本帧被 ch2 消费前有效）。两表都零＝激光
+            // 不可见，无信息；「当前 0、另一张 >0」连续 3 帧即翻转相位，翻转那一帧起用
+            // 另一张表的结果（未确认前的证据帧不出点——宁缺勿错）
+            if (mr.matchedCount == 0 && tvRetryOn_ && (tubeIdx == 0 || tubeIdx == 1)) {
+                const int alt = tubeIdx ^ 1;
+                matchFull_->SetTempTable(h_.tableFor(alt));
+                matchFull_->SetCurrentTemperature(
+                    fcLaserTableTemp_(j->prod.temperature, h_.cfg_.runtime.nominalTemperature));
+                calib::LaserMatchScanResultV3 mr2 =
+                    matchFull_->Execute(vPL, vIL, vPR, vIR, cS_);
+                if (tvPhase_.note(mr.matchedCount, mr2.matchedCount)) {
+                    JMW_LOG_WARN("07-FiveChain",
+                                 "[FC-TVPHASE] T/V 管号相位自纠偏：翻转（帧 {}；当前表匹配 {}、"
+                                 "另一张表 {}；累计翻转 {} 次）",
+                                 j->idx, mr.matchedCount, mr2.matchedCount, tvPhase_.flips());
+                    mr = std::move(mr2);   // 结果类型不可拷贝（含 GPU 视图），同既有 `mr = Execute(...)` 走移动赋值
+                }
+            } else {
+                tvPhase_.note(mr.matchedCount, 0);   // 有匹配＝相位对的证据（连胜清零）
+            }
         } else {
+            tvPhase_.note(0, 0);                     // 缺表：无信息
             mr.success = false;
             mr.message = "激光温表缺失——本帧激光段跳过（名义温 22.5℃）";
         }
