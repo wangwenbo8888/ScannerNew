@@ -497,3 +497,101 @@ TEST(AdaptiveThreshold, TileFieldSampleIsBilinearAndClamped) {
         EXPECT_GE(v, 100); EXPECT_LE(v, 160);
     }
 }
+
+TEST(AdaptiveThreshold, HostFieldUniformImageAllTilesEqual) {
+    const int w = 400, h = 300;                       // stride 2 → 200×150 样本；请求 6×5 → 实际 6×5（每块 32 个样本，列向末块 40 个）
+    std::vector<uint8_t> img((size_t)w * h, 88);
+    AdaptiveThresholdParams p; p.gridX = 6; p.gridY = 5;
+    AdaptiveThresholdState st;
+    std::vector<int> field((size_t)w * h, -1);
+    const auto t = computeAdaptiveThresholdFieldHost(img.data(), w, h, w, p, st, field.data());
+    ASSERT_EQ(t.nX, 6); ASSERT_EQ(t.nY, 5);
+    ASSERT_EQ(t.Tq.size(), 30u); ASSERT_EQ(st.emaTiles.size(), 30u);
+    for (int v : t.Tq) EXPECT_EQ(v, 148 * 16);        // 均匀背景：P50+60
+    for (float e : st.emaTiles) EXPECT_FLOAT_EQ(e, 148.f);
+    for (int v : field) EXPECT_EQ(v, 148);
+}
+
+TEST(AdaptiveThreshold, HostFieldGradientFollowsTilesAndCrefLowersDimTiles) {
+    // 左半：暗背景 4＋一条暗线 90；右半：亮背景 150＋一条亮线 255。2×2 分块（块界在 x≈192、y≈160，与明暗分界 x=200 接近）
+    const int w = 400, h = 300;
+    cv::Mat f = makeFrame(w, h, 4, {{60, 20, 5, 260}}, 90);
+    f.colRange(200, 400).setTo(cv::Scalar(150));
+    cv::rectangle(f, cv::Rect(300, 20, 5, 260), cv::Scalar(255), -1);
+    std::vector<int> field((size_t)w * h);
+    AdaptiveThresholdParams p; p.gridX = 2; p.gridY = 2;                 // cref=0：不缩放
+    AdaptiveThresholdState st;
+    const auto t0 = computeAdaptiveThresholdFieldHost(f.ptr<uint8_t>(), w, h, (int)f.step, p, st, field.data());
+    ASSERT_EQ(t0.nX, 2); ASSERT_EQ(t0.nY, 2);
+    for (int ty = 0; ty < 2; ++ty) {
+        EXPECT_EQ(t0.Tq[ty * 2 + 0], 64 * 16) << "ty=" << ty;           // 左：背景项 4+60
+        EXPECT_EQ(t0.Tq[ty * 2 + 1], 210 * 16) << "ty=" << ty;          // 右：背景项 150+60
+    }
+    p.marginCref = 150.f;                                                 // 余量随对比度缩放
+    AdaptiveThresholdState st2;
+    const auto t1 = computeAdaptiveThresholdFieldHost(f.ptr<uint8_t>(), w, h, (int)f.step, p, st2, field.data());
+    const int crefI = atCrefInt(p);
+    for (int i = 0; i < t1.nX * t1.nY; ++i)
+        EXPECT_EQ(t1.Tq[i], atTileThresholdQ(t1.p50[i], t1.p85[i], t1.p999[i], p, crefI)) << "tile=" << i;
+    for (int ty = 0; ty < 2; ++ty) {
+        EXPECT_LE(t1.Tq[ty * 2 + 0], 45 * 16);                            // 左块：阈值落到下限 40 附近
+        EXPECT_LT(t1.Tq[ty * 2 + 0], 64 * 16);
+        EXPECT_GE(t1.Tq[ty * 2 + 1], 185 * 16);                           // 右块：仍高于亮背景 150
+        EXPECT_LE(t1.Tq[ty * 2 + 1], 210 * 16);
+    }
+}
+
+TEST(AdaptiveThreshold, HostFieldTileEmaEvolvesPerTile) {
+    const int w = 128, h = 128;
+    cv::Mat a = makeFrame(w, h, 4, {{20, 0, 5, h}}, 120);
+    cv::Mat b = makeFrame(w, h, 4, {{20, 0, 5, h}, {90, 0, 5, h}}, 200);
+    AdaptiveThresholdParams p; p.gridX = 2; p.gridY = 2; p.marginCref = 150.f;    // α=0.25
+    AdaptiveThresholdState st;
+    std::vector<int> field((size_t)w * h);
+    const auto t1 = computeAdaptiveThresholdFieldHost(a.ptr<uint8_t>(), w, h, (int)a.step, p, st, field.data());
+    const auto t2 = computeAdaptiveThresholdFieldHost(b.ptr<uint8_t>(), w, h, (int)b.step, p, st, field.data());
+    const int crefI = atCrefInt(p);
+    for (int i = 0; i < t1.nX * t1.nY; ++i) {
+        const int q1 = atTileThresholdQ(t1.p50[i], t1.p85[i], t1.p999[i], p, crefI);
+        const int q2 = atTileThresholdQ(t2.p50[i], t2.p85[i], t2.p999[i], p, crefI);
+        EXPECT_EQ(t1.Tq[i], q1) << "tile=" << i;                          // 首帧直取
+        const float sm1 = atSmooth(q1 / 16.f, -1.f, p);
+        EXPECT_FLOAT_EQ(st.emaTiles[i], atSmooth(q2 / 16.f, sm1, p)) << "tile=" << i;
+        EXPECT_EQ(t2.Tq[i], atQuantize16(st.emaTiles[i])) << "tile=" << i;
+    }
+}
+
+TEST(AdaptiveThreshold, HostFieldEqualsPerPixelFunction) {
+    const int w = 161, h = 121;                                            // 奇数尺寸
+    std::vector<uint8_t> img((size_t)w * h);
+    uint32_t s = 777u;
+    for (auto& v : img) { s = s * 1664525u + 1013904223u; v = (uint8_t)(s >> 24); }
+    AdaptiveThresholdParams p; p.gridX = 3; p.gridY = 2; p.marginCref = 150.f;
+    AdaptiveThresholdState st;
+    std::vector<int> field((size_t)w * h, -1);
+    const auto t = computeAdaptiveThresholdFieldHost(img.data(), w, h, w, p, st, field.data());
+    int perX = 0, nX = 0, perY = 0, nY = 0;
+    const int nSx = atSampleCount(w, p.stride), nSy = atSampleCount(h, p.stride);
+    atTileSpan(nSx, p.gridX, perX, nX);
+    atTileSpan(nSy, p.gridY, perY, nY);
+    ASSERT_EQ(nX, t.nX); ASSERT_EQ(nY, t.nY);
+    for (int y = 0; y < h; ++y)
+        for (int x = 0; x < w; ++x) {
+            int v = atTileFieldSample(t.Tq.data(), perX, nX, nSx, perY, nY, nSy, p.stride, x, y);
+            if (v > 255) v = 255;
+            EXPECT_EQ(field[(size_t)y * w + x], v) << "x=" << x << " y=" << y;
+        }
+}
+
+TEST(AdaptiveThreshold, HostFieldRejectsBadArgs) {
+    AdaptiveThresholdParams p; p.gridX = 2; p.gridY = 2;
+    AdaptiveThresholdState st;
+    uint8_t buf[64] = {0};
+    int field[64] = {0};
+    EXPECT_THROW(computeAdaptiveThresholdFieldHost(nullptr, 4, 4, 4, p, st, field), std::invalid_argument);
+    EXPECT_THROW(computeAdaptiveThresholdFieldHost(buf, 4, 4, 4, p, st, nullptr), std::invalid_argument);
+    EXPECT_THROW(computeAdaptiveThresholdFieldHost(buf, 0, 4, 4, p, st, field), std::invalid_argument);
+    EXPECT_THROW(computeAdaptiveThresholdFieldHost(buf, 4, 4, 3, p, st, field), std::invalid_argument);
+    p.stride = 9;
+    EXPECT_THROW(computeAdaptiveThresholdFieldHost(buf, 4, 4, 4, p, st, field), std::invalid_argument);
+}

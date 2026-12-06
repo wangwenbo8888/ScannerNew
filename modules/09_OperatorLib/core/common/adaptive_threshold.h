@@ -22,6 +22,7 @@
 #include <nlohmann/json.hpp>
 #include <stdexcept>
 #include <string>
+#include <vector>
 
 #if defined(__CUDACC__)
 #define AT_HD __host__ __device__ inline
@@ -76,9 +77,11 @@ struct AdaptiveThresholdStats {
     int threshold = 0;        ///< 本帧生效阈值 = floor(tSmoothed+0.5)
 };
 
-/// CPU 孪生的跨帧状态（每个调用序列一份；ema<0＝首帧）
+/// CPU 孪生的跨帧状态（每个调用序列一份；ema<0＝首帧）。emaTiles＝各块 EMA（分块接口用）
 struct AdaptiveThresholdState {
     float ema = -1.f;
+    std::vector<float> emaTiles;   ///< 各块平滑状态（<0＝首帧）
+    int tileNX = 0, tileNY = 0;    ///< emaTiles 对应的网格；与本次请求不一致时重新初始化
 };
 
 // ---------------------------------------------------------------------------
@@ -264,5 +267,19 @@ AT_HD int atTileThresholdQ(int p50, int p85, int p999, const AdaptiveThresholdPa
 AdaptiveThresholdStats computeAdaptiveThresholdHost(const uint8_t* src, int width, int height, int step,
                                                     const AdaptiveThresholdParams& p,
                                                     AdaptiveThresholdState& state);
+
+/// 【261206 分块】一帧的分块阈值结果（CPU 孪生）
+struct AdaptiveThresholdTiles {
+    int nX = 1, nY = 1;              ///< 实际块数（块界对齐 16，可少于请求值）
+    std::vector<int> Tq;             ///< 各块平滑后阈值（1/16 级整数，行主序 [ty·nX+tx]）
+    std::vector<int> p50, p85, p999; ///< 各块分位（诊断/测试）
+};
+
+/// 【261206 分块】算出一帧各块阈值，并把逐像素阈值（整数级，钳到 255；width×height 行主序）写入 field。
+/// 逐像素取值与 GPU 二值化核同一函数（atTileFieldSample）→ GPU 与本函数逐位同。
+/// 1×1 时也能用，但算子与标定链在 1×1 时走 261201 的原路径（逐位等于现状）。
+AdaptiveThresholdTiles computeAdaptiveThresholdFieldHost(const uint8_t* src, int width, int height, int step,
+                                                          const AdaptiveThresholdParams& p, AdaptiveThresholdState& state,
+                                                          int* field);
 
 } // namespace calib

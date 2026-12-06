@@ -8,6 +8,7 @@
 
 #include "adaptive_threshold.h"
 
+#include <algorithm>
 #include <type_traits>
 
 namespace calib {
@@ -119,6 +120,77 @@ AdaptiveThresholdStats computeAdaptiveThresholdHost(const uint8_t* src, int widt
     state.ema = o.tSmoothed;
     o.threshold = atFinalThreshold(o.tSmoothed);
     return o;
+}
+
+// ---------------------------------------------------------------------------
+// 261206 分块：CPU 孪生（标定链 ScanThreshold 前端分块分支与测试用）
+// ---------------------------------------------------------------------------
+AdaptiveThresholdTiles computeAdaptiveThresholdFieldHost(const uint8_t* src, int width, int height, int step,
+                                                          const AdaptiveThresholdParams& p, AdaptiveThresholdState& state,
+                                                          int* field) {
+    if (!src) throw std::invalid_argument("computeAdaptiveThresholdFieldHost: src is null");
+    if (!field) throw std::invalid_argument("computeAdaptiveThresholdFieldHost: field is null");
+    if (width <= 0 || height <= 0)
+        throw std::invalid_argument("computeAdaptiveThresholdFieldHost: width/height must be positive");
+    if (step < width)
+        throw std::invalid_argument("computeAdaptiveThresholdFieldHost: step must be >= width");
+    if (p.stride < 1 || p.stride > 8)
+        throw std::invalid_argument("computeAdaptiveThresholdFieldHost: stride must be [1, 8], got "
+                                    + std::to_string(p.stride));
+    const int s = p.stride;
+    const int nSx = atSampleCount(width, s), nSy = atSampleCount(height, s);
+    int perX = 0, nX = 0, perY = 0, nY = 0;
+    atTileSpan(nSx, p.gridX, perX, nX);
+    atTileSpan(nSy, p.gridY, perY, nY);
+    const int n = nX * nY;
+    if (n > kAtMaxTiles)
+        throw std::invalid_argument("computeAdaptiveThresholdFieldHost: tile count exceeds " + std::to_string(kAtMaxTiles));
+    if (state.tileNX != nX || state.tileNY != nY || (int)state.emaTiles.size() != n) {
+        state.emaTiles.assign((size_t)n, -1.f);
+        state.tileNX = nX; state.tileNY = nY;
+    }
+    // 各块直方图：采样点集合与 GPU 直方图核严格相同（x = s/2 + i·s；块号＝样本下标 / per）
+    std::vector<unsigned int> hist((size_t)n * 256, 0u);
+    for (int y = s / 2; y < height; y += s) {
+        const int ty = std::min(((y - s / 2) / s) / perY, nY - 1);
+        for (int x = s / 2; x < width; x += s) {
+            const int tx = std::min(((x - s / 2) / s) / perX, nX - 1);
+            ++hist[(size_t)(ty * nX + tx) * 256 + atFixedBlurGray(src, width, height, step, x, y)];
+        }
+    }
+    AdaptiveThresholdTiles out;
+    out.nX = nX; out.nY = nY;
+    out.Tq.assign((size_t)n, 0); out.p50.assign((size_t)n, 0); out.p85.assign((size_t)n, 0); out.p999.assign((size_t)n, 0);
+    const int crefI = atCrefInt(p);
+    for (int t = 0; t < n; ++t) {
+        const unsigned int* h = hist.data() + (size_t)t * 256;
+        out.p50[t] = atPercentileFromHist(h, 1, 2);
+        out.p85[t] = atPercentileFromHist(h, 17, 20);
+        out.p999[t] = atPercentileFromHist(h, 999, 1000);
+        const int tq = atTileThresholdQ(out.p50[t], out.p85[t], out.p999[t], p, crefI);
+        const float sm = atSmooth((float)tq * (1.f / 16.f), state.emaTiles[t], p);   // 原始值＝1/16 级整数折回浮点（精确）
+        state.emaTiles[t] = sm;
+        out.Tq[t] = atQuantize16(sm);
+    }
+    // 逐像素阈值：与 atTileFieldSample 同一算式；按可分离性先算每列/每行的插值参数，内层只做取值与加权
+    std::vector<int> lx((size_t)width), rx((size_t)width), ax((size_t)width);
+    std::vector<int> ly((size_t)height), ry((size_t)height), ay((size_t)height);
+    for (int x = 0; x < width; ++x) atAxisInterp(x, s, perX, nX, nSx, lx[(size_t)x], rx[(size_t)x], ax[(size_t)x]);
+    for (int y = 0; y < height; ++y) atAxisInterp(y, s, perY, nY, nSy, ly[(size_t)y], ry[(size_t)y], ay[(size_t)y]);
+    for (int y = 0; y < height; ++y) {
+        const int* rowL = out.Tq.data() + (size_t)ly[(size_t)y] * nX;
+        const int* rowR = out.Tq.data() + (size_t)ry[(size_t)y] * nX;
+        const int a = ay[(size_t)y];
+        int* f = field + (size_t)y * width;
+        for (int x = 0; x < width; ++x) {
+            const int w = ax[(size_t)x];
+            const int acc = (256 - w) * ((256 - a) * rowL[lx[(size_t)x]] + a * rowR[lx[(size_t)x]])
+                          + w * ((256 - a) * rowL[rx[(size_t)x]] + a * rowR[rx[(size_t)x]]);
+            int v = (((acc + 32768) >> 16) + 8) >> 4;
+            f[x] = v > 255 ? 255 : v;
+        }
+    }
+    return out;
 }
 
 } // namespace calib
