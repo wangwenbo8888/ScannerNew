@@ -121,8 +121,9 @@ void OSGWidget::setCenterOverlayVisible(bool visible)
 
 void OSGWidget::clearScene(){
     // 诊断（2026-08-31"停止后点消失"）：清场动作留痕——谁在扫描停止链上清场景
-    JMW_LOG_INFO("03-OSGWidget", "[OSGWidget] clearScene 执行（场景子节点={} 被清）",
-                 m_root->getNumChildren());
+    //（261206 附带作废的待物理化下标数——跨会话残留按编号误隐藏新会话的点）
+    JMW_LOG_INFO("03-OSGWidget", "[OSGWidget] clearScene 执行（场景子节点={} 被清；作废待物理化下标 {} 个）",
+                 m_root->getNumChildren(), m_pendingCloudDel.size());
     m_root->removeChildren(0, m_root->getNumChildren());
     m_viewLocked = false;  // 解除视图锁定
     m_lastFitRadius = -1.0;   // 视角跟随基准复位（新会话重新首取景）
@@ -136,6 +137,11 @@ void OSGWidget::clearScene(){
     m_streamBBoxValid = false;
     m_highlights.clear();
     m_deleteHistory.clear();
+    // 261206：待物理化下标账本随场景一并作废——它按下标隐藏重推的激光点（见
+    // laserRebuildChunks 尾段），撤销历史已清而账本独留时，跨会话残留会按编号误
+    // 隐藏新会话的点（真机实证：⑤重置后 343 万条旧下标带进下一趟，约 46 万个点
+    // 在三维视图里被误隐藏，直到关闭会话才被 forgetDeleteHistory 清掉）
+    m_pendingCloudDel.clear();
     m_selectedPolylines.clear();
 }
 
@@ -2070,6 +2076,13 @@ void OSGWidget::applyLassoDelete(const std::vector<LassoHit>& hits) {
     ++m_deleteActionSeq;                        // 本次圈选删除＝一个动作组（跨几何）
     std::map<osg::Geometry*, std::vector<unsigned int>> byGeom;
     for (const auto& h : hits) byGeom[h.geom].push_back(h.vi);
+    // 261206 诊断留痕：本次圈选删除的区域（数量／包围盒／质心）——人工删噪点时即留下
+    //「哪些位置是噪点」的标注，供离线按帧归因（只记日志，不改行为）
+    size_t dbgMarkerHits = 0, dbgLaserPts = 0;
+    osg::Vec3 dbgLo(1e30f, 1e30f, 1e30f), dbgHi(-1e30f, -1e30f, -1e30f), dbgSum(0.f, 0.f, 0.f);
+    // 261206 区域命中（geom＝nullptr：显示减负未上屏的全量点）不走显示级删除——
+    // 由 deletePointsInPolyline 通知 app 真删；这里只处理场景里的几何
+    byGeom.erase(nullptr);
     for (auto& kv : byGeom) {
         osg::Geometry* geom = kv.first;
         auto* colors = dynamic_cast<osg::Vec4ubArray*>(geom->getColorArray());
@@ -2084,8 +2097,10 @@ void OSGWidget::applyLassoDelete(const std::vector<LassoHit>& hits) {
                 isDisc = ps && ps->getMode() == osg::PrimitiveSet::QUADS;
             }
             const uint32_t divisor = isDisc ? 4 : 1;
-            for (unsigned int vi : kv.second)
+            for (unsigned int vi : kv.second) {
                 m_pendingMarkerDel.push_back(vi / divisor);
+                ++dbgMarkerHits;
+            }
         }
         // 激光块几何 → 记录融合云下标（P4b 激光侧）：261017 方块点后顶点 4:1
         // （QUADS 角顶点→点下标须 ÷4，否则错位到 4 倍远处别的点——贯穿模式
@@ -2103,14 +2118,25 @@ void OSGWidget::applyLassoDelete(const std::vector<LassoHit>& hits) {
                 const uint32_t pi =
                     static_cast<uint32_t>(lbase) + vi / divisor;
                 m_pendingCloudDel.push_back(pi);
-                laserIdxBatch.push_back(pi);
-                uniq.insert(pi);
-                if (lverts && static_cast<size_t>(vi / divisor) * divisor
-                                 < lverts->size())
-                    laserPosBatch.push_back(
-                        (*lverts)[static_cast<size_t>(vi / divisor) * divisor]);
+                // 261206：一个方块点 4 个顶点同坐标——多角命中时同一点曾记 4 次（真机实证：
+                // 日志「已删位置 197604 个」而仓库只删 49526 点）。下标快照与位置每点只记一次
+                if (uniq.insert(pi).second) {
+                    laserIdxBatch.push_back(pi);
+                    if (lverts && static_cast<size_t>(vi / divisor) * divisor
+                                     < lverts->size())
+                        laserPosBatch.push_back(
+                            (*lverts)[static_cast<size_t>(vi / divisor) * divisor]);
+                }
             }
             m_laserSoftDeleted += uniq.size();   // 统计栏「删除即变少」
+            for (const auto& p : laserPosBatch) {   // 261206 诊断：删除区域包围盒／质心
+                dbgLo.x() = std::min(dbgLo.x(), p.x()); dbgLo.y() = std::min(dbgLo.y(), p.y());
+                dbgLo.z() = std::min(dbgLo.z(), p.z());
+                dbgHi.x() = std::max(dbgHi.x(), p.x()); dbgHi.y() = std::max(dbgHi.y(), p.y());
+                dbgHi.z() = std::max(dbgHi.z(), p.z());
+                dbgSum += p;
+            }
+            dbgLaserPts += laserPosBatch.size();
         }
 
         std::vector<osg::Vec4ub> orig;
@@ -2138,17 +2164,84 @@ void OSGWidget::applyLassoDelete(const std::vector<LassoHit>& hits) {
         bf->setFunction(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
         ss->setAttribute(bf);
     }
+    if (dbgLaserPts > 0 || dbgMarkerHits > 0) {
+        const osg::Vec3 c = dbgLaserPts > 0 ? dbgSum / static_cast<float>(dbgLaserPts) : osg::Vec3(0.f, 0.f, 0.f);
+        JMW_LOG_WARN("03-OSGWidget",
+            "[删除区域] 本次圈选：激光点 {} 个｜包围盒 [{:.1f},{:.1f},{:.1f}]~[{:.1f},{:.1f},{:.1f}] mm｜"
+            "质心 [{:.1f},{:.1f},{:.1f}]｜标志点顶点命中 {}（261206 诊断：人工删噪点＝区域标注）",
+            dbgLaserPts, dbgLo.x(), dbgLo.y(), dbgLo.z(), dbgHi.x(), dbgHi.y(), dbgHi.z(),
+            c.x(), c.y(), c.z(), dbgMarkerHits);
+    }
 }
 
 void OSGWidget::deletePointsInPolyline() {
+    const osg::Vec2Array* poly = m_selectedPolylines.empty()
+                                     ? nullptr : m_selectedPolylines.back().get();
     std::vector<LassoHit> hits;
-    collectLassoHits(m_selectedPolylines.empty()
-                         ? nullptr : m_selectedPolylines.back().get(), hits);
+    collectLassoHits(poly, hits);
+    const size_t shownHits = hits.size();
+    // 261206 圈选按区域补删未上屏点（人工选 A）：显示减负隐藏的点不在场景里、上面命不中
+    // ——把仓库全量点按 collectLassoHits 同一投影/多边形口径再判一遍，作为「区域命中」
+    //（geom＝nullptr、vi＝全量点下标）并入 hits：深度模式（只删表面一层）对显示点与
+    // 隐藏点一并过滤；applyLassoDelete 跳过区域命中，之后把仍在内的下标通知 app 真删
+    std::vector<uint32_t> regionAll;                    // 圈内全量点下标（深度过滤前）
+    if ((m_lassoTargets & LassoClouds) && m_lassoFullCloudProvider && poly && poly->size() >= 3) {
+        const std::vector<float>* full = m_lassoFullCloudProvider();
+        if (full && !full->empty()) {
+            // 同 collectLassoHits：mvp 与 GL 列向量约定的 view（行 2 取视图向深度）
+            const osg::Matrix mvpOsg = computeRenderingMVP(m_hitTestProj, m_hitTestView);
+            Scanner::render::LassoProjection pr;
+            for (int r = 0; r < 4; ++r)
+                for (int c = 0; c < 4; ++c) {
+                    pr.mvp[4 * r + c] = mvpOsg(r, c);
+                    pr.viewGL[4 * r + c] = m_hitTestView(c, r);
+                }
+            pr.vpW = m_hitTestVpw;
+            pr.vpH = m_hitTestVph;
+            const size_t nEdges = poly->size();
+            std::vector<double> px(nEdges), py(nEdges);
+            for (size_t i = 0; i < nEdges; ++i) {
+                px[i] = (*poly)[i].x();
+                py[i] = (*poly)[i].y();
+            }
+            std::vector<Scanner::render::LassoScreenPoint> sc;
+            Scanner::render::lassoSelectProjected(*full, pr, px, py, regionAll, &sc);
+            hits.reserve(hits.size() + regionAll.size());
+            for (size_t k = 0; k < regionAll.size(); ++k)
+                hits.push_back({nullptr, regionAll[k], sc[k].px, sc[k].py, sc[k].depth});
+        }
+    }
     JMW_LOG_WARN("03-OSGWidget",
-                 "[deletePointsInPolyline] 命中={} 首层={} 目标掩码={}（1=标志点 2=云）",
-                 hits.size(), m_lassoFirstLayer, m_lassoTargets);
+                 "[deletePointsInPolyline] 命中={} 首层={} 目标掩码={}（1=标志点 2=云）"
+                 "｜圈内全量点 {} 个（含显示减负未上屏的）",
+                 shownHits, m_lassoFirstLayer, m_lassoTargets, regionAll.size());
     if (m_lassoFirstLayer) filterLassoFirstLayer(hits);
     applyLassoDelete(hits);
+    // 补删通知：深度过滤后仍在圈内的全量点下标（含上了屏的——它们在视图撤销历史里，
+    // 并入同批不影响语义，撤销时一并恢复）
+    if (!regionAll.empty() && m_lassoRegionSink) {
+        std::vector<uint32_t> regionKept;
+        for (const auto& h : hits)
+            if (h.geom == nullptr) regionKept.push_back(h.vi);
+        // 圈内只有未上屏的隐藏点（显示点零命中）时撤销账本里没有本次动作的条目——app 按
+        // 账本收敛隐藏点批次，会把它当场作废（＝没删）。补一条无几何的占位条目，让本次
+        // 动作在账本里「活着」：撤销时随组弹出，隐藏点与显示点同样可恢复
+        if (!regionKept.empty() &&
+            (m_deleteHistory.empty() || m_deleteHistory.back().actionId != m_deleteActionSeq)) {
+            DeleteEntry placeholder;
+            placeholder.geom = nullptr;
+            placeholder.actionId = m_deleteActionSeq;
+            m_deleteHistory.push_back(std::move(placeholder));
+            JMW_LOG_WARN("03-OSGWidget",
+                         "[deletePointsInPolyline] 本次圈选无显示点命中、仅补删隐藏点 {} 个——记占位撤销条目（动作号 {}）",
+                         regionKept.size(), m_deleteActionSeq);
+        }
+        if (!regionKept.empty())
+            m_lassoRegionSink(m_deleteActionSeq, regionKept);
+        JMW_LOG_WARN("03-OSGWidget",
+                     "[deletePointsInPolyline] 圈内全量点 {} 个→深度过滤后补删 {} 个，动作号 {}",
+                     regionAll.size(), regionKept.size(), m_deleteActionSeq);
+    }
     clearHighlight();   // 261018 删除后清高亮残留条目（防后续误恢复/吞高亮）
     update();
     m_selectedPolylines.clear();
@@ -2231,6 +2324,17 @@ void OSGWidget::clearHighlight()
     m_highlights.clear();
 }
 
+// 261206 圈选按区域补删：撤销账本里仍在的全部删除动作号（升序去重）——app 据此作废
+// 已撤销圈选的隐藏点批次（撤销账本清空＝全部作废）
+std::vector<uint64_t> OSGWidget::aliveDeleteActions() const {
+    std::vector<uint64_t> out;
+    out.reserve(m_deleteHistory.size());
+    for (const auto& e : m_deleteHistory) out.push_back(e.actionId);
+    std::sort(out.begin(), out.end());
+    out.erase(std::unique(out.begin(), out.end()), out.end());
+    return out;
+}
+
 void OSGWidget::pushDeleteUndo(osg::Geometry* geom,
     const std::vector<unsigned int>& indices,
     const std::vector<osg::Vec4ub>& origColors)
@@ -2264,8 +2368,11 @@ void OSGWidget::undoDelete()
     while (!m_deleteHistory.empty() && m_deleteHistory.back().actionId == actionId) {
         const DeleteEntry entry = std::move(m_deleteHistory.back());
         m_deleteHistory.pop_back();
-        osg::Vec4ubArray* colors = dynamic_cast<osg::Vec4ubArray*>(
-            entry.geom->getColorArray());
+        // 261206 占位条目（圈内只有未上屏隐藏点的圈选）无几何——不恢复颜色，只随组弹出
+        osg::Vec4ubArray* colors = entry.geom
+                                       ? dynamic_cast<osg::Vec4ubArray*>(
+                                             entry.geom->getColorArray())
+                                       : nullptr;
         if (colors)
         {
             for (size_t i = 0; i < entry.indices.size(); ++i)
@@ -2278,7 +2385,7 @@ void OSGWidget::undoDelete()
             entry.geom->setColorArray(colors);
         }
         // pending 物理化账本撤销登记
-        if (entry.geom == m_markerGeom.get()) {
+        if (entry.geom && entry.geom == m_markerGeom.get()) {
             const uint32_t div = markerDivisor();
             for (unsigned int vi : entry.indices) undoMarkerIdx.push_back(vi / div);
         } else if (laserChunkOf(entry.geom)) {

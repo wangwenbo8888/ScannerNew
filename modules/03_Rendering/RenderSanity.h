@@ -107,4 +107,83 @@ inline IngestDecision sanitizeSnapshot(std::vector<cv::Point3f>& points,
     return d;
 }
 
+// ============================================================================
+// 圈选区域命中（纯几何；261206 人工选 A「圈选按区域补删未上屏的点」）
+//
+// 【为什么要】三维视图的显示减负会把超过 displayMaxPoints 的点隔一隐藏（真机趟 3：融合云
+// 161.7 万点只显示一半），圈选删除只能命中上了屏的点；关闭会话后视图从仓库全额重载，
+// 被藏起来的点全部冒出＝「删除的点又回来」。本函数把任意一批世界点（仓库全量）按
+// OSGWidget::collectLassoHits **同一投影、同一多边形判定**求出圈内的点（含未上屏的），
+// 交 app 令仓库同步真删。
+//
+// 口径（与 collectLassoHits 逐式一致）：clip = mvp·[x,y,z,1]（mvp 行主存，OSG Matrix
+// 的行 r 列 c 存在 m[4r+c]）；|clip.w|≈0 跳过；clip.w<0 翻转符号（相机背后的点与已显示
+// 点同一既有行为——保持一致，不在隐藏点上另立口径）；屏幕坐标 sx=(cx/cw)·vpW/2、
+// sy=(cy/cw)·vpH/2（与套索点同一坐标系）；先按多边形屏幕包围盒预筛，再射线法判内外。
+// depth＝−viewZ（viewGL＝GL 列向量约定的 view，行 2）——供「只删表面一层」深度过滤。
+// ============================================================================
+struct LassoProjection {
+    double mvp[16] = {1, 0, 0, 0,  0, 1, 0, 0,  0, 0, 1, 0,  0, 0, 0, 1};   // 行主存
+    double viewGL[16] = {1, 0, 0, 0,  0, 1, 0, 0,  0, 0, 1, 0,  0, 0, 0, 1};
+    int vpW = 0;                  // 视口宽（物理像素）
+    int vpH = 0;                  // 视口高（物理像素）
+};
+
+struct LassoScreenPoint {
+    int px = 0;                   // 屏幕像素 x
+    int py = 0;                   // 屏幕像素 y
+    float depth = 0.f;            // −viewZ（前向为正，越小越近）
+};
+
+/// xyz：世界点交错 (n×3)；px/py：屏幕坐标多边形（≥3 点）。圈内点下标追加到 outIdx；
+/// outScreen 非空时同步给出屏幕像素与深度（与 outIdx 对齐）。返回圈内点数。
+inline size_t lassoSelectProjected(const std::vector<float>& xyz, const LassoProjection& proj,
+                                   const std::vector<double>& px, const std::vector<double>& py,
+                                   std::vector<uint32_t>& outIdx,
+                                   std::vector<LassoScreenPoint>* outScreen = nullptr) {
+    outIdx.clear();
+    if (outScreen) outScreen->clear();
+    const size_t nEdges = px.size();
+    if (xyz.empty() || xyz.size() % 3 != 0 || nEdges < 3 || py.size() != nEdges) return 0;
+    double minX = 1e30, minY = 1e30, maxX = -1e30, maxY = -1e30;
+    for (size_t i = 0; i < nEdges; ++i) {
+        if (px[i] < minX) minX = px[i];
+        if (px[i] > maxX) maxX = px[i];
+        if (py[i] < minY) minY = py[i];
+        if (py[i] > maxY) maxY = py[i];
+    }
+    const double* m = proj.mvp;
+    const double* v = proj.viewGL;
+    const double kx = proj.vpW * 0.5, ky = proj.vpH * 0.5;
+    const size_t n = xyz.size() / 3;
+    for (size_t i = 0; i < n; ++i) {
+        const double x = xyz[3 * i], y = xyz[3 * i + 1], z = xyz[3 * i + 2];
+        double cx = m[0] * x + m[1] * y + m[2] * z + m[3];
+        double cy = m[4] * x + m[5] * y + m[6] * z + m[7];
+        double cw = m[12] * x + m[13] * y + m[14] * z + m[15];
+        if (!(std::fabs(cw) > 1e-10)) continue;        // w≈0／NaN：在奇异面上，不可判
+        if (cw < 0.0) { cx = -cx; cy = -cy; cw = -cw; }
+        const double sx = (cx / cw) * kx;
+        const double sy = (cy / cw) * ky;
+        if (!(sx >= minX && sx <= maxX && sy >= minY && sy <= maxY)) continue;
+        bool inside = false;
+        for (size_t a = 0, b = nEdges - 1; a < nEdges; b = a++) {
+            if ((py[a] > sy) != (py[b] > sy) &&
+                (sx < (px[b] - px[a]) * (sy - py[a]) / (py[b] - py[a]) + px[a]))
+                inside = !inside;
+        }
+        if (!inside) continue;
+        outIdx.push_back(static_cast<uint32_t>(i));
+        if (outScreen) {
+            const double viewZ = v[8] * x + v[9] * y + v[10] * z + v[11];
+            LassoScreenPoint s;
+            s.px = static_cast<int>(sx);
+            s.py = static_cast<int>(sy);
+            s.depth = static_cast<float>(-viewZ);
+            outScreen->push_back(s);
+        }
+    }
+    return outIdx.size();
+}
+
 } // namespace Scanner::render
