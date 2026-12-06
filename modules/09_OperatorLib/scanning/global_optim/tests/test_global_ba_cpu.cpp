@@ -373,3 +373,63 @@ TEST(GlobalBAChain, OpenChainSkipsPGOAndRecovers) {
     EXPECT_LT(r.statistics.finalRMSE, 0.02);          // 恢复到亚 0.02mm
     EXPECT_TRUE(r.statistics.outlierObsIds.empty());  // 无外点,无误杀
 }
+
+// ============================================================================
+// 261206 真机趟 3（3283 帧）实证的 PGO 缺陷：39.7 万条边、60s 时限内只迭代 3 次即
+// NO_CONVERGENCE（白等 107s）——旧口径只对 FAILURE/USER_FAILURE 回退，「未收敛」的
+// 半成品位姿照用（重三角化与批量优化都以它为起点；趟 2 对照：PGO 1.95 万边 5 次即
+// 收敛）。新口径（pgoRequireConvergence）：PGO 未收敛＝回退预优化初值，批量优化照常
+// 从初值做起。
+// ============================================================================
+TEST(GlobalBALoop, PgoTimeLimitedRevertsWhenConvergenceRequired) {
+    SyntheticGT gt;
+    auto in = makeLoopSyntheticInput(60, 15, 8, &gt, 11, true);
+
+    // 时限压到极小：PGO 必然未收敛（本用例的前提，下方断言把关）
+    GlobalBAParams pOld;
+    pOld.enablePoseGraphPreopt = true;
+    pOld.maxSolveSecondsPerPhase = 1e-6;
+    pOld.pgoRequireConvergence = false;                      // 旧口径
+    GlobalBundleAdjustmentCPU opOld(pOld);
+    auto rOld = opOld.Execute(in);
+    ASSERT_TRUE(rOld.success) << rOld.message;               // 未收敛≠失败（Degraded 保留结果）
+    EXPECT_TRUE(rOld.statistics.loopDetected);
+    EXPECT_TRUE(rOld.statistics.pgoRan);
+    EXPECT_FALSE(rOld.statistics.pgoConverged)
+        << "前提：时限极小时 PGO 应未收敛（否则本用例失效）";
+    EXPECT_FALSE(rOld.statistics.pgoReverted) << "旧口径：未收敛也采用";
+    EXPECT_LE(rOld.statistics.pgoIterations, 1) << "时限极小：PGO 至多跑 1 次迭代（统计如实记录）";
+
+    GlobalBAParams pNew = pOld;
+    pNew.pgoRequireConvergence = true;                       // 新口径
+    GlobalBundleAdjustmentCPU opNew(pNew);
+    auto rNew = opNew.Execute(in);
+    ASSERT_TRUE(rNew.success) << rNew.message;               // 回退后批量优化照常完成
+    EXPECT_TRUE(rNew.statistics.pgoRan);
+    EXPECT_FALSE(rNew.statistics.pgoConverged);
+    EXPECT_TRUE(rNew.statistics.pgoReverted) << "新口径：PGO 未收敛 → 回退预优化初值";
+    EXPECT_FALSE(rNew.statistics.pgoSkipped);
+    // 参数序列化带上新开关
+    const auto back = GlobalBAParams::fromJson(pNew.toJson());
+    EXPECT_TRUE(back.pgoRequireConvergence);
+    EXPECT_EQ(back.pgoMaxEdges, pNew.pgoMaxEdges);
+}
+
+// 261206：PGO 边数超上限直接跳过（真机 3283 帧 39.7 万边——60s 时限内不可能收敛，白等
+// 107s；边数是求解前已知的量，可先判）。跳过后批量优化从初值做起，结果不受影响。
+TEST(GlobalBALoop, PgoSkippedWhenEdgesExceedLimit) {
+    SyntheticGT gt;
+    auto in = makeLoopSyntheticInput(60, 15, 8, &gt, 11, true);
+    GlobalBAParams p;
+    p.enablePoseGraphPreopt = true;
+    p.pgoMaxEdges = 10;                                       // 远小于本场景的边数
+    GlobalBundleAdjustmentCPU op(p);
+    auto r = op.Execute(in);
+    ASSERT_TRUE(r.success) << r.message;
+    EXPECT_TRUE(r.statistics.loopDetected);
+    EXPECT_TRUE(r.statistics.pgoSkipped);
+    EXPECT_FALSE(r.statistics.pgoRan);
+    EXPECT_GT(r.statistics.pgoEdges, 10);
+    EXPECT_LT(r.statistics.finalRMSE, 0.05);                  // 闭合突变 2mm 在批量优化收敛盆内
+    EXPECT_EQ(GlobalBAParams::fromJson(p.toJson()).pgoMaxEdges, 10);
+}

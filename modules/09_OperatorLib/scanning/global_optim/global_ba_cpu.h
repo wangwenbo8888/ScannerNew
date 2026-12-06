@@ -87,6 +87,19 @@ struct GlobalBAParams {
     // 黑盒期 UI 只能停在 20% 的排障口径由此消除
     std::function<void(double)> progressCb;
 
+    // ── 261206 PGO 预优化口径（真机趟 3：3283 帧、39.7 万边，60s 时限内只迭代 3 次即
+    //    NO_CONVERGENCE——白等 107s，其半成品位姿被当作批量优化的起点）──
+    // 【为什么要】原口径只对 FAILURE/USER_FAILURE 回退：「未收敛」的半成品位姿照用
+    // ——重三角化与批量优化都以它为起点。位姿图是「边越多单次迭代越慢」的规模问题，
+    // 时限内收不收敛在求解前即可由边数判知。
+    // pgoRequireConvergence：PGO 未收敛（超时/迭代上限）＝弃用其结果、回退预优化
+    //    初值，批量优化从初值做起。false＝原口径。09 缺省保持原口径（离线批量工具
+    //    unlimited 时限下无差别）；生产线由 07 Config 置 true。
+    // pgoMaxEdges：PGO 边数超过即跳过预优化（0＝不限）。真机 39.7 万边单次迭代
+    //    ~35s，时限内必不收敛＝白等 107s。
+    bool   pgoRequireConvergence = false;
+    int    pgoMaxEdges = 0;
+
     void validate() const;
     nlohmann::json toJson() const;
     static GlobalBAParams fromJson(const nlohmann::json& j);
@@ -99,6 +112,14 @@ struct GlobalBAStats {
     double finalRMSE        = 0.0;   // mm
     std::vector<int> outlierObsIds;
     double loopClosureResidual = 0.0;
+    // 261206 PGO 过程留痕（07 日志/排障用）：是否求解、是否收敛、结果是否被弃用
+    //（回退预优化初值）、是否因边数超限跳过，以及迭代数与边数
+    bool     pgoRan        = false;
+    bool     pgoConverged  = false;
+    bool     pgoReverted   = false;
+    bool     pgoSkipped    = false;
+    int      pgoIterations = 0;
+    long long pgoEdges     = 0;
 };
 
 struct FramePose {
