@@ -164,6 +164,98 @@ AT_HD int atPercentileFromHist(const unsigned* hist, unsigned num, unsigned den)
 }
 
 // ---------------------------------------------------------------------------
+// 261206 分块局部阈值：主机/设备共用纯函数（整数运算 → GPU 与 CPU 孪生逐位同）
+// ---------------------------------------------------------------------------
+constexpr int kAtTileAlign = 16;    ///< 块界对齐（直方图核一个线程块＝16 个采样 → 一块线程不跨块）
+constexpr int kAtMaxTiles = 256;    ///< 分块数上限（设备状态按此一次分配）
+
+/// 余量缩放基准的整数形式（≤0 → 0＝不缩放）
+inline int atCrefInt(const AdaptiveThresholdParams& p) {
+    return p.marginCref <= 0.f ? 0 : (int)(p.marginCref + 0.5f);
+}
+
+/// 采样点个数：x = stride/2 + i·stride < n 的 i 的个数
+AT_HD int atSampleCount(int n, int stride) { return (n - stride / 2 + stride - 1) / stride; }
+
+/// 分块跨度：nSamples 个样本分成「约 g 块、每块对齐 16、末块吸收余数且不少于 16」。
+/// 块 t 的样本范围＝[t·per, (t+1)<n ? (t+1)·per : nSamples)；n ≤ g（样本不足时提前收尾）。
+AT_HD void atTileSpan(int nSamples, int g, int& per, int& n) {
+    if (nSamples <= kAtTileAlign || g <= 1) { per = kAtTileAlign; n = 1; return; }
+    const int q = nSamples / g;
+    int p = ((q + 8) / kAtTileAlign) * kAtTileAlign;      // 四舍五入到 16 的倍数
+    if (p < kAtTileAlign) p = kAtTileAlign;
+    int k = (nSamples - kAtTileAlign) / p;                  // 还能放下的整块数（C 整除；可为负或 0）
+    if (k > g - 1) k = g - 1;
+    if (k < 0) k = 0;
+    per = p;
+    n = 1 + k;
+}
+
+/// 块心（半像素单位）：块心样本下标 (b(t)+b(t+1))/2 → 像素 = stride/2 + 样本·stride
+AT_HD int atTileCenter2(int t, int per, int n, int nSamples, int stride) {
+    const int b1 = (t + 1 < n) ? (t + 1) * per : nSamples;
+    return stride + (t * per + b1) * stride;
+}
+
+/// 像素 x 沿某一轴的插值参数：左右块号 L/R 与 8 位权重 w8（256＝取 R）。
+/// j＝块心不大于 2x 的最大块号（x 在 j、j+1 两块心之间）；x 在首块心左侧 → 钳到块 0。
+AT_HD void atAxisInterp(int x, int stride, int per, int n, int nSamples, int& L, int& R, int& w8) {
+    const int x2 = 2 * x;
+    const int c0 = atTileCenter2(0, per, n, nSamples, stride);
+    if (n == 1 || x2 < c0) { L = 0; R = 0; w8 = 0; return; }
+    int j = (x2 - c0) / (2 * per * stride);                 // 等差块心（末块除外）上的估计块号
+    if (j > n - 1) j = n - 1;
+    // 末块心不在等差数列上：各至多修正一步
+    while (j + 1 < n && atTileCenter2(j + 1, per, n, nSamples, stride) <= x2) ++j;
+    while (j > 0 && atTileCenter2(j, per, n, nSamples, stride) > x2) --j;
+    L = j;
+    R = (j + 1 < n) ? (j + 1) : (n - 1);
+    const int cl = atTileCenter2(L, per, n, nSamples, stride);
+    const int cr = atTileCenter2(R, per, n, nSamples, stride);
+    w8 = (R == L) ? 0 : (x2 - cl) * 256 / (cr - cl);
+}
+
+/// 像素 (x,y) 的阈值（整数级）：Tq＝各块平滑后阈值（1/16 级整数，行主序 nY×nX）；x、y 两向权重合并后两级取整
+AT_HD int atTileFieldSample(const int* Tq, int perX, int nX, int nSx, int perY, int nY, int nSy, int stride, int x, int y) {
+    int lx, rx, ax, ly, ry, ay;
+    atAxisInterp(x, stride, perX, nX, nSx, lx, rx, ax);
+    atAxisInterp(y, stride, perY, nY, nSy, ly, ry, ay);
+    const int acc = (256 - ax) * ((256 - ay) * Tq[ly * nX + lx] + ay * Tq[ry * nX + lx])
+                  + ax * ((256 - ay) * Tq[ly * nX + rx] + ay * Tq[ry * nX + rx]);
+    return (((acc + 32768) >> 16) + 8) >> 4;
+}
+
+/// 余量缩放权重（定点 Q8，256＝不缩放）：cref ≤ 0 → 256；否则 w = clip((P99.9−P50)/cref, 0, 1)。整数除法
+AT_HD int atMarginWeightQ8(int p50, int p999, int crefI) {
+    if (crefI <= 0) return 256;
+    const int d = (p999 - p50) * 256;
+    if (d <= 0) return 0;
+    return d / crefI > 256 ? 256 : d / crefI;
+}
+
+/// 取整到 1/16 级整数：floor(t·16 + 0.5)
+AT_HD int atQuantize16(float t) { return (int)(t * 16.f + 0.5f); }
+
+/// 块内公式（1/16 级整数）：线峰项＝min(k·P99.9, cap)（浮点单步，同 atThresholdRaw）；
+/// 背景项＝P50 + round(m·w)、P85 + round(m2·w)（m、m2 取 Q8 定点，全程整数）；再 max(·, tMin)。
+/// crefI=0 时与现役公式同值（差 1/16 级量化）。
+AT_HD int atTileThresholdQ(int p50, int p85, int p999, const AdaptiveThresholdParams& p, int crefI) {
+    const int w8 = atMarginWeightQ8(p50, p999, crefI);
+    const int mQ  = (int)(p.margin * 256.f + 0.5f);
+    const int m2Q = (int)(p.marginHigh * 256.f + 0.5f);
+    const int lo = (p50 + ((mQ * w8 + 32768) >> 16)) * 16;
+    const int hi = (p85 + ((m2Q * w8 + 32768) >> 16)) * 16;
+    float line = p.k * (float)p999;
+    if (line > p.cap) line = p.cap;
+    int t = atQuantize16(line);
+    if (t < lo) t = lo;
+    if (t < hi) t = hi;
+    const int tMinQ = atQuantize16(p.tMin);
+    if (t < tMinQ) t = tMinQ;
+    return t;
+}
+
+// ---------------------------------------------------------------------------
 // CPU 孪生（adaptive_threshold.cpp）：标定链 ScanThreshold 前端与测试用。
 // 采样点、定点高斯、分位、公式与 GPU 例程完全同源 → 同一帧 T 逐位相同。
 // ---------------------------------------------------------------------------

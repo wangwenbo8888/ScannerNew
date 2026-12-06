@@ -409,3 +409,91 @@ TEST(AdaptiveThreshold, TileParamsValidateRejectsBadValues) {
     EXPECT_THROW(AdaptiveThresholdParams::fromJson(nlohmann::json{{"adaptiveGridX", -3}}), std::invalid_argument);
     EXPECT_THROW(AdaptiveThresholdParams::fromJson(nlohmann::json{{"adaptiveMarginCref", 0.5}}), std::invalid_argument);
 }
+
+TEST(AdaptiveThreshold, TileSpanMatchesPrototypeRule) {
+    int per = 0, n = 0;
+    atTileSpan(844, 6, per, n);  EXPECT_EQ(per, 144); EXPECT_EQ(n, 6);    // 1688 宽 stride 2：块界 0,144,…,720,844
+    atTileSpan(700, 5, per, n);  EXPECT_EQ(per, 144); EXPECT_EQ(n, 5);
+    atTileSpan(844, 8, per, n);  EXPECT_EQ(per, 112); EXPECT_EQ(n, 8);
+    atTileSpan(844, 64, per, n); EXPECT_EQ(per, 16);  EXPECT_EQ(n, 52);
+    atTileSpan(100, 6, per, n);  EXPECT_EQ(per, 16);  EXPECT_EQ(n, 6);     // 末块 20 个样本
+    atTileSpan(8, 6, per, n);    EXPECT_EQ(n, 1);                         // 样本不足：单块
+    atTileSpan(844, 1, per, n);  EXPECT_EQ(n, 1);
+    atTileSpan(16, 4, per, n);   EXPECT_EQ(n, 1);
+    // 规则：整块对齐 16；末块吸收余数且不少于 16（样本不足 16 时＝全部）；提前收尾时再加一块凑不满 16
+    for (int nS : {17, 31, 32, 47, 100, 319, 320, 700, 844, 2048})
+        for (int g : {1, 2, 3, 6, 8, 16, 64}) {
+            atTileSpan(nS, g, per, n);
+            EXPECT_LE(n, g) << "nS=" << nS << " g=" << g;
+            for (int t = 1; t < n; ++t) EXPECT_EQ(t * per % kAtTileAlign, 0) << "nS=" << nS << " g=" << g;
+            EXPECT_GE(nS - (n - 1) * per, nS < kAtTileAlign ? nS : kAtTileAlign) << "nS=" << nS << " g=" << g;
+            if (n < g) EXPECT_LT(nS - (n - 1) * per - per, kAtTileAlign) << "nS=" << nS << " g=" << g;
+        }
+}
+
+TEST(AdaptiveThreshold, MarginWeightAndTileFormula) {
+    EXPECT_EQ(atMarginWeightQ8(11, 181, 150), 256);     // (181−11)·256/150 = 290 → 钳 256
+    EXPECT_EQ(atMarginWeightQ8(12, 146, 150), 228);     // 134·256/150 = 228.69 → 228
+    EXPECT_EQ(atMarginWeightQ8(1, 44, 150), 73);        // 43·256/150 = 73.4 → 73
+    EXPECT_EQ(atMarginWeightQ8(5, 3, 150), 0);          // 负对比度 → 0
+    EXPECT_EQ(atMarginWeightQ8(1, 44, 0), 256);         // cref ≤ 0 → 不缩放
+    AdaptiveThresholdParams p;                          // k .45 m 60 mHigh 35 cap 200 tMin 40
+    EXPECT_EQ(atCrefInt(p), 0);
+    EXPECT_EQ(atTileThresholdQ(88, 118, 255, p, 0), 153 * 16);                 // 不缩放：＝现役公式
+    EXPECT_EQ(atTileThresholdQ(7, 19, 242, p, 0), (int)(0.45f * 242.f * 16.f + 0.5f));
+    EXPECT_EQ(atTileThresholdQ(0, 0, 0, p, 0), 60 * 16);
+    EXPECT_EQ(atTileThresholdQ(0, 0, 255, p, 150), (int)(0.45f * 255.f * 16.f + 0.5f));   // 亮块：w=256，同现役
+    EXPECT_EQ(atTileThresholdQ(2, 3, 44, p, 150), 40 * 16);                    // 暗块：落到下限 tMin
+    EXPECT_EQ(atTileThresholdQ(12, 21, 146, p, 150), (int)(0.45f * 146.f * 16.f + 0.5f));  // w8=228：背景项 12+53=65、21+31=52 均低于线峰 65.7
+    p.marginCref = 149.6f;
+    EXPECT_EQ(atCrefInt(p), 150);
+}
+
+TEST(AdaptiveThreshold, TileInterpMatchesBruteForce) {
+    // 参考定义：块心 c(t)（半像素单位）；j＝最大的满足 c(j) ≤ 2x 的块号；2x < c(0) → 钳到块 0
+    for (int nS : {40, 100, 160, 321, 700, 844})
+        for (int g : {2, 3, 5, 6})
+            for (int stride : {1, 2, 4}) {
+                int per = 0, n = 0;
+                atTileSpan(nS, g, per, n);
+                auto c2 = [&](int t) { return atTileCenter2(t, per, n, nS, stride); };
+                const int npix = nS * stride + stride / 2;
+                for (int x = 0; x < npix; ++x) {
+                    int L = 0, R = 0, w8 = 0;
+                    atAxisInterp(x, stride, per, n, nS, L, R, w8);
+                    int j = 0;
+                    for (int t = 0; t < n; ++t) if (c2(t) <= 2 * x) j = t;
+                    const bool before = 2 * x < c2(0);
+                    const int eL = before ? 0 : j;
+                    const int eR = before ? 0 : (j + 1 < n ? j + 1 : n - 1);
+                    ASSERT_EQ(L, eL) << "nS=" << nS << " g=" << g << " s=" << stride << " x=" << x;
+                    ASSERT_EQ(R, eR) << "nS=" << nS << " g=" << g << " s=" << stride << " x=" << x;
+                    const int ew = (eR == eL) ? 0 : (2 * x - c2(eL)) * 256 / (c2(eR) - c2(eL));
+                    ASSERT_EQ(w8, ew) << "nS=" << nS << " g=" << g << " s=" << stride << " x=" << x;
+                    EXPECT_GE(w8, 0);
+                    EXPECT_LE(w8, 255);
+                }
+            }
+}
+
+TEST(AdaptiveThreshold, TileFieldSampleIsBilinearAndClamped) {
+    const int nSx = 844, nSy = 700, stride = 2, perX = 144, nX = 6, perY = 144, nY = 5;
+    // 常量场：处处等于该值
+    std::vector<int> flat((size_t)nX * nY, 100 * 16);
+    for (int y : {0, 1, 300, 1399}) for (int x : {0, 1, 900, 1687})
+        EXPECT_EQ(atTileFieldSample(flat.data(), perX, nX, nSx, perY, nY, nSy, stride, x, y), 100);
+    // 棋盘：块心处＝本块值（块心落在整数像素上，stride=2 时恒成立）
+    std::vector<int> Tq((size_t)nX * nY);
+    for (int t = 0; t < nX * nY; ++t) Tq[t] = (t % 2 ? 160 : 100) * 16;
+    for (int ty = 0; ty < nY; ++ty)
+        for (int tx = 0; tx < nX; ++tx) {
+            const int cx = atTileCenter2(tx, perX, nX, nSx, stride) / 2;
+            const int cy = atTileCenter2(ty, perY, nY, nSy, stride) / 2;
+            EXPECT_EQ(atTileFieldSample(Tq.data(), perX, nX, nSx, perY, nY, nSy, stride, cx, cy), Tq[ty * nX + tx] / 16);
+        }
+    // 值域：夹在两值之间（棋盘最小 100、最大 160）
+    for (int x = 0; x < 1688; x += 7) for (int y = 0; y < 1399; y += 11) {
+        const int v = atTileFieldSample(Tq.data(), perX, nX, nSx, perY, nY, nSy, stride, x, y);
+        EXPECT_GE(v, 100); EXPECT_LE(v, 160);
+    }
+}
