@@ -67,8 +67,11 @@ __global__ void fusedGaussianThresholdKernel(
 
     for (int j = ty; j < BH + 4; j += BH) {
         for (int i = tx; i < BW + 4; i += BW) {
-            int gx = min(max(blockIdx.x * BW + i - 2, 0), width - 1);
-            int gy = min(max(blockIdx.y * BH + j - 2, 0), height - 1);
+            // 261206 修复：blockIdx 是无符号类型，原式 blockIdx.x*BW+i-2 在最左线程块的左两列晕圈（i<2）回绕成极大值，
+            //   经 min/max 落到对侧边缘（x=width-1）；最上线程块的上两行晕圈同理落到 y=height-1。转有符号再钳位＝复制边界
+            //   （与 atFixedBlurGray / CPU 参考同语义）。影响面：每幅图最左两列、最上两行像素的高斯邻域取值
+            int gx = min(max((int)blockIdx.x * BW + i - 2, 0), width - 1);
+            int gy = min(max((int)blockIdx.y * BH + j - 2, 0), height - 1);
             smem[j][i] = src[gy * width + gx];
         }
 

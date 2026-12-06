@@ -395,6 +395,39 @@ cv::Mat runSep(LaserMarkingSeparationCUDA& sep, const cv::Mat& gray, cv::cuda::S
 }
 } // namespace
 
+// 第①步核的图像边界（261206 修复；此前是只报告的附带发现）：高斯 5×5 的越界邻域按「复制边界」取，与 atFixedBlurGray / refBlurSum 同语义。
+//   原码共享内存装载写作 blockIdx.x * BW + i - 2（无符号运算）：最左线程块的左两列晕圈、最上线程块的上两行晕圈下标回绕成极大值，
+//   经 min/max 后落到对侧边缘（x=width-1 / y=height-1）——对侧边缘比近侧亮时，最左一列/最上一行被算亮。
+//   场景：背景 0，仅右缘一列与下缘一行亮（255），阈值 50：正确 → 最左一列、最上一行全背景；回绕 → 它们变前景（(19+66)/351·255≈80>50）。
+//   覆盖标量阈值 / 整帧自适应（强制 T=50）/ 分块阈值场（强制 T=50）三种二值化模式，全图逐像素比。
+TEST_F(LaserMarkingSepTest, Step1BorderUsesReplicatedEdge) {
+    const int w = 100, h = 74;                                 // 非 16 的倍数：含不完整线程块
+    cv::Mat g(h, w, CV_8UC1, cv::Scalar(0));
+    g.col(w - 1).setTo(255);
+    g.row(h - 1).setTo(255);
+    const cv::Mat ref = refBinary(g, 50);
+    // 区分力：参考（复制边界）语义下，最左一列除紧挨亮底边的两个像素外全背景、最上一行除紧挨亮右边的两个像素外全背景
+    EXPECT_EQ(cv::countNonZero(ref.col(0).rowRange(0, h - 2)), 0);
+    EXPECT_EQ(cv::countNonZero(ref.row(0).colRange(0, w - 2)), 0);
+    EXPECT_EQ(cv::countNonZero(ref.col(w - 1)), h);            //           而亮边自身是前景
+    EXPECT_EQ(cv::countNonZero(ref.row(h - 1)), w);
+    cv::cuda::Stream stream;
+    LaserMarkingSeparationParams pf; pf.threshold = 50; pf.adaptive.enabled = false;
+    LaserMarkingSeparationCUDA sepF(pf);
+    EXPECT_EQ(cv::countNonZero(runSep(sepF, g, stream) != ref), 0) << "scalar threshold";
+    LaserMarkingSeparationParams pa; pa.threshold = 50; pa.adaptive.enabled = true; pa.adaptive.emaAlpha = 1.f;
+    pa.adaptive.tMin = 50.f; pa.adaptive.cap = 50.f; pa.adaptive.margin = 0.f; pa.adaptive.marginHigh = 0.f;
+    LaserMarkingSeparationCUDA sepA(pa);                       // 整帧自适应（1×1 走现役路径）
+    const cv::Mat binA = runSep(sepA, g, stream);
+    AdaptiveThresholdStats st;
+    ASSERT_TRUE(sepA.ReadAdaptiveThresholdDiag(st));
+    ASSERT_EQ(st.threshold, 50);
+    EXPECT_EQ(cv::countNonZero(binA != refBinary(g, st.threshold)), 0) << "adaptive 1x1";
+    LaserMarkingSeparationParams pt = pa; pt.adaptive.gridX = 3; pt.adaptive.gridY = 2;   // 分块阈值场
+    LaserMarkingSeparationCUDA sepT(pt);
+    EXPECT_EQ(cv::countNonZero(runSep(sepT, g, stream) != ref), 0) << "tiled field";
+}
+
 TEST_F(LaserMarkingSepTest, AdaptiveKeysJsonRoundtripAndDefaultOn) {
     EXPECT_TRUE(params_.adaptive.enabled);           // 261202 人工决定：默认开
     auto j = params_.toJson();
@@ -741,11 +774,10 @@ cv::Mat refBinaryField(const cv::Mat& gray, const std::vector<int>& field) {
             b.at<uint8_t>(y, x) = refBlurSum(gray, x, y) > (long long)field[(size_t)y * gray.cols + x] * 72900 ? 255 : 0;
     return b;
 }
-// 只比内部（x≥2、y≥2）：产线第①步核的 smem 装载表达式是无符号运算，最左两列/最上两行把对侧边缘当邻域
-// （261206 附带发现，只报告未修）；参考按文档语义（复制边界），内部两者一致
-int diffInterior(const cv::Mat& a, const cv::Mat& b) {
-    const cv::Rect inner(2, 2, a.cols - 2, a.rows - 2);
-    return cv::countNonZero(a(inner) != b(inner));
+// 全图逐像素比。261206 起含最左两列/最上两行：此前第①步核在这里有无符号下标回绕（见 Step1BorderUsesReplicatedEdge），
+// 旧用例因此只比内部（diffInterior）；修复后参考（复制边界语义）与核全图一致
+int diffAll(const cv::Mat& a, const cv::Mat& b) {
+    return cv::countNonZero(a != b);
 }
 } // namespace
 
@@ -798,10 +830,10 @@ TEST_F(LaserMarkingSepTest, TiledForcedTEqualsFixedPath) {
     EXPECT_TRUE(sepA.ReadAdaptiveTileThresholds(tileT, nX, nY));
     ASSERT_EQ(tileT.size(), (size_t)(nX * nY));
     for (int t : tileT) EXPECT_EQ(t, 150);
-    EXPECT_EQ(diffInterior(ba, bf), 0);
+    EXPECT_EQ(diffAll(ba, bf), 0);
 }
 
-// 分块 GPU ≡ CPU 孪生：各块 T 与二值图（内部）逐像素一致；GpuMat 直输路径同值
+// 分块 GPU ≡ CPU 孪生：各块 T 与二值图（全图）逐像素一致；GpuMat 直输路径同值
 TEST_F(LaserMarkingSepTest, TiledGpuMatchesCpuTwin) {
     struct Case { int w, h; uint8_t bg, lv; int stride, gx, gy; float cref; };
     const Case cases[] = {
@@ -828,13 +860,13 @@ TEST_F(LaserMarkingSepTest, TiledGpuMatchesCpuTwin) {
         ASSERT_EQ(tileT.size(), cpu.Tq.size());
         // 261206 勘误：诊断口返回钳到 255 的生效阈值（同二值化核、同 ReadAdaptiveThresholdDiag）；CPU 孪生 Tq 不钳（P85+35 可超 255）
         for (size_t t = 0; t < tileT.size(); ++t) EXPECT_EQ(tileT[t], std::min(255, (cpu.Tq[t] + 8) >> 4)) << "w=" << c.w << " tile=" << t;
-        EXPECT_EQ(diffInterior(bin, refBinaryField(g, field)), 0) << "w=" << c.w << " stride=" << c.stride;
+        EXPECT_EQ(diffAll(bin, refBinaryField(g, field)), 0) << "w=" << c.w << " stride=" << c.stride;
         cv::cuda::GpuMat dGray; dGray.upload(g, stream);
         auto r = sep.Execute(dGray, stream);
         stream.waitForCompletion();
         ASSERT_TRUE(r.success) << r.message;
         cv::Mat bin2; r.d_step1_binary->download(bin2, stream); stream.waitForCompletion();
-        EXPECT_EQ(diffInterior(bin2, refBinaryField(g, field)), 0) << "GpuMat path w=" << c.w;
+        EXPECT_EQ(diffAll(bin2, refBinaryField(g, field)), 0) << "GpuMat path w=" << c.w;
     }
 }
 
@@ -921,7 +953,7 @@ TEST_F(LaserMarkingSepTest, TiledBigGraphReplayKeepsTileEma) {
         for (size_t t = 0; t < tileT.size(); ++t) EXPECT_EQ(tileT[t], (cpu.Tq[t] + 8) >> 4) << "i=" << i << " tile=" << t;
     }
     cv::Mat bin; sep.MakeShell().d_step1_binary->download(bin, stream); stream.waitForCompletion();
-    EXPECT_EQ(diffInterior(bin, refBinaryField(frames.back(), field)), 0);
+    EXPECT_EQ(diffAll(bin, refBinaryField(frames.back(), field)), 0);
     cudaGraphExecDestroy(exec);
     cudaGraphDestroy(graph);
 }
@@ -996,13 +1028,13 @@ TEST_F(LaserMarkingSepTest, TwoScaleGpuMatchesCpuTwin) {
         ASSERT_EQ(nX, cpu.cNX); ASSERT_EQ(nY, cpu.cNY);
         ASSERT_EQ(cellT.size(), cpu.cq.size());
         for (size_t t = 0; t < cellT.size(); ++t) EXPECT_EQ(cellT[t], std::min(255, (cpu.cq[t] + 8) >> 4)) << "w=" << c.w << " cell=" << t;
-        EXPECT_EQ(diffInterior(bin, refBinaryField(g, field)), 0) << "w=" << c.w << " stride=" << c.stride;
+        EXPECT_EQ(diffAll(bin, refBinaryField(g, field)), 0) << "w=" << c.w << " stride=" << c.stride;
         cv::cuda::GpuMat dGray; dGray.upload(g, stream);
         auto r = sep.Execute(dGray, stream);
         stream.waitForCompletion();
         ASSERT_TRUE(r.success) << r.message;
         cv::Mat bin2; r.d_step1_binary->download(bin2, stream); stream.waitForCompletion();
-        EXPECT_EQ(diffInterior(bin2, refBinaryField(g, field)), 0) << "GpuMat path w=" << c.w;
+        EXPECT_EQ(diffAll(bin2, refBinaryField(g, field)), 0) << "GpuMat path w=" << c.w;
     }
 }
 
@@ -1073,7 +1105,7 @@ TEST_F(LaserMarkingSepTest, TwoScaleBigGraphReplayKeepsCellEma) {
         for (size_t t = 0; t < cellT.size(); ++t) EXPECT_EQ(cellT[t], std::min(255, (cpu.cq[t] + 8) >> 4)) << "i=" << i << " cell=" << t;
     }
     cv::Mat bin; sep.MakeShell().d_step1_binary->download(bin, stream); stream.waitForCompletion();
-    EXPECT_EQ(diffInterior(bin, refBinaryField(frames.back(), field)), 0);
+    EXPECT_EQ(diffAll(bin, refBinaryField(frames.back(), field)), 0);
     cudaGraphExecDestroy(exec);
     cudaGraphDestroy(graph);
 }
