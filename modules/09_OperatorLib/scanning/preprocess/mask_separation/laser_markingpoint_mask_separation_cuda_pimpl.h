@@ -84,7 +84,26 @@ struct LaserMarkingSeparationCUDA::Impl {
     float* d_emaT_ = nullptr;
     int* d_Tq_ = nullptr;
     int* d_diagT_ = nullptr;
+    int* d_p50T_ = nullptr;      // 各块 P50（紧凑行主序；两尺度的小块 T 核插值用）
+    int* d_p85T_ = nullptr;      // 各块 P85（同上）
     bool readAdaptiveTilesDiag(std::vector<int>& tileT, int& nX, int& nY) const;
+
+    // 【261206 实验·两尺度】小块状态——按当前图像尺寸所需的小块数分配（容量只增不减）；尺寸/步长/小块边长变了 →
+    //   小块状态回首帧。只在配置路径分配（warmup / SetParams / 首帧与尺寸变化——都在图捕获之前），飞行中零分配零回读：
+    //   d_histC_ 各小块 256bin 直方图（小块峰值核读后自清零）  d_pk_ 各小块峰值  d_useC_ 各小块是否降阈值（诊断）
+    //   d_emaC_ 各小块平滑状态（<0＝首帧）  d_Tqc_ 各小块阈值（1/16 级整数，二值化核读）
+    unsigned int* d_histC_ = nullptr;
+    int* d_pk_ = nullptr;
+    int* d_useC_ = nullptr;
+    float* d_emaC_ = nullptr;
+    int* d_Tqc_ = nullptr;
+    int   cellCap_ = 0;                        // 已分配的小块数容量
+    int   cellCfg_[4] = {0, 0, 0, 0};          // 小块状态对应的（行数、列数、步长、小块边长）；全 0＝未就绪
+    void ensureAdaptiveCells(int rows, int cols, cudaStream_t st);   // 未就绪/配置变了 → 分配（如需）＋状态回首帧（流内发射）
+    void freeAdaptiveCells();
+    void resetAdaptiveCells(cudaStream_t st);          // 直方图清零＋各小块 EMA 置首帧（流内发射）
+    bool cellsReady(int rows, int cols) const;         // 小块状态与当前尺寸/参数一致（executePipeline 每帧检查，纯主机比较）
+    bool readAdaptiveCellsDiag(std::vector<int>& cellT, int& nX, int& nY) const;
 
     LaserMarkingSeparationResult separate(const cv::Mat& grayImage,
                                           cv::cuda::Stream& stream);

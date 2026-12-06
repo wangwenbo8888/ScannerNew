@@ -46,6 +46,19 @@ void AdaptiveThresholdParams::validate() const {
     if (!(marginCref <= 0.f || (marginCref >= 1.f && marginCref <= 1000.f)))   // NaN 也拦
         throw std::invalid_argument("AdaptiveThresholdParams::marginCref must be <= 0 (off) or in [1, 1000], got "
                                     + std::to_string(marginCref));
+    // 261206 实验·两尺度：小块边长须是 16 的倍数（直方图核一个线程块＝16 个采样）；0＝关
+    if (peakCell < 0 || peakCell > 4096 || peakCell % kAtTileAlign != 0)
+        throw std::invalid_argument("AdaptiveThresholdParams::peakCell must be 0 or a multiple of 16 in [16, 4096], got "
+                                    + std::to_string(peakCell));
+    if (peakPermille < 1 || peakPermille > 1000)
+        throw std::invalid_argument("AdaptiveThresholdParams::peakPermille must be [1, 1000], got "
+                                    + std::to_string(peakPermille));
+    if (peakProminence < 0 || peakProminence > 255)
+        throw std::invalid_argument("AdaptiveThresholdParams::peakProminence must be [0, 255], got "
+                                    + std::to_string(peakProminence));
+    if (peakShadow < 0 || peakShadow > 255)
+        throw std::invalid_argument("AdaptiveThresholdParams::peakShadow must be [0, 255], got "
+                                    + std::to_string(peakShadow));
 }
 
 nlohmann::json AdaptiveThresholdParams::toJson() const {
@@ -61,7 +74,11 @@ nlohmann::json AdaptiveThresholdParams::toJson() const {
         {"adaptiveStride", stride},
         {"adaptiveGridX", gridX},
         {"adaptiveGridY", gridY},
-        {"adaptiveMarginCref", marginCref}
+        {"adaptiveMarginCref", marginCref},
+        {"adaptivePeakCell", peakCell},
+        {"adaptivePeakPermille", peakPermille},
+        {"adaptivePeakProminence", peakProminence},
+        {"adaptivePeakShadow", peakShadow}
     };
 }
 
@@ -82,6 +99,10 @@ AdaptiveThresholdParams AdaptiveThresholdParams::fromJson(const nlohmann::json& 
     rd("adaptiveGridX", p.gridX);
     rd("adaptiveGridY", p.gridY);
     rd("adaptiveMarginCref", p.marginCref);
+    rd("adaptivePeakCell", p.peakCell);
+    rd("adaptivePeakPermille", p.peakPermille);
+    rd("adaptivePeakProminence", p.peakProminence);
+    rd("adaptivePeakShadow", p.peakShadow);
     p.validate();
     return p;
 }
@@ -149,13 +170,23 @@ AdaptiveThresholdTiles computeAdaptiveThresholdFieldHost(const uint8_t* src, int
         state.emaTiles.assign((size_t)n, -1.f);
         state.tileNX = nX; state.tileNY = nY;
     }
-    // 各块直方图：采样点集合与 GPU 直方图核严格相同（x = s/2 + i·s；块号＝样本下标 / per）
+    // 两尺度（261206 实验）：小块网格——峰值的来源；背景分位（P50/P85）与基准阈值 Tq 仍用上面的大块
+    const bool two = atIsTwoScale(p);
+    const int cell = p.peakCell;
+    const int cNX = two ? atCellCount(nSx, cell) : 0, cNY = two ? atCellCount(nSy, cell) : 0;
+    const size_t nc = (size_t)cNX * cNY;
+    // 各块直方图：采样点集合与 GPU 直方图核严格相同（x = s/2 + i·s；块号＝样本下标 / per）；两尺度时同一趟累加小块直方图
     std::vector<unsigned int> hist((size_t)n * 256, 0u);
+    std::vector<unsigned int> ch(two ? nc * 256 : 0, 0u);
     for (int y = s / 2; y < height; y += s) {
-        const int ty = std::min(((y - s / 2) / s) / perY, nY - 1);
+        const int sy = (y - s / 2) / s;
+        const int ty = std::min(sy / perY, nY - 1);
         for (int x = s / 2; x < width; x += s) {
-            const int tx = std::min(((x - s / 2) / s) / perX, nX - 1);
-            ++hist[(size_t)(ty * nX + tx) * 256 + atFixedBlurGray(src, width, height, step, x, y)];
+            const int sx = (x - s / 2) / s;
+            const int tx = std::min(sx / perX, nX - 1);
+            const int v = atFixedBlurGray(src, width, height, step, x, y);
+            ++hist[(size_t)(ty * nX + tx) * 256 + v];
+            if (two) ++ch[(size_t)(std::min(sy / cell, cNY - 1) * cNX + std::min(sx / cell, cNX - 1)) * 256 + v];
         }
     }
     AdaptiveThresholdTiles out;
@@ -172,14 +203,57 @@ AdaptiveThresholdTiles computeAdaptiveThresholdFieldHost(const uint8_t* src, int
         state.emaTiles[t] = sm;
         out.Tq[t] = atQuantize16(sm);
     }
+    // —— 两尺度：小块峰值 → 降阈值门（显著 ∧ 不在更亮邻块的阴影里）→ 小块原始阈值
+    //     （降：现役公式但线峰项/w 用小块峰值；否则：大块平滑后 Tq 插值到小块块心）→ 各小块 EMA
+    if (two) {
+        out.cNX = cNX; out.cNY = cNY;
+        out.cpk.assign(nc, 0); out.cp50.assign(nc, 0); out.cp85.assign(nc, 0); out.ctc.assign(nc, 0);
+        out.cuse.assign(nc, 0); out.craw.assign(nc, 0); out.cq.assign(nc, 0);
+        if (state.cellNX != cNX || state.cellNY != cNY || state.emaCells.size() != nc) {   // 网格变了 → 状态回首帧
+            state.emaCells.assign(nc, -1.f);
+            state.cellNX = cNX; state.cellNY = cNY;
+        }
+        for (int ty = 0; ty < cNY; ++ty)
+            for (int tx = 0; tx < cNX; ++tx) {
+                const size_t i = (size_t)ty * cNX + tx;
+                out.cpk[i] = atPercentileFromHist(ch.data() + i * 256, (unsigned)p.peakPermille, 1000u);
+                out.cp50[i] = atCellCenterStat(out.p50.data(), perX, nX, nSx, perY, nY, nSy, s, cell, cNX, cNY, tx, ty);
+                out.cp85[i] = atCellCenterStat(out.p85.data(), perX, nX, nSx, perY, nY, nSy, s, cell, cNX, cNY, tx, ty);
+                out.ctc[i]  = atCellCenterStat(out.Tq.data(),  perX, nX, nSx, perY, nY, nSy, s, cell, cNX, cNY, tx, ty);
+            }
+        for (int ty = 0; ty < cNY; ++ty)
+            for (int tx = 0; tx < cNX; ++tx) {
+                const size_t i = (size_t)ty * cNX + tx;
+                int nbMax = 0;                       // 8 邻域最大峰值（图边外没有的邻块不参与）
+                for (int dy = -1; dy <= 1; ++dy) {
+                    const int yy = ty + dy;
+                    if (yy < 0 || yy >= cNY) continue;
+                    for (int dx = -1; dx <= 1; ++dx) {
+                        const int xx = tx + dx;
+                        if (xx < 0 || xx >= cNX) continue;
+                        nbMax = std::max(nbMax, out.cpk[(size_t)yy * cNX + xx]);
+                    }
+                }
+                const bool use = atCellLowers(out.cpk[i], out.cp50[i], nbMax, p);
+                out.cuse[i] = use ? 1 : 0;
+                out.craw[i] = use ? atTileThresholdQ(out.cp50[i], out.cp85[i], out.cpk[i], p, crefI) : out.ctc[i];
+                const float sm = atSmooth((float)out.craw[i] * (1.f / 16.f), state.emaCells[i], p);   // 原始值＝1/16 级整数折回浮点（精确）
+                state.emaCells[i] = sm;
+                out.cq[i] = atQuantize16(sm);
+            }
+    }
     // 逐像素阈值：与 atTileFieldSample 同一算式；按可分离性先算每列/每行的插值参数，内层只做取值与加权
+    //   【两尺度】场取自小块（per＝cell、块数 cNX/cNY）；单尺度取自大块（算式不变）
+    const int fPerX = two ? cell : perX, fPerY = two ? cell : perY;
+    const int fNX = two ? cNX : nX, fNY = two ? cNY : nY;
+    const int* fq = two ? out.cq.data() : out.Tq.data();
     std::vector<int> lx((size_t)width), rx((size_t)width), ax((size_t)width);
     std::vector<int> ly((size_t)height), ry((size_t)height), ay((size_t)height);
-    for (int x = 0; x < width; ++x) atAxisInterp(x, s, perX, nX, nSx, lx[(size_t)x], rx[(size_t)x], ax[(size_t)x]);
-    for (int y = 0; y < height; ++y) atAxisInterp(y, s, perY, nY, nSy, ly[(size_t)y], ry[(size_t)y], ay[(size_t)y]);
+    for (int x = 0; x < width; ++x) atAxisInterp(x, s, fPerX, fNX, nSx, lx[(size_t)x], rx[(size_t)x], ax[(size_t)x]);
+    for (int y = 0; y < height; ++y) atAxisInterp(y, s, fPerY, fNY, nSy, ly[(size_t)y], ry[(size_t)y], ay[(size_t)y]);
     for (int y = 0; y < height; ++y) {
-        const int* rowL = out.Tq.data() + (size_t)ly[(size_t)y] * nX;
-        const int* rowR = out.Tq.data() + (size_t)ry[(size_t)y] * nX;
+        const int* rowL = fq + (size_t)ly[(size_t)y] * fNX;
+        const int* rowR = fq + (size_t)ry[(size_t)y] * fNX;
         const int a = ay[(size_t)y];
         int* f = field + (size_t)y * width;
         for (int x = 0; x < width; ++x) {

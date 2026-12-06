@@ -925,4 +925,185 @@ TEST_F(LaserMarkingSepTest, TiledBigGraphReplayKeepsTileEma) {
     cudaGraphExecDestroy(exec);
     cudaGraphDestroy(graph);
 }
+
+// ============================================================
+// 261206 实验·两尺度阈值（线峰项/余量权重用小块峰值；共用层用例见 core/common/tests/test_adaptive_threshold.cpp）
+// ============================================================
+TEST_F(LaserMarkingSepTest, TwoScaleKeysJsonRoundtripAndDefaultOff) {
+    EXPECT_EQ(params_.adaptive.peakCell, 0);
+    EXPECT_EQ(params_.adaptive.peakPermille, 990);
+    EXPECT_EQ(params_.adaptive.peakProminence, 40);
+    EXPECT_EQ(params_.adaptive.peakShadow, 60);
+    const auto j0 = params_.toJson();
+    EXPECT_EQ(j0.at("adaptivePeakCell"), 0);
+    EXPECT_EQ(j0.at("adaptivePeakPermille"), 990);
+    EXPECT_EQ(j0.at("adaptivePeakProminence"), 40);
+    EXPECT_EQ(j0.at("adaptivePeakShadow"), 60);
+    params_.adaptive.peakCell = 16; params_.adaptive.peakPermille = 999;
+    params_.adaptive.peakProminence = 30; params_.adaptive.peakShadow = 45;
+    const auto restored = LaserMarkingSeparationParams::fromJson(params_.toJson());
+    EXPECT_EQ(restored.adaptive.peakCell, 16);
+    EXPECT_EQ(restored.adaptive.peakPermille, 999);
+    EXPECT_EQ(restored.adaptive.peakProminence, 30);
+    EXPECT_EQ(restored.adaptive.peakShadow, 45);
+    const auto old = LaserMarkingSeparationParams::fromJson(nlohmann::json{{"threshold", 150}});   // 旧 config：四键缺省
+    EXPECT_EQ(old.adaptive.peakCell, 0); EXPECT_EQ(old.adaptive.peakPermille, 990);
+    EXPECT_EQ(old.adaptive.peakProminence, 40); EXPECT_EQ(old.adaptive.peakShadow, 60);
+    EXPECT_THROW(LaserMarkingSeparationParams::fromJson(nlohmann::json{{"adaptivePeakCell", 24}}), std::invalid_argument);
+    EXPECT_THROW(LaserMarkingSeparationParams::fromJson(nlohmann::json{{"adaptivePeakPermille", 0}}), std::invalid_argument);
+    LaserMarkingSeparationCUDA sep(params_);
+    LaserMarkingSeparationParams bad = params_; bad.adaptive.peakProminence = 256;
+    EXPECT_THROW(sep.SetParams(bad), std::invalid_argument);
+}
+
+// 关闭（缺省）：没有小块诊断；分块诊断照常（＝定稿 C 的行为）
+TEST_F(LaserMarkingSepTest, TwoScaleOffHasNoCells) {
+    LaserMarkingSeparationParams p; p.adaptive.gridX = 3; p.adaptive.gridY = 2; p.adaptive.marginCref = 150.f;
+    LaserMarkingSeparationCUDA sep(p);
+    cv::cuda::Stream stream;
+    runSep(sep, laserScene(4, 120), stream);
+    std::vector<int> cellT; int nX = 0, nY = 0;
+    EXPECT_FALSE(sep.ReadAdaptiveCellThresholds(cellT, nX, nY));
+    std::vector<int> tileT;
+    EXPECT_TRUE(sep.ReadAdaptiveTileThresholds(tileT, nX, nY));
+}
+
+// 两尺度 GPU ≡ CPU 孪生：各小块 T 与二值图（内部）逐像素一致；GpuMat 直输路径同值；warmup 不污染首帧
+TEST_F(LaserMarkingSepTest, TwoScaleGpuMatchesCpuTwin) {
+    struct Case { int w, h; uint8_t bg, lv; int stride, gx, gy, cell, pm; };
+    const Case cases[] = {
+        {320, 240, 4, 120, 2, 6, 5, 16, 990}, {320, 240, 4, 200, 2, 1, 1, 16, 999}, {321, 241, 88, 255, 2, 3, 2, 32, 990},
+        {100, 60, 30, 180, 4, 4, 3, 16, 950}, {64, 64, 0, 90, 1, 2, 2, 16, 999}, {240, 320, 120, 255, 3, 2, 2, 48, 990},
+    };
+    for (const auto& c : cases) {
+        cv::Mat g(c.h, c.w, CV_8UC1, cv::Scalar(c.bg));
+        cv::rectangle(g, cv::Rect(c.w / 4, 0, 5, c.h), cv::Scalar(c.lv), -1);
+        cv::rectangle(g, cv::Rect(2 * c.w / 4, 0, 5, c.h), cv::Scalar(c.lv), -1);
+        cv::circle(g, cv::Point(c.w / 2, c.h / 2), std::max(3, std::min(17, c.h / 4)), cv::Scalar(c.lv), -1);
+        LaserMarkingSeparationParams p; p.threshold = 150; p.adaptive.enabled = true;
+        p.adaptive.stride = c.stride; p.adaptive.emaAlpha = 1.f;
+        p.adaptive.gridX = c.gx; p.adaptive.gridY = c.gy; p.adaptive.marginCref = 150.f;
+        p.adaptive.peakCell = c.cell; p.adaptive.peakPermille = c.pm;
+        LaserMarkingSeparationCUDA sep(p);
+        sep.Warmup(c.h, c.w);
+        cv::cuda::Stream stream;
+        const cv::Mat bin = runSep(sep, g, stream);
+        std::vector<int> cellT; int nX = 0, nY = 0;
+        ASSERT_TRUE(sep.ReadAdaptiveCellThresholds(cellT, nX, nY)) << "w=" << c.w;
+        std::vector<int> field((size_t)c.w * c.h);
+        AdaptiveThresholdState hs;
+        const auto cpu = computeAdaptiveThresholdFieldHost(g.ptr<uint8_t>(), c.w, c.h, (int)g.step, p.adaptive, hs, field.data());
+        ASSERT_EQ(nX, cpu.cNX); ASSERT_EQ(nY, cpu.cNY);
+        ASSERT_EQ(cellT.size(), cpu.cq.size());
+        for (size_t t = 0; t < cellT.size(); ++t) EXPECT_EQ(cellT[t], std::min(255, (cpu.cq[t] + 8) >> 4)) << "w=" << c.w << " cell=" << t;
+        EXPECT_EQ(diffInterior(bin, refBinaryField(g, field)), 0) << "w=" << c.w << " stride=" << c.stride;
+        cv::cuda::GpuMat dGray; dGray.upload(g, stream);
+        auto r = sep.Execute(dGray, stream);
+        stream.waitForCompletion();
+        ASSERT_TRUE(r.success) << r.message;
+        cv::Mat bin2; r.d_step1_binary->download(bin2, stream); stream.waitForCompletion();
+        EXPECT_EQ(diffInterior(bin2, refBinaryField(g, field)), 0) << "GpuMat path w=" << c.w;
+    }
+}
+
+// 行为用例（算子级）：一条亮线和一个暗圆点同在一个大块（1×1）里、相隔超过一个小块
+//   单尺度：大块 P99.9 被亮线撑到 255 → 线峰项 0.45·255≈115 → 暗圆点（峰值 70）进不了标志点掩膜
+//   两尺度（小块 16 个样本＝32px；缺省 P99/显著 40/阴影 60）：圆点所在的小块显著、不在阴影里 → 阈值落到下限 40 → 进标志点掩膜；
+//                                                          亮线所在小块阈值不变 → 仍在激光掩膜
+TEST_F(LaserMarkingSepTest, TwoScaleRescuesDimMarkerBesideBrightLine) {
+    cv::Mat g(256, 512, CV_8UC1, cv::Scalar(10));
+    cv::rectangle(g, cv::Rect(60, 0, 6, 256), cv::Scalar(255), -1);
+    cv::circle(g, cv::Point(360, 128), 17, cv::Scalar(70), -1);
+    auto run = [&](const LaserMarkingSeparationParams& p, cv::Mat& bin, cv::Mat& laser, cv::Mat& mark) {
+        LaserMarkingSeparationCUDA sep(p);
+        cv::cuda::Stream stream;
+        auto r = sep.Execute(g, stream);
+        stream.waitForCompletion();
+        ASSERT_TRUE(r.success) << r.message;
+        r.d_step1_binary->download(bin, stream);
+        r.d_laserMask->download(laser, stream);
+        r.d_markingPointMask->download(mark, stream);
+        stream.waitForCompletion();
+    };
+    LaserMarkingSeparationParams p0; p0.adaptive.emaAlpha = 1.f; p0.adaptive.marginCref = 150.f;   // 单尺度（1×1＋cref）
+    LaserMarkingSeparationParams p1 = p0; p1.adaptive.peakCell = 16;                              // 两尺度
+    cv::Mat bin0, laser0, mark0, bin1, laser1, mark1;
+    run(p0, bin0, laser0, mark0);
+    run(p1, bin1, laser1, mark1);
+    EXPECT_EQ(bin0.at<uint8_t>(128, 360), 0);       // 单尺度：暗圆点过不了阈
+    EXPECT_EQ(mark0.at<uint8_t>(128, 360), 0);
+    EXPECT_GT(bin1.at<uint8_t>(128, 360), 0);       // 两尺度：暗圆点过阈
+    EXPECT_GT(mark1.at<uint8_t>(128, 360), 0);      //        进标志点掩膜
+    EXPECT_GT(laser1.at<uint8_t>(128, 62), 0);      // 亮线仍在激光掩膜（两尺度）
+    EXPECT_GT(laser0.at<uint8_t>(128, 62), 0);      // （单尺度）
+    EXPECT_EQ(mark1.at<uint8_t>(128, 62), 0);       // 亮线不进标志点掩膜
+    EXPECT_EQ(mark0.at<uint8_t>(128, 62), 0);
+}
+
+// 07 大图路径：两尺度下 EmitPipelineBody 捕获一次、多帧重放——各小块 EMA 在显存里跨帧演进，逐帧与 CPU 孪生一致
+TEST_F(LaserMarkingSepTest, TwoScaleBigGraphReplayKeepsCellEma) {
+    LaserMarkingSeparationParams p; p.threshold = 150; p.adaptive.gridX = 2; p.adaptive.gridY = 2;
+    p.adaptive.marginCref = 150.f; p.adaptive.peakCell = 16;                                       // α=0.25
+    LaserMarkingSeparationCUDA sep(p);
+    sep.Warmup(240, 320);
+    cv::cuda::Stream stream;
+    const cudaStream_t cs = cv::cuda::StreamAccessor::getStream(stream);
+    const std::vector<cv::Mat> frames = {laserScene(4, 120), laserScene(4, 200), laserScene(120, 255), laserScene(4, 120)};
+    std::vector<cv::cuda::GpuMat> d(frames.size());
+    for (size_t i = 0; i < frames.size(); ++i) d[i].upload(frames[i], stream);
+    stream.waitForCompletion();
+    ASSERT_EQ(cudaStreamBeginCapture(cs, cudaStreamCaptureModeThreadLocal), cudaSuccess);
+    sep.EmitPipelineBody(d[0], stream);
+    cudaGraph_t graph = nullptr; cudaGraphExec_t exec = nullptr;
+    ASSERT_EQ(cudaStreamEndCapture(cs, &graph), cudaSuccess);
+    ASSERT_EQ(cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0), cudaSuccess);
+    AdaptiveThresholdState ref;
+    std::vector<int> field;                     // 最后一帧的参考阈值场
+    for (size_t i = 0; i < frames.size(); ++i) {
+        if (i > 0) d[i].copyTo(d[0], stream);
+        ASSERT_EQ(cudaGraphLaunch(exec, cs), cudaSuccess);
+        ASSERT_EQ(cudaStreamSynchronize(cs), cudaSuccess);
+        std::vector<int> cellT; int nX = 0, nY = 0;
+        ASSERT_TRUE(sep.ReadAdaptiveCellThresholds(cellT, nX, nY)) << "i=" << i;
+        field.assign(frames[i].total(), 0);
+        const auto cpu = computeAdaptiveThresholdFieldHost(frames[i].ptr<uint8_t>(), frames[i].cols, frames[i].rows,
+                                                           (int)frames[i].step, p.adaptive, ref, field.data());
+        ASSERT_EQ(nX, cpu.cNX); ASSERT_EQ(nY, cpu.cNY);
+        ASSERT_EQ(cellT.size(), cpu.cq.size()) << "i=" << i;
+        for (size_t t = 0; t < cellT.size(); ++t) EXPECT_EQ(cellT[t], std::min(255, (cpu.cq[t] + 8) >> 4)) << "i=" << i << " cell=" << t;
+    }
+    cv::Mat bin; sep.MakeShell().d_step1_binary->download(bin, stream); stream.waitForCompletion();
+    EXPECT_EQ(diffInterior(bin, refBinaryField(frames.back(), field)), 0);
+    cudaGraphExecDestroy(exec);
+    cudaGraphDestroy(graph);
+}
+
+// 换图像尺寸：小块网格变了 → 小块平滑状态回首帧（与全新实例逐位同），不残留上一尺寸的状态
+//   （大块状态在尺寸变化时是否重置是既有挂账、由人定——本用例取两帧大块原始阈值相同的内容，只考核小块：
+//    第一帧后各小块状态都是 67/68/70；第二帧暗圆点所在小块原始阈值 40，与之相差不到跳变门限 40 → 走平滑路径：
+//    不重置会得到 60 上下，重置得到 40）
+TEST_F(LaserMarkingSepTest, TwoScaleSizeChangeResetsCellState) {
+    LaserMarkingSeparationParams p; p.threshold = 150; p.adaptive.marginCref = 150.f; p.adaptive.peakCell = 16;   // 1×1 大块，α=0.25
+    cv::Mat a(240, 320, CV_8UC1, cv::Scalar(10));                   // 320×240 → 160×120 样本 → 小块 10×7
+    cv::rectangle(a, cv::Rect(60, 0, 6, 240), cv::Scalar(150), -1);
+    cv::Mat b(242, 322, CV_8UC1, cv::Scalar(10));                   // 322×242 → 161×121 样本 → 小块 10×7（末块各多 1 个样本）
+    cv::rectangle(b, cv::Rect(60, 0, 6, 242), cv::Scalar(150), -1);
+    cv::circle(b, cv::Point(260, 120), 15, cv::Scalar(80), -1);    // 暗圆点：占全帧 0.9%，不改整帧分位；所在小块 (8,3) 降阈值
+    LaserMarkingSeparationCUDA sep(p);
+    cv::cuda::Stream stream;
+    runSep(sep, a, stream);
+    runSep(sep, b, stream);
+    std::vector<int> cellT; int nX = 0, nY = 0;
+    ASSERT_TRUE(sep.ReadAdaptiveCellThresholds(cellT, nX, nY));
+    ASSERT_EQ(nX, 10); ASSERT_EQ(nY, 7);
+    LaserMarkingSeparationCUDA fresh(p);
+    fresh.Warmup(242, 322);
+    runSep(fresh, b, stream);
+    std::vector<int> cellF; int fX = 0, fY = 0;
+    ASSERT_TRUE(fresh.ReadAdaptiveCellThresholds(cellF, fX, fY));
+    ASSERT_EQ(cellT.size(), cellF.size());
+    for (size_t i = 0; i < cellT.size(); ++i) EXPECT_EQ(cellT[i], cellF[i]) << "cell=" << i;
+    EXPECT_EQ(cellF[3 * 10 + 8], 40);                              // 区分力：全新实例在该小块确实降到下限
+    EXPECT_GE(cellF[0], 67);                                       //             纯背景小块取大块阈值（线峰项 0.45·150=67.5）
+}
 #endif // WITH_CUDA_TESTS

@@ -66,6 +66,24 @@ TEST(LaserChainConfig, TiledKeysDefaultOffAndRoundtrip) {
     EXPECT_THROW(c.sepAdaptiveParams.validate(), std::invalid_argument);
 }
 
+// 261206 实验·两尺度阈值：四个键缺省关闭（peakCell=0）、随 sepAdaptiveParams 与扫描链同源（B5 同参）；
+// 标定链在大块 1×1 时也走阈值场（扫描链两尺度下同样读小块场）
+TEST(LaserChainConfig, TwoScaleKeysDefaultOffAndRoundtrip) {
+    calib::laser::LaserChainConfig c;
+    EXPECT_EQ(c.sepAdaptiveParams.peakCell, 0);
+    EXPECT_EQ(c.sepAdaptiveParams.peakPermille, 990);
+    EXPECT_EQ(c.sepAdaptiveParams.peakProminence, 40);
+    EXPECT_EQ(c.sepAdaptiveParams.peakShadow, 60);
+    EXPECT_FALSE(calib::atIsTwoScale(c.sepAdaptiveParams));
+    c.sepAdaptiveParams.peakCell = 16; c.sepAdaptiveParams.peakPermille = 999;
+    c.sepAdaptiveParams.peakProminence = 30; c.sepAdaptiveParams.peakShadow = 45;
+    EXPECT_TRUE(calib::atIsTwoScale(c.sepAdaptiveParams));
+    const auto r = calib::AdaptiveThresholdParams::fromJson(c.sepAdaptiveParams.toJson());
+    EXPECT_EQ(r.peakCell, 16); EXPECT_EQ(r.peakPermille, 999); EXPECT_EQ(r.peakProminence, 30); EXPECT_EQ(r.peakShadow, 45);
+    c.sepAdaptiveParams.peakCell = 24;
+    EXPECT_THROW(c.sepAdaptiveParams.validate(), std::invalid_argument);
+}
+
 #if WITH_CUDA_TESTS
 // 261206 标定链分块分支（ScanThreshold 前端，CPU 孪生阈值场）：左半暗背景上一条暗线（90），右半一条亮线（255）
 //   整帧一个阈值：P99.9=237（亮线平滑后）→ 线峰项 0.45·237≈107 > 90 → 暗线整条丢，只剩亮线的中心点；

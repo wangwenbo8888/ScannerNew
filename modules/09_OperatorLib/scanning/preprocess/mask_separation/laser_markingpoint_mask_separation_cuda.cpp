@@ -47,6 +47,10 @@ bool LaserMarkingSeparationCUDA::ReadAdaptiveTileThresholds(std::vector<int>& ti
     return pImpl_->readAdaptiveTilesDiag(tileT, nX, nY);
 }
 
+bool LaserMarkingSeparationCUDA::ReadAdaptiveCellThresholds(std::vector<int>& cellT, int& nX, int& nY) const {
+    return pImpl_->readAdaptiveCellsDiag(cellT, nX, nY);
+}
+
 LaserMarkingSeparationCUDA::~LaserMarkingSeparationCUDA() = default;
 
 LaserMarkingSeparationResult LaserMarkingSeparationCUDA::Execute(

@@ -153,6 +153,17 @@ if(BUILD_CUDA)
 endif()
 jmw_deploy_crt(client_calib_offline)
 
+# === exp_threshold_dump（261206 实验·两尺度阈值验证工具；不入 ctest）=====================
+# 用真实分离算子跑一批灰度帧，导出激光/标志点掩膜与激光原始掩膜（PNG），供离线评估脚本按原型测试
+# 同一口径统计指标。实验分支专用：EXCLUDE_FROM_ALL，显式 --target 构建；随实验结论去留。
+add_executable(exp_threshold_dump EXCLUDE_FROM_ALL
+    ${CMAKE_CURRENT_SOURCE_DIR}/scanning/preprocess/mask_separation/tests/exp_threshold_dump.cpp)
+target_link_libraries(exp_threshold_dump PRIVATE OperatorLib)
+if(BUILD_CUDA)
+    target_link_libraries(exp_threshold_dump PRIVATE CUDA::cudart)   # 已封进 DLL，须显式链
+endif()
+jmw_deploy_crt(exp_threshold_dump)
+
 # ============================================================================
 # 算子单测：每文件一个 exe + 注册 ctest
 # ============================================================================

@@ -58,6 +58,15 @@ struct AdaptiveThresholdParams {
                               ///< ≤0＝不缩放；>0 时取值 [1,1000]（内部四舍五入成整数参与运算）。
                               ///< 独立开关——1×1 下缺省关闭才等于现状。
 
+    /// 【261206 实验·两尺度阈值】线峰项与余量权重改用「目标尺度」的小块峰值（背景分位与基准阈值仍用大块）。
+    /// 借鉴 Python 参考（14×14 局部窗）/原厂找贴片（逐行局部对比）/原厂找激光（唯一性闸）：
+    /// 目标和「自己紧邻的 surroundings」比，不和几百像素外最亮的东西比（分块设计 §8 局限 1、2 的成因）。
+    /// 缺省 peakCell=0＝关闭（单尺度，与定稿 C 逐位相同）。
+    int   peakCell = 0;        ///< 小块边长（采样数，16 的倍数；像素＝本值×子采样步长）。0＝关
+    int   peakPermille = 990;  ///< 小块峰值分位（千分比：990＝P99，999＝P99.9）
+    int   peakProminence = 40; ///< 显著门：小块峰值须比大块背景中位（插值到小块块心）高出本值（灰度级）才降阈值
+    int   peakShadow = 60;     ///< 阴影门：8 邻域最大峰值比本块峰值高出超过本值时不降阈值（挡亮线两侧的光晕）
+
     void validate() const;
     nlohmann::json toJson() const;
     static AdaptiveThresholdParams fromJson(const nlohmann::json& j);
@@ -65,6 +74,9 @@ struct AdaptiveThresholdParams {
 
 /// 分块是否启用（gridX·gridY > 1）
 inline bool atIsTiled(const AdaptiveThresholdParams& p) { return p.gridX > 1 || p.gridY > 1; }
+
+/// 两尺度是否启用（peakCell > 0）——启用时阈值场取自小块（大块 1×1 也可以：整帧一个背景＋局部峰值）
+inline bool atIsTwoScale(const AdaptiveThresholdParams& p) { return p.peakCell > 0; }
 
 /// 一帧的自适应阈值统计（诊断/对拍；GPU 侧由分离算子 ReadAdaptiveThresholdDiag 回读）
 struct AdaptiveThresholdStats {
@@ -77,11 +89,14 @@ struct AdaptiveThresholdStats {
     int threshold = 0;        ///< 本帧生效阈值 = floor(tSmoothed+0.5)
 };
 
-/// CPU 孪生的跨帧状态（每个调用序列一份；ema<0＝首帧）。emaTiles＝各块 EMA（分块接口用）
+/// CPU 孪生的跨帧状态（每个调用序列一份；ema<0＝首帧）。emaTiles＝各块 EMA（分块接口用）；
+/// emaCells＝各小块 EMA（两尺度接口用；网格变化时重新初始化）
 struct AdaptiveThresholdState {
     float ema = -1.f;
     std::vector<float> emaTiles;   ///< 各块平滑状态（<0＝首帧）
     int tileNX = 0, tileNY = 0;    ///< emaTiles 对应的网格；与本次请求不一致时重新初始化
+    std::vector<float> emaCells;   ///< 各小块平滑状态（<0＝首帧）
+    int cellNX = 0, cellNY = 0;    ///< emaCells 对应的网格；与本次请求不一致时重新初始化
 };
 
 // ---------------------------------------------------------------------------
@@ -239,6 +254,39 @@ AT_HD int atMarginWeightQ8(int p50, int p999, int crefI) {
 /// 取整到 1/16 级整数：floor(t·16 + 0.5)
 AT_HD int atQuantize16(float t) { return (int)(t * 16.f + 0.5f); }
 
+// ---------------------------------------------------------------------------
+// 261206 实验·两尺度阈值：主机/设备共用纯函数（整数运算 → GPU 与 CPU 孪生逐位同）
+//   小块：固定边长 cell 个样本、块界对齐 cell（直方图核一个线程块＝16 个采样 → cell 是 16 的倍数时一小块不跨线程块）；
+//         末块吸收余数且不少于 16 个样本（不足则并入前一块）。小块块心/插值沿用 atTileCenter2/atAxisInterp（per＝cell）。
+// ---------------------------------------------------------------------------
+/// 小块数（一轴）：每块 cell 个样本；末块吸收余数且不少于 16（不足则并入前一块）；样本不足一块时＝1
+AT_HD int atCellCount(int nSamples, int cell) {
+    if (nSamples <= cell) return 1;
+    int n = (nSamples + cell - 1) / cell;
+    if (n > 1 && nSamples - (n - 1) * cell < kAtTileAlign) --n;
+    return n;
+}
+
+/// 降阈值门：显著（pk − p50c ≥ peakProminence）且不在更亮邻块的阴影里（pk ≥ nbMax − peakShadow；nbMax＝8 邻域最大峰值，
+/// 图边外没有的邻块不参与）。两道门取 0＝无条件降。
+AT_HD bool atCellLowers(int pk, int p50c, int nbMax, const AdaptiveThresholdParams& p) {
+    return pk - p50c >= p.peakProminence && pk >= nbMax - p.peakShadow;
+}
+
+/// 大块上的量（分位或 1/16 级阈值；定义在块心）在小块 (tx,ty) 块心处的双线性取值：
+///   块心像素＝atTileCenter2/2（半像素向下取整）→ 与逐像素取值同一 8 位权重 atAxisInterp → 加权和对 2^16 取整（保留输入单位）
+AT_HD int atCellCenterStat(const int* stat, int tPerX, int tNX, int nSx, int tPerY, int tNY, int nSy, int stride,
+                           int cell, int cNX, int cNY, int tx, int ty) {
+    const int cx = atTileCenter2(tx, cell, cNX, nSx, stride) / 2;
+    const int cy = atTileCenter2(ty, cell, cNY, nSy, stride) / 2;
+    int lx, rx, ax, ly, ry, ay;
+    atAxisInterp(cx, stride, tPerX, tNX, nSx, lx, rx, ax);
+    atAxisInterp(cy, stride, tPerY, tNY, nSy, ly, ry, ay);
+    const int acc = (256 - ax) * ((256 - ay) * stat[ly * tNX + lx] + ay * stat[ry * tNX + lx])
+                  + ax * ((256 - ay) * stat[ly * tNX + rx] + ay * stat[ry * tNX + rx]);
+    return (acc + 32768) >> 16;
+}
+
 /// 块内公式（1/16 级整数）：线峰项＝min(k·P99.9, cap)（浮点单步，同 atThresholdRaw）；
 /// 背景项＝P50 + round(m·w)、P85 + round(m2·w)（m、m2 取 Q8 定点，全程整数）；再 max(·, tMin)。
 /// crefI=0 时与现役公式同值（差 1/16 级量化）。
@@ -273,11 +321,22 @@ struct AdaptiveThresholdTiles {
     int nX = 1, nY = 1;              ///< 实际块数（块界对齐 16，可少于请求值）
     std::vector<int> Tq;             ///< 各块平滑后阈值（1/16 级整数，行主序 [ty·nX+tx]）
     std::vector<int> p50, p85, p999; ///< 各块分位（诊断/测试）
+
+    /// 【261206 实验·两尺度】peakCell > 0 时填充（否则 cNX=cNY=0、各数组为空）。行主序 [cy·cNX+cx]
+    int cNX = 0, cNY = 0;                    ///< 小块数
+    std::vector<int> cpk;                    ///< 各小块峰值（peakPermille 分位，整数灰度）
+    std::vector<int> cp50, cp85;             ///< 大块 P50/P85 插值到小块块心
+    std::vector<int> ctc;                    ///< 大块平滑后阈值 Tq 插值到小块块心（1/16 级）＝不降阈值时的小块阈值
+    std::vector<unsigned char> cuse;         ///< 各小块是否降阈值（1＝显著且不在阴影里）
+    std::vector<int> craw;                   ///< 各小块本帧原始阈值（1/16 级，未平滑）：降 ? 现役公式(小块峰值) : ctc
+    std::vector<int> cq;                     ///< 各小块平滑后阈值（1/16 级；逐像素阈值场的来源）
 };
 
 /// 【261206 分块】算出一帧各块阈值，并把逐像素阈值（整数级，钳到 255；width×height 行主序）写入 field。
 /// 逐像素取值与 GPU 二值化核同一函数（atTileFieldSample）→ GPU 与本函数逐位同。
 /// 1×1 时也能用，但算子与标定链在 1×1 时走 261201 的原路径（逐位等于现状）。
+/// 【两尺度】peakCell > 0 时：各小块 pk＝小块峰值分位；显著且不在阴影里的小块阈值＝现役公式但线峰/w 用 pk，
+/// 否则＝大块 Tq 插值到小块块心；各小块各自时域平滑；逐像素阈值取小块场（小块块心之间双线性）。
 AdaptiveThresholdTiles computeAdaptiveThresholdFieldHost(const uint8_t* src, int width, int height, int step,
                                                           const AdaptiveThresholdParams& p, AdaptiveThresholdState& state,
                                                           int* field);

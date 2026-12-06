@@ -595,3 +595,326 @@ TEST(AdaptiveThreshold, HostFieldRejectsBadArgs) {
     p.stride = 9;
     EXPECT_THROW(computeAdaptiveThresholdFieldHost(buf, 4, 4, 4, p, st, field), std::invalid_argument);
 }
+
+// ============================================================
+// 261206 实验·两尺度阈值：背景分位（P50/P85）与基准阈值用大块（现定稿 C），线峰项与余量权重用小块（目标尺度）
+//   规则：小块峰值 pk 比大块背景中位（插值到小块块心）高出 ≥ peakProminence（显著），且 8 邻域最大峰值不比它高出超过
+//         peakShadow（不在更亮邻块的阴影里——原厂找激光「唯一性」闸的思路，挡亮线两侧的光晕）
+//         → 小块阈值＝现役公式但线峰项/w 都用小块峰值；否则＝大块 C 的阈值（与现定稿逐点相同）
+//   借鉴点：Python 参考 14×14 局部窗、原厂找贴片逐行局部对比——目标和「自己紧邻的 surroundings」比，不和几百像素外最亮的东西比
+//   （设计 docs/plans/2026-12-06-分块局部阈值-design.md §8 局限 1、2 的成因：线峰/w 量的是大块里最亮的东西）
+// ============================================================
+TEST(AdaptiveThreshold, PeakCellParamsDefaultOffAndJsonRoundtrip) {
+    AdaptiveThresholdParams p;
+    EXPECT_EQ(p.peakCell, 0);
+    EXPECT_EQ(p.peakPermille, 990);
+    EXPECT_EQ(p.peakProminence, 40);
+    EXPECT_EQ(p.peakShadow, 60);
+    EXPECT_FALSE(atIsTwoScale(p));
+    EXPECT_NO_THROW(p.validate());
+    EXPECT_EQ(p.toJson().at("adaptivePeakCell"), 0);
+    EXPECT_EQ(p.toJson().at("adaptivePeakPermille"), 990);
+    EXPECT_EQ(p.toJson().at("adaptivePeakProminence"), 40);
+    EXPECT_EQ(p.toJson().at("adaptivePeakShadow"), 60);
+    p.gridX = 6; p.gridY = 5; p.marginCref = 150.f;
+    p.peakCell = 32; p.peakPermille = 999; p.peakProminence = 30; p.peakShadow = 45;
+    const auto r = AdaptiveThresholdParams::fromJson(p.toJson());
+    EXPECT_EQ(r.peakCell, 32);
+    EXPECT_EQ(r.peakPermille, 999);
+    EXPECT_EQ(r.peakProminence, 30);
+    EXPECT_EQ(r.peakShadow, 45);
+    EXPECT_TRUE(atIsTwoScale(r));
+    // 缺键＝默认（关闭）：旧 config 容错
+    const auto d = AdaptiveThresholdParams::fromJson(nlohmann::json{{"adaptiveK", 0.5}});
+    EXPECT_EQ(d.peakCell, 0); EXPECT_EQ(d.peakPermille, 990); EXPECT_EQ(d.peakProminence, 40); EXPECT_EQ(d.peakShadow, 60);
+}
+
+TEST(AdaptiveThreshold, PeakCellParamsValidateRejectsBadValues) {
+    AdaptiveThresholdParams p;
+    p.peakCell = 8;     EXPECT_THROW(p.validate(), std::invalid_argument);     // 须是 16 的倍数（直方图核一个线程块＝16 个采样）
+    p = {}; p.peakCell = -16;   EXPECT_THROW(p.validate(), std::invalid_argument);
+    p = {}; p.peakCell = 16;    EXPECT_NO_THROW(p.validate());
+    p.peakCell = 4096;          EXPECT_NO_THROW(p.validate());
+    p.peakCell = 4112;          EXPECT_THROW(p.validate(), std::invalid_argument);
+    p = {}; p.peakPermille = 0;    EXPECT_THROW(p.validate(), std::invalid_argument);
+    p = {}; p.peakPermille = 1001; EXPECT_THROW(p.validate(), std::invalid_argument);
+    p = {}; p.peakPermille = 1000; EXPECT_NO_THROW(p.validate());              // 1000＝最大值
+    p = {}; p.peakProminence = -1;  EXPECT_THROW(p.validate(), std::invalid_argument);
+    p = {}; p.peakProminence = 256; EXPECT_THROW(p.validate(), std::invalid_argument);
+    p = {}; p.peakShadow = -1;  EXPECT_THROW(p.validate(), std::invalid_argument);
+    p = {}; p.peakShadow = 256; EXPECT_THROW(p.validate(), std::invalid_argument);
+    p = {}; p.peakCell = 16; EXPECT_NO_THROW(p.validate());                    // 两道门取 0＝无条件降（合法）
+    EXPECT_THROW(AdaptiveThresholdParams::fromJson(nlohmann::json{{"adaptivePeakCell", 24}}), std::invalid_argument);
+    EXPECT_THROW(AdaptiveThresholdParams::fromJson(nlohmann::json{{"adaptivePeakPermille", 0}}), std::invalid_argument);
+}
+
+TEST(AdaptiveThreshold, CellCountMatchesRule) {
+    EXPECT_EQ(atCellCount(844, 16), 52);    // 53×16=848 > 844：末块只剩 12 个样本（<16）→ 并入前一块（末块 28）
+    EXPECT_EQ(atCellCount(844, 32), 26);    // 末块 44
+    EXPECT_EQ(atCellCount(844, 48), 18);    // 末块 28
+    EXPECT_EQ(atCellCount(844, 64), 13);    // 末块 76
+    EXPECT_EQ(atCellCount(844, 96), 9);     // 末块 76
+    EXPECT_EQ(atCellCount(700, 16), 43);
+    EXPECT_EQ(atCellCount(700, 32), 22);
+    EXPECT_EQ(atCellCount(700, 64), 11);
+    EXPECT_EQ(atCellCount(10, 16), 1);      // 样本不足：单块
+    EXPECT_EQ(atCellCount(32, 16), 2);
+    EXPECT_EQ(atCellCount(33, 16), 2);      // 末块 17 ≥ 16
+    EXPECT_EQ(atCellCount(47, 16), 2);      // 3 块时末块 15 < 16 → 2 块（末块 31）
+    EXPECT_EQ(atCellCount(2048, 4096), 1);
+    // 规则：小块界对齐 cell；末块吸收余数且不少于 16（样本不足 16 时＝全部）；再多切一块就不足 16
+    for (int nS : {1, 15, 16, 17, 31, 32, 47, 100, 319, 320, 700, 844, 2048})
+        for (int c : {16, 32, 48, 64, 96, 128}) {
+            const int n = atCellCount(nS, c);
+            ASSERT_GE(n, 1);
+            EXPECT_GE(nS - (n - 1) * c, nS < kAtTileAlign ? nS : kAtTileAlign) << "nS=" << nS << " c=" << c;
+            EXPECT_LT(nS - n * c, kAtTileAlign) << "nS=" << nS << " c=" << c;
+        }
+}
+
+// 降阈值门：显著（pk − 背景中位 ≥ prominence）且不在更亮邻块的阴影里（邻域最大峰值 − pk ≤ shadow）
+TEST(AdaptiveThreshold, CellLowersNeedsProminenceAndNoBrighterNeighbor) {
+    AdaptiveThresholdParams p;                          // 缺省：显著 40、阴影 60
+    EXPECT_TRUE (atCellLowers(67, 11, 67, p));          // 显著 56；邻块不更亮
+    EXPECT_FALSE(atCellLowers(45, 11, 45, p));          // 不显著（34 < 40）
+    EXPECT_FALSE(atCellLowers(80, 11, 255, p));         // 邻块 255：80 < 255−60 → 在亮线的阴影里（光晕）
+    EXPECT_TRUE (atCellLowers(200, 11, 255, p));        // 邻块只亮 55（≤60）→ 不算阴影
+    EXPECT_TRUE (atCellLowers(195, 11, 255, p));        // 邻块恰好亮 60（＝shadow）→ 不算阴影
+    p.peakProminence = 0; p.peakShadow = 0;
+    EXPECT_TRUE (atCellLowers(255, 200, 255, p));       // 显著门取 0：只要不低于背景中位；阴影门取 0：邻块不得更亮
+    EXPECT_FALSE(atCellLowers(200, 255, 255, p));       // 低于背景中位 → 不降
+    p = {}; p.peakShadow = 0;
+    EXPECT_FALSE(atCellLowers(254, 11, 255, p));        // 阴影门取 0：邻块只要更亮就算阴影
+    EXPECT_TRUE (atCellLowers(255, 11, 255, p));
+}
+
+// 小块块心处的大块分位/阈值：常量场＝该值；小块块心恰落在大块块心上时＝该大块的值；值域夹在四邻块之间
+TEST(AdaptiveThreshold, CellCenterStatMatchesDefinition) {
+    const int nSx = 320, nSy = 240, stride = 2;
+    int perX = 0, nX = 0, perY = 0, nY = 0;
+    atTileSpan(nSx, 6, perX, nX); atTileSpan(nSy, 5, perY, nY);           // 各块 48 个样本（6×5）
+    ASSERT_EQ(nX, 6); ASSERT_EQ(nY, 5);
+    std::vector<int> ramp((size_t)nX * nY);
+    for (int t = 0; t < nX * nY; ++t) ramp[t] = 10 * (t % nX) + 4 * (t / nX);
+    std::vector<int> flat((size_t)nX * nY, 77);
+    const int cell = 16;                                                   // 小块 16 个样本：每 3 个小块一块心重合
+    const int cNX = atCellCount(nSx, cell), cNY = atCellCount(nSy, cell);
+    ASSERT_EQ(cNX, 20); ASSERT_EQ(cNY, 15);
+    for (int ty = 0; ty < cNY; ++ty)
+        for (int tx = 0; tx < cNX; ++tx) {
+            EXPECT_EQ(atCellCenterStat(flat.data(), perX, nX, nSx, perY, nY, nSy, stride, cell, cNX, cNY, tx, ty), 77)
+                << "tx=" << tx << " ty=" << ty;
+            // 小块块心（半像素单位）恰等于某个大块块心 → 取值＝该大块的值（前 5 块跨度 48＝3 小块；末块 80＝5 小块）
+            const int cx2 = atTileCenter2(tx, cell, cNX, nSx, stride), cy2 = atTileCenter2(ty, cell, cNY, nSy, stride);
+            int ix = -1, iy = -1;
+            for (int t = 0; t < nX; ++t) if (atTileCenter2(t, perX, nX, nSx, stride) == cx2) ix = t;
+            for (int t = 0; t < nY; ++t) if (atTileCenter2(t, perY, nY, nSy, stride) == cy2) iy = t;
+            if (ix >= 0 && iy >= 0) {
+                const int t = iy * nX + ix;
+                EXPECT_EQ(atCellCenterStat(ramp.data(), perX, nX, nSx, perY, nY, nSy, stride, cell, cNX, cNY, tx, ty), ramp[t])
+                    << "tx=" << tx << " ty=" << ty;
+            }
+        }
+    // 上面覆盖到了全部 30 个大块块心（每块至少一个小块块心重合：48/16 与 80/16 都是整数倍的小块跨度，块心对齐）
+    {
+        int hits = 0;
+        for (int ty = 0; ty < cNY; ++ty)
+            for (int tx = 0; tx < cNX; ++tx) {
+                const int cx2 = atTileCenter2(tx, cell, cNX, nSx, stride), cy2 = atTileCenter2(ty, cell, cNY, nSy, stride);
+                for (int a = 0; a < nX; ++a) for (int b = 0; b < nY; ++b)
+                    if (atTileCenter2(a, perX, nX, nSx, stride) == cx2 && atTileCenter2(b, perY, nY, nSy, stride) == cy2) ++hits;
+            }
+        EXPECT_EQ(hits, nX * nY);
+    }
+    // 沿列向的线性斜坡（每大块 +10）：参考＝小块块心像素处、按大块块心分段线性内插（首块心左侧钳到块 0；末块心右侧钳到末块）
+    std::vector<int> lin((size_t)nX * nY);
+    for (int t = 0; t < nX * nY; ++t) lin[t] = 100 + 10 * (t % nX);
+    auto centerPx = [&](int t) { return atTileCenter2(t, perX, nX, nSx, stride) / 2; };
+    for (int ty = 0; ty < cNY; ++ty)
+        for (int tx = 0; tx < cNX; ++tx) {
+            const int u = atTileCenter2(tx, cell, cNX, nSx, stride) / 2;
+            const int v = atCellCenterStat(lin.data(), perX, nX, nSx, perY, nY, nSy, stride, cell, cNX, cNY, tx, ty);
+            if (u < centerPx(0)) { EXPECT_EQ(v, lin[0]) << "tx=" << tx; continue; }
+            int j = 0;
+            for (int t = 0; t < nX; ++t) if (centerPx(t) <= u) j = t;
+            if (j == nX - 1) { EXPECT_EQ(v, lin[j]) << "tx=" << tx; continue; }
+            const double f = (double)(u - centerPx(j)) / (centerPx(j + 1) - centerPx(j));
+            EXPECT_NEAR(v, lin[j] + (lin[j + 1] - lin[j]) * f, 1.01) << "tx=" << tx << " ty=" << ty;
+        }
+}
+
+// 行为用例：一条亮线和一个暗圆点同在一个大块（1×1）里、相隔超过一个小块
+//   单尺度：大块 P99.9 被亮线撑到 255 → 线峰项 114.75 → 暗圆点（峰值 70）过不了阈
+//   两尺度（小块 32 个样本＝64px）：圆点所在小块自己的峰值 ≈70 → 显著（60≥40）、不在阴影里（邻块不更亮）
+//                             → 余量按 (70−10)/150 打折 → 阈值落到下限 40；亮线所在小块阈值不变
+TEST(AdaptiveThreshold, HostFieldTwoScaleKeepsDimMarkerBesideBrightLine) {
+    const int w = 512, h = 256;                     // stride 2 → 256×128 样本
+    cv::Mat f = makeFrame(w, h, 10, {{60, 0, 6, h}}, 255);
+    cv::circle(f, cv::Point(360, 128), 14, cv::Scalar(70), -1);
+    AdaptiveThresholdParams p; p.marginCref = 150.f;               // 1×1：整帧一个大块
+    std::vector<int> field((size_t)w * h, -1);
+    AdaptiveThresholdState st;
+    const auto t0 = computeAdaptiveThresholdFieldHost(f.ptr<uint8_t>(), w, h, (int)f.step, p, st, field.data());
+    const int Tline0 = field[(size_t)100 * w + 62], Tmark0 = field[(size_t)128 * w + 360];
+    EXPECT_EQ(Tmark0, std::min(255, (t0.Tq[0] + 8) >> 4));
+    EXPECT_GT(Tmark0, 70);                           // 单尺度：暗圆点过不了阈
+    EXPECT_GT(Tline0, 100);
+    EXPECT_TRUE(t0.cuse.empty()); EXPECT_EQ(t0.cNX, 0);              // 单尺度：没有小块
+    p.peakCell = 32;
+    AdaptiveThresholdState st2;
+    const auto t1 = computeAdaptiveThresholdFieldHost(f.ptr<uint8_t>(), w, h, (int)f.step, p, st2, field.data());
+    ASSERT_EQ(t1.cNX, atCellCount(256, 32)); ASSERT_EQ(t1.cNY, atCellCount(128, 32));
+    ASSERT_EQ(t1.cuse.size(), (size_t)t1.cNX * t1.cNY);
+    EXPECT_LE(field[(size_t)128 * w + 360], 60);     // 两尺度：圆心处阈值 ≤60（圆点峰值 70）
+    EXPECT_GE(field[(size_t)100 * w + 62], Tline0 - 1);   // 亮线处阈值不变（±1 级取整）
+    EXPECT_LE(field[(size_t)100 * w + 62], Tline0 + 1);
+}
+
+// 行为用例：阴影门——紧挨亮线的暗结构（亮线两侧的光晕）不降阈值；四周只有背景的暗结构才降
+TEST(AdaptiveThreshold, HostFieldTwoScaleShadowedCellKeepsTileThreshold) {
+    const int w = 640, h = 256;                      // stride 2 → 320×128 样本；小块 32 样本＝64px → 10×4 块
+    cv::Mat f = makeFrame(w, h, 10, {{30, 0, 6, h}}, 255);                          // 亮线：小块 0
+    f.colRange(100, 106).setTo(cv::Scalar(80));                                     // 近处暗条：小块 1（与亮线相邻）
+    f.colRange(480, 486).setTo(cv::Scalar(80));                                     // 远处暗条：小块 7
+    AdaptiveThresholdParams p; p.marginCref = 150.f; p.peakCell = 32;
+    std::vector<int> field((size_t)w * h, -1);
+    AdaptiveThresholdState st;
+    const auto t = computeAdaptiveThresholdFieldHost(f.ptr<uint8_t>(), w, h, (int)f.step, p, st, field.data());
+    ASSERT_EQ(t.cNX, 10); ASSERT_EQ(t.cNY, 4);
+    ASSERT_EQ(t.cuse.size(), 40u);
+    for (int ty = 0; ty < 4; ++ty) {
+        EXPECT_EQ(t.cuse[(size_t)ty * 10 + 0], 1) << "ty=" << ty;     // 亮线所在小块：降（用自身峰值，与单尺度同值）
+        EXPECT_EQ(t.cuse[(size_t)ty * 10 + 1], 0) << "ty=" << ty;     // 亮线旁的暗条：在阴影里 → 不降
+        EXPECT_EQ(t.cuse[(size_t)ty * 10 + 7], 1) << "ty=" << ty;     // 远处暗条：显著且不在阴影里 → 降
+        EXPECT_EQ(t.cuse[(size_t)ty * 10 + 4], 0) << "ty=" << ty;     // 纯背景：不显著 → 不降
+    }
+    const int TC = (t.Tq[0] + 8) >> 4;                                 // 1×1：整帧一个阈值（线峰项 0.45·255）
+    EXPECT_GE(field[(size_t)128 * w + 103], TC - 1);                   // 近处暗条处＝大块阈值（不降）
+    EXPECT_LE(field[(size_t)128 * w + 483], 45);                       // 远处暗条处：降到下限 40 附近
+    EXPECT_EQ(field[(size_t)128 * w + 250], TC);                       // 纯背景处＝大块阈值
+}
+
+// 各小块直方图完全相同（图案周期＝小块边长、大块跨度是小块的整数倍）→ 两尺度阈值场逐像素等于单尺度
+TEST(AdaptiveThreshold, HostFieldTwoScaleEqualsSingleScaleWhenCellsAreIdentical) {
+    const int w = 640, h = 480;                      // stride 2 → 320×240 样本；6×5 → 各块 48 个样本（＝3 小块），末块同
+    cv::Mat f(h, w, CV_8UC1, cv::Scalar(20));
+    for (int y = 0; y < h; y += 32)
+        for (int x = 0; x < w; x += 32)
+            cv::rectangle(f, cv::Rect(x + 4, y + 4, 24, 8), cv::Scalar(160), -1);   // 每个 32×32 像素周期一块 24×8 亮斑
+    AdaptiveThresholdParams p; p.gridX = 6; p.gridY = 5; p.marginCref = 150.f;
+    std::vector<int> f0((size_t)w * h), f1((size_t)w * h);
+    AdaptiveThresholdState s0, s1;
+    computeAdaptiveThresholdFieldHost(f.ptr<uint8_t>(), w, h, (int)f.step, p, s0, f0.data());
+    p.peakCell = 16;
+    const auto t = computeAdaptiveThresholdFieldHost(f.ptr<uint8_t>(), w, h, (int)f.step, p, s1, f1.data());
+    ASSERT_EQ(t.cNX, 20); ASSERT_EQ(t.cNY, 15);
+    for (int y = 0; y < h; ++y)
+        for (int x = 0; x < w; ++x)
+            EXPECT_EQ(f1[(size_t)y * w + x], f0[(size_t)y * w + x]) << "x=" << x << " y=" << y;
+}
+
+namespace {
+// 独立参考：小块 (tx,ty) 的峰值分位——把该小块的采样值排序，取首个 cum ≥ ceil(N·num/den) 的值
+int cellPeakRef(const std::vector<uint8_t>& img, int w, int h, int stride, int nSx, int cell, int tx, int ty, int num, int den) {
+    const int nSy = atSampleCount(h, stride);
+    const int cNY = atCellCount(nSy, cell), cNX = atCellCount(nSx, cell);
+    const int y1 = (ty + 1 < cNY) ? ty * cell + cell : nSy;     // 末块吸收余数（延伸到图边）
+    const int x1 = (tx + 1 < cNX) ? tx * cell + cell : nSx;
+    std::vector<uint8_t> v;
+    for (int sy = ty * cell; sy < y1; ++sy) {
+        const int y = stride / 2 + sy * stride;
+        for (int sx = tx * cell; sx < x1; ++sx)
+            v.push_back((uint8_t)refBlur(img, w, h, stride / 2 + sx * stride, y));
+    }
+    std::sort(v.begin(), v.end());
+    const long long target = ((long long)v.size() * num + den - 1) / den;
+    long long cum = 0;
+    for (size_t i = 0; i < v.size(); ++i) { ++cum; if (cum >= target) return v[i]; }
+    return 0;
+}
+} // namespace
+
+// 逐小块核对规则：cuse＝显著∧不在阴影里；craw＝降 ? 现役公式(小块峰值) : 大块 C 的阈值（块心插值）；ctc/cp50/cp85＝块心插值
+TEST(AdaptiveThreshold, HostFieldTwoScaleFollowsRulePerCell) {
+    const int w = 321, h = 241;                      // 奇数尺寸
+    std::vector<uint8_t> img((size_t)w * h);
+    uint32_t s = 4242u;
+    for (auto& v : img) { s = s * 1664525u + 1013904223u; v = (uint8_t)(s >> 24); }
+    struct Case { int stride, gx, gy, cell, pm; };
+    const Case cases[] = {{2, 6, 5, 16, 990}, {2, 6, 5, 32, 999}, {1, 3, 2, 32, 990}, {3, 2, 2, 48, 950}, {2, 1, 1, 16, 990}};
+    for (const auto& c : cases) {
+        AdaptiveThresholdParams p; p.gridX = c.gx; p.gridY = c.gy; p.marginCref = 150.f;
+        p.peakCell = c.cell; p.peakPermille = c.pm; p.stride = c.stride;
+        AdaptiveThresholdState st;
+        std::vector<int> field((size_t)w * h, -1);
+        const auto t = computeAdaptiveThresholdFieldHost(img.data(), w, h, w, p, st, field.data());
+        const int nSx = atSampleCount(w, p.stride), nSy = atSampleCount(h, p.stride);
+        int perX = 0, nX = 0, perY = 0, nY = 0;
+        atTileSpan(nSx, p.gridX, perX, nX); atTileSpan(nSy, p.gridY, perY, nY);
+        const int cNX = atCellCount(nSx, p.peakCell), cNY = atCellCount(nSy, p.peakCell);
+        ASSERT_EQ(t.nX, nX); ASSERT_EQ(t.nY, nY);
+        ASSERT_EQ(t.cNX, cNX); ASSERT_EQ(t.cNY, cNY);
+        const size_t nc = (size_t)cNX * cNY;
+        ASSERT_EQ(t.cpk.size(), nc); ASSERT_EQ(t.cuse.size(), nc); ASSERT_EQ(t.craw.size(), nc);
+        const int crefI = atCrefInt(p);
+        for (int ty = 0; ty < cNY; ++ty)
+            for (int tx = 0; tx < cNX; ++tx) {
+                const size_t i = (size_t)ty * cNX + tx;
+                EXPECT_EQ(t.cpk[i], cellPeakRef(img, w, h, p.stride, nSx, p.peakCell, tx, ty, p.peakPermille, 1000))
+                    << "cell=" << c.cell << " tx=" << tx << " ty=" << ty;
+                EXPECT_EQ(t.cp50[i], atCellCenterStat(t.p50.data(), perX, nX, nSx, perY, nY, nSy, p.stride, p.peakCell, cNX, cNY, tx, ty)) << "cell=" << i;
+                EXPECT_EQ(t.cp85[i], atCellCenterStat(t.p85.data(), perX, nX, nSx, perY, nY, nSy, p.stride, p.peakCell, cNX, cNY, tx, ty)) << "cell=" << i;
+                EXPECT_EQ(t.ctc[i], atCellCenterStat(t.Tq.data(), perX, nX, nSx, perY, nY, nSy, p.stride, p.peakCell, cNX, cNY, tx, ty)) << "cell=" << i;
+                int nbMax = 0;
+                for (int dy = -1; dy <= 1; ++dy)
+                    for (int dx = -1; dx <= 1; ++dx) {
+                        int x = tx + dx, y = ty + dy;
+                        x = x < 0 ? 0 : (x >= cNX ? cNX - 1 : x);
+                        y = y < 0 ? 0 : (y >= cNY ? cNY - 1 : y);
+                        nbMax = std::max(nbMax, t.cpk[(size_t)y * cNX + x]);
+                    }
+                const bool use = atCellLowers(t.cpk[i], t.cp50[i], nbMax, p);
+                EXPECT_EQ(t.cuse[i], use ? 1 : 0) << "cell=" << c.cell << " tx=" << tx << " ty=" << ty;
+                const int raw = use ? atTileThresholdQ(t.cp50[i], t.cp85[i], t.cpk[i], p, crefI) : t.ctc[i];
+                EXPECT_EQ(t.craw[i], raw) << "cell=" << c.cell << " tx=" << tx << " ty=" << ty;
+                EXPECT_EQ(t.cq[i], atQuantize16(atSmooth(raw / 16.f, -1.f, p))) << "cell=" << i;     // 首帧直取
+            }
+        // 逐像素阈值＝小块阈值（小块块心之间双线性，图边外钳位）
+        for (int y = 0; y < h; ++y)
+            for (int x = 0; x < w; ++x) {
+                int v = atTileFieldSample(t.cq.data(), p.peakCell, cNX, nSx, p.peakCell, cNY, nSy, p.stride, x, y);
+                if (v > 255) v = 255;
+                EXPECT_EQ(field[(size_t)y * w + x], v) << "cell=" << c.cell << " stride=" << c.stride << " x=" << x << " y=" << y;
+            }
+    }
+}
+
+TEST(AdaptiveThreshold, HostFieldTwoScaleCellEmaEvolvesPerCell) {
+    const int w = 256, h = 128;
+    cv::Mat a = makeFrame(w, h, 10, {{30, 0, 6, h}}, 120);                             // 一条中等亮度的线
+    cv::Mat b = a.clone();
+    cv::rectangle(b, cv::Rect(180, 0, 6, h), cv::Scalar(255), -1);                   // 第二帧：右半多一条亮线
+    AdaptiveThresholdParams p; p.gridX = 2; p.gridY = 2; p.marginCref = 150.f; p.peakCell = 32;   // α=0.25
+    AdaptiveThresholdState st;
+    std::vector<int> field((size_t)w * h);
+    const auto t1 = computeAdaptiveThresholdFieldHost(a.ptr<uint8_t>(), w, h, (int)a.step, p, st, field.data());
+    ASSERT_EQ(t1.cNX, atCellCount(128, 32)); ASSERT_EQ(t1.cNY, atCellCount(64, 32));
+    const size_t nc = (size_t)t1.cNX * t1.cNY;
+    ASSERT_EQ(t1.cq.size(), nc); ASSERT_EQ(st.emaCells.size(), nc);
+    EXPECT_EQ(st.cellNX, t1.cNX); EXPECT_EQ(st.cellNY, t1.cNY);
+    const auto t2 = computeAdaptiveThresholdFieldHost(b.ptr<uint8_t>(), w, h, (int)b.step, p, st, field.data());
+    for (size_t i = 0; i < nc; ++i) {
+        const float sm1 = atSmooth(t1.craw[i] / 16.f, -1.f, p);
+        EXPECT_FLOAT_EQ(st.emaCells[i], atSmooth(t2.craw[i] / 16.f, sm1, p)) << "cell=" << i;
+        EXPECT_EQ(t1.cq[i], atQuantize16(sm1)) << "cell=" << i;
+        EXPECT_EQ(t2.cq[i], atQuantize16(st.emaCells[i])) << "cell=" << i;
+    }
+    // 行为：第二条亮线（255）出现在右半 → 右侧大块阈值升高；右下角纯背景小块不显著、不降 → 取大块阈值（随之升高）
+    const int rightCell = (size_t)(t1.cNX - 1) * t1.cNY / 2;      // 右侧一列的中间那块
+    EXPECT_EQ(t2.cuse[rightCell], 0);
+    EXPECT_GT(t2.craw[rightCell], t1.craw[rightCell]);
+    // 左侧第一条线所在小块：显著且不在阴影里 → 降阈值（用自身峰值），两帧之间不变
+    EXPECT_EQ(t1.cuse[0], 1);
+    EXPECT_EQ(t2.cuse[0], 1);
+    EXPECT_EQ(t2.craw[0], t1.craw[0]);
+}

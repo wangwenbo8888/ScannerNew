@@ -1,0 +1,126 @@
+// exp_threshold_dump.cpp -- 261206 实验·两尺度阈值验证工具（不入 ctest；CMake 目标 exp_threshold_dump，EXCLUDE_FROM_ALL）
+//
+//   用真实 LaserMarkingSeparationCUDA 跑一批灰度帧，导出 激光掩膜 / 标志点掩膜 / 激光原始掩膜（膨胀前）/ 第①步二值图
+//   （PNG，0/255），供离线评估脚本按原型测试同一口径统计指标（%TEMP%\opencode\lt_ts_eval.py，不入库）。
+//   每幅图用一个全新算子实例（首帧、无时域状态）——与原型探索脚本（逐帧独立、无 EMA）同口径。
+//
+//   用法：exp_threshold_dump <list.txt> <outDir> [--time N] [key=value ...]
+//     list.txt 每行：<图像路径> <标签>（标签用于输出文件名；# 开头为注释）
+//     --time N   每幅图额外重复 N 次，报告算子耗时的中位数（ms，含上传与下载之外——只计 Execute＋流同步）
+//     key=value  LaserMarkingSeparationParams 的 JSON 键（与 config/fivechain_operators.json 的 mask_separation 节点平铺键同名）
+#include <opencv2/core.hpp>
+#include <opencv2/imgcodecs.hpp>
+#include <opencv2/core/cuda.hpp>
+#include <opencv2/core/cuda_stream_accessor.hpp>
+#include <nlohmann/json.hpp>
+#include <algorithm>
+#include <cstdlib>
+#include <fstream>
+#include <iostream>
+#include <string>
+#include <vector>
+
+#include "../laser_markingpoint_mask_separation_cuda.h"
+
+namespace {
+
+nlohmann::json parseValue(const std::string& v) {
+    if (v == "true") return true;
+    if (v == "false") return false;
+    try { return std::stoi(v); } catch (...) {}
+    try { return std::stod(v); } catch (...) {}
+    return v;
+}
+
+} // namespace
+
+int main(int argc, char** argv) {
+    if (argc < 3) {
+        std::cerr << "usage: exp_threshold_dump <list.txt> <outDir> [--time N] [key=value ...]\n";
+        return 2;
+    }
+    const std::string listPath = argv[1], outDir = argv[2];
+    int repeat = 0;
+    nlohmann::json j = nlohmann::json::object();
+    for (int i = 3; i < argc; ++i) {
+        const std::string a = argv[i];
+        if (a == "--time" && i + 1 < argc) { repeat = std::atoi(argv[++i]); continue; }
+        const size_t eq = a.find('=');
+        if (eq == std::string::npos) { std::cerr << "bad arg: " << a << "\n"; return 2; }
+        j[a.substr(0, eq)] = parseValue(a.substr(eq + 1));
+    }
+    std::ifstream in(listPath);
+    if (!in) { std::cerr << "cannot open " << listPath << "\n"; return 2; }
+    struct Item { std::string path, tag; };
+    std::vector<Item> items;
+    std::string line;
+    while (std::getline(in, line)) {
+        if (line.empty() || line[0] == '#') continue;
+        const size_t sp = line.find(' ');
+        if (sp == std::string::npos) continue;
+        items.push_back({line.substr(0, sp), line.substr(sp + 1)});
+    }
+    try {
+        calib::LaserMarkingSeparationParams p = calib::LaserMarkingSeparationParams::fromJson(j);
+        p.dumpAllSteps = true;                       // 导出激光原始掩膜（碎块统计用）
+        std::cout << "params: " << p.toJson().dump() << "\n";
+        cv::cuda::Stream stream;
+        std::vector<double> medians;
+        for (const auto& it : items) {
+            cv::Mat g = cv::imread(it.path, cv::IMREAD_GRAYSCALE);
+            if (g.empty()) { std::cerr << "cannot read " << it.path << "\n"; return 1; }
+            calib::LaserMarkingSeparationCUDA sep(p);    // 全新实例：首帧、无时域状态
+            auto r = sep.Execute(g, stream);
+            stream.waitForCompletion();
+            if (!r.success) { std::cerr << "separation failed on " << it.path << ": " << r.message << "\n"; return 1; }
+            cv::Mat laser, mark, laserRaw, bin;
+            r.d_laserMask->download(laser, stream);
+            r.d_markingPointMask->download(mark, stream);
+            r.d_laserRaw->download(laserRaw, stream);
+            r.d_step1_binary->download(bin, stream);
+            stream.waitForCompletion();
+            const std::string base = outDir + "/" + it.tag;
+            cv::imwrite(base + "_laser.png", laser);
+            cv::imwrite(base + "_mark.png", mark);
+            cv::imwrite(base + "_laserraw.png", laserRaw);
+            cv::imwrite(base + "_step1.png", bin);
+            double ms = 0.0;
+            if (repeat > 0) {
+                // 计时：设备输入路径（无 H2D），CUDA 事件只量一次出帧的管线 GPU 时间（D2D 入驻＋全部分步核）；取中位数
+                cv::cuda::GpuMat dGray;
+                dGray.upload(g, stream);
+                stream.waitForCompletion();
+                const cudaStream_t cs = cv::cuda::StreamAccessor::getStream(stream);
+                cudaEvent_t ev0 = nullptr, ev1 = nullptr;
+                cudaEventCreate(&ev0);
+                cudaEventCreate(&ev1);
+                std::vector<float> ts;
+                for (int k = 0; k < repeat + 3; ++k) {           // 前 3 次预热不计
+                    cudaEventRecord(ev0, cs);
+                    sep.Execute(dGray, stream);
+                    cudaEventRecord(ev1, cs);
+                    stream.waitForCompletion();
+                    float dt = 0.f;
+                    cudaEventElapsedTime(&dt, ev0, ev1);
+                    if (k >= 3) ts.push_back(dt);
+                }
+                cudaEventDestroy(ev0);
+                cudaEventDestroy(ev1);
+                std::sort(ts.begin(), ts.end());
+                ms = ts[ts.size() / 2];
+                medians.push_back(ms);
+            }
+            std::cout << it.tag << " laser=" << cv::countNonZero(laser) << " mark=" << cv::countNonZero(mark)
+                      << " laserRaw=" << cv::countNonZero(laserRaw) << (repeat > 0 ? " ms=" + std::to_string(ms) : "") << "\n";
+        }
+        if (!medians.empty()) {
+            std::sort(medians.begin(), medians.end());
+            std::cout << "TIME median-of-images " << medians[medians.size() / 2] << " ms (n=" << medians.size()
+                      << ", repeat=" << repeat << ")\n";
+        }
+    } catch (const std::exception& e) {
+        std::cerr << "error: " << e.what() << "\n";
+        return 1;
+    }
+    return 0;
+}

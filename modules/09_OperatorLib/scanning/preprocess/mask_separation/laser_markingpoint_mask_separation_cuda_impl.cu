@@ -35,6 +35,20 @@ static AtTileGrid atMakeTileGrid(int width, int height, int stride, int gridX, i
     return g;
 }
 
+// 【261206 实验·两尺度】小块网格：固定边长 cell 个样本（perX=perY=cell）、末块吸收余数——
+// 块心/插值沿用 atTileCenter2/atAxisInterp（per＝cell），与 CPU 孪生同一 atCellCount
+static AtTileGrid atMakeCellGrid(int width, int height, int stride, int cell) {
+    AtTileGrid g;
+    g.stride = stride;
+    g.nSx = atSampleCount(width, stride);
+    g.nSy = atSampleCount(height, stride);
+    g.perX = cell;
+    g.perY = cell;
+    g.nX = atCellCount(g.nSx, cell);
+    g.nY = atCellCount(g.nSy, cell);
+    return g;
+}
+
 // ============================================================
 // Kernel: Fused Gaussian 5x5 + Threshold (Step 1)
 //   Mode=0：阈值取标量参数（原路径，代码不变）
@@ -140,8 +154,11 @@ __global__ void adaptiveThresholdKernel(unsigned int* __restrict__ hist, Adaptiv
 // ①' 分块直方图核（261206）：与 adaptiveHistKernel 同体（子采样定点高斯→块内共享内存直方图→原子累加），只是按块累加。
 //     块界对齐 16 个采样 → 一个线程块的 16 个样本落在同一块内；块号＝块首样本下标 / per。
 //     块数上限 kAtMaxTiles → 计数器按块数上限一次分配、地址固定（图可捕获、飞行中零分配）
+//     【261206 实验·两尺度】cell > 0 时同一趟再按小块累加一份（小块边长是 16 的倍数 → 一个线程块不跨小块；
+//     cell=0 时该分支对所有线程一致不执行——单尺度路径的原子操作与耗时不变）
 __global__ void adaptiveTilesHistKernel(const uint8_t* __restrict__ src, int width, int height, AtTileGrid g,
-                                         unsigned int* __restrict__ histTiles)
+                                        unsigned int* __restrict__ histTiles,
+                                        int cell, int ncX, int ncY, unsigned int* __restrict__ histCells)
 {
     __shared__ unsigned int sh[256];
     const int t = threadIdx.y * AT_BW + threadIdx.x;
@@ -152,17 +169,26 @@ __global__ void adaptiveTilesHistKernel(const uint8_t* __restrict__ src, int wid
     if (x < width && y < height) atomicAdd(&sh[atFixedBlurGray(src, width, height, width, x, y)], 1u);
     __syncthreads();
     if (sh[t]) {
-        const int tx = min((int)blockIdx.x * AT_BW / g.perX, g.nX - 1);
-        const int ty = min((int)blockIdx.y * AT_BH / g.perY, g.nY - 1);
+        const int bx = (int)blockIdx.x * AT_BW;                 // 本线程块的块首样本下标
+        const int by = (int)blockIdx.y * AT_BH;
+        const int tx = min(bx / g.perX, g.nX - 1);
+        const int ty = min(by / g.perY, g.nY - 1);
         atomicAdd(&histTiles[(ty * g.nX + tx) * 256 + t], sh[t]);
+        if (cell > 0) {
+            const int cx = min(bx / cell, ncX - 1);
+            const int cy = min(by / cell, ncY - 1);
+            atomicAdd(&histCells[(cy * ncX + cx) * 256 + t], sh[t]);
+        }
     }
 }
 
 // ②' 分块 T 核（261206）：每块一个线程块（并行），与 adaptiveThresholdKernel 同一前缀和/分位口径 →
 //     atTileThresholdQ（余量按块内对比度缩放）→ 各块 EMA → 1/16 级整数 Tq（二值化核读）；
 //     读后把本块直方图清零（下一帧从 0 起，免 memset 节点）
+//     【261206 实验·两尺度】另写出本块 P50/P85 的紧凑副本（小块 T 核插值到小块块心用；单尺度路径无人读、无影响）
 __global__ void adaptiveTilesTKernel(unsigned int* __restrict__ histTiles, AdaptiveThresholdParams p, int crefI,
-                                     float* __restrict__ emaTiles, int* __restrict__ Tq, int* __restrict__ diagTiles)
+                                     float* __restrict__ emaTiles, int* __restrict__ Tq, int* __restrict__ diagTiles,
+                                     int* __restrict__ p50Tiles, int* __restrict__ p85Tiles)
 {
     __shared__ unsigned int cum[256];
     __shared__ int sP50, sP85, sP999;
@@ -185,6 +211,8 @@ __global__ void adaptiveTilesTKernel(unsigned int* __restrict__ histTiles, Adapt
     hist[i] = 0u;                                                          // 自清零
     __syncthreads();
     if (i == 0) {
+        p50Tiles[blockIdx.x] = sP50;
+        p85Tiles[blockIdx.x] = sP85;
         const int tq = atTileThresholdQ(sP50, sP85, sP999, p, crefI);
         // 原始值＝1/16 级整数折回浮点（精确）→ 与 CPU 孪生同一 atSmooth
         const float sm = atSmooth((float)tq * (1.f / 16.f), emaTiles[blockIdx.x], p);
@@ -194,6 +222,68 @@ __global__ void adaptiveTilesTKernel(unsigned int* __restrict__ histTiles, Adapt
         diagTiles[blockIdx.x * 3 + 1] = sP999;
         diagTiles[blockIdx.x * 3 + 2] = sP85;
     }
+}
+
+// ============================================================
+// 【261206 实验·两尺度】小块两核（须在分块直方图核、分块 T 核之后发射——同流即有序）
+// ============================================================
+// ②"a 小块峰值核：每小块一个线程块，同一前缀和/分位口径 → 峰值（peakPermille 千分比）→ 写 pk；
+//     读后把本小块直方图清零
+__global__ void adaptiveCellsPeakKernel(unsigned int* __restrict__ histCells, int permille,
+                                        int* __restrict__ pk)
+{
+    __shared__ unsigned int cum[256];
+    __shared__ int sPk;
+    const int i = threadIdx.x;
+    unsigned int* hist = histCells + (size_t)blockIdx.x * 256;
+    if (i == 0) sPk = 0;
+    cum[i] = hist[i];
+    __syncthreads();
+    for (int off = 1; off < 256; off <<= 1) {
+        const unsigned int add = (i >= off) ? cum[i - off] : 0u;
+        __syncthreads();
+        cum[i] += add;
+        __syncthreads();
+    }
+    const unsigned int total = cum[255];
+    const unsigned int prev = i ? cum[i - 1] : 0u;
+    if (atBinIsPercentile(prev, cum[i], total, (unsigned)permille, 1000u)) sPk = i;
+    hist[i] = 0u;
+    __syncthreads();
+    if (i == 0) pk[blockIdx.x] = sPk;
+}
+
+// ②"b 小块 T 核：每小块一个线程——8 邻域最大峰值（图边外没有的邻块不参与）→ 降阈值门 atCellLowers →
+//     原始阈值（降：现役公式但线峰/w 用小块峰值，背景取大块 P50/P85 插值到小块块心；否则：大块 Tq 插值到小块块心）
+//     → 各小块 EMA → 1/16 级整数 Tqc（二值化核逐像素读）；与 CPU 孪生 computeAdaptiveThresholdFieldHost 逐位同
+__global__ void adaptiveCellsTKernel(const int* __restrict__ pk, const int* __restrict__ p50Tiles, const int* __restrict__ p85Tiles,
+                                     const int* __restrict__ TqTiles, AtTileGrid tg, int cell, int ncX, int ncY,
+                                     AdaptiveThresholdParams p, int crefI,
+                                     float* __restrict__ emaCells, int* __restrict__ Tqc, int* __restrict__ use)
+{
+    const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= ncX * ncY) return;
+    const int tx = idx % ncX, ty = idx / ncX;
+    int nbMax = 0;
+    for (int dy = -1; dy <= 1; ++dy) {
+        const int yy = ty + dy;
+        if (yy < 0 || yy >= ncY) continue;
+        for (int dx = -1; dx <= 1; ++dx) {
+            const int xx = tx + dx;
+            if (xx < 0 || xx >= ncX) continue;
+            nbMax = max(nbMax, pk[yy * ncX + xx]);
+        }
+    }
+    const int p50c = atCellCenterStat(p50Tiles, tg.perX, tg.nX, tg.nSx, tg.perY, tg.nY, tg.nSy, tg.stride, cell, ncX, ncY, tx, ty);
+    const int p85c = atCellCenterStat(p85Tiles, tg.perX, tg.nX, tg.nSx, tg.perY, tg.nY, tg.nSy, tg.stride, cell, ncX, ncY, tx, ty);
+    const int tc   = atCellCenterStat(TqTiles,  tg.perX, tg.nX, tg.nSx, tg.perY, tg.nY, tg.nSy, tg.stride, cell, ncX, ncY, tx, ty);
+    const int pkv = pk[idx];
+    const bool u = atCellLowers(pkv, p50c, nbMax, p);
+    const int raw = u ? atTileThresholdQ(p50c, p85c, pkv, p, crefI) : tc;
+    const float sm = atSmooth((float)raw * (1.f / 16.f), emaCells[idx], p);
+    emaCells[idx] = sm;
+    Tqc[idx] = atQuantize16(sm);
+    use[idx] = u ? 1 : 0;
 }
 
 // ============================================================
@@ -1001,6 +1091,8 @@ void LaserMarkingSeparationCUDA::Impl::allocAdaptive() {
     if (e == cudaSuccess) e = cudaMalloc(&d_emaT_, (size_t)kAtMaxTiles * sizeof(float));
     if (e == cudaSuccess) e = cudaMalloc(&d_Tq_, (size_t)kAtMaxTiles * sizeof(int));
     if (e == cudaSuccess) e = cudaMalloc(&d_diagT_, (size_t)kAtMaxTiles * 3 * sizeof(int));
+    if (e == cudaSuccess) e = cudaMalloc(&d_p50T_, (size_t)kAtMaxTiles * sizeof(int));   // 261206 实验·两尺度：各块 P50/P85 紧凑副本
+    if (e == cudaSuccess) e = cudaMalloc(&d_p85T_, (size_t)kAtMaxTiles * sizeof(int));
     if (e != cudaSuccess) {
         freeAdaptive();
         throw std::runtime_error(std::string("LaserMarkingSeparationCUDA: adaptive state alloc failed: ")
@@ -1018,6 +1110,9 @@ void LaserMarkingSeparationCUDA::Impl::freeAdaptive() {
     if (d_emaT_)  { cudaFree(d_emaT_);  d_emaT_ = nullptr; }
     if (d_Tq_)    { cudaFree(d_Tq_);    d_Tq_ = nullptr; }
     if (d_diagT_) { cudaFree(d_diagT_); d_diagT_ = nullptr; }
+    if (d_p50T_)  { cudaFree(d_p50T_);  d_p50T_ = nullptr; }
+    if (d_p85T_)  { cudaFree(d_p85T_);  d_p85T_ = nullptr; }
+    freeAdaptiveCells();       // 261206 实验·两尺度：小块状态随自适应状态一起释放
 }
 void LaserMarkingSeparationCUDA::Impl::resetAdaptiveState(cudaStream_t st) {
     if (!d_hist_) return;
@@ -1028,6 +1123,9 @@ void LaserMarkingSeparationCUDA::Impl::resetAdaptiveState(cudaStream_t st) {
     static const std::vector<float> kFirstTiles(kAtMaxTiles, -1.f);
     cudaMemsetAsync(d_histT_, 0, (size_t)kAtMaxTiles * 256 * sizeof(unsigned int), st);
     cudaMemcpyAsync(d_emaT_, kFirstTiles.data(), (size_t)kAtMaxTiles * sizeof(float), cudaMemcpyHostToDevice, st);
+    // 261206 实验·两尺度：小块状态一并回首帧（若已分配）。登记不清：cellsReady 按登记的（尺寸、步长、小块边长）比对，
+    //   SetParams 改了步长/小块参数自然判为未就绪、由下一帧的 ensure 重新登记——07 大图路径 warmup 后直接 EmitPipelineBody，登记必须留着
+    if (d_histC_ && cellCap_ > 0) resetAdaptiveCells(st);
 }
 bool LaserMarkingSeparationCUDA::Impl::readAdaptiveDiag(AdaptiveThresholdStats& out) const {
     if (!params_.adaptive.enabled || atIsTiled(params_.adaptive) || !d_T_) return false;
@@ -1051,6 +1149,79 @@ bool LaserMarkingSeparationCUDA::Impl::readAdaptiveTilesDiag(std::vector<int>& t
     for (size_t i = 0; i < tq.size(); ++i) {
         const int v = (tq[i] + 8) >> 4;     // 1/16 级 → 整数级（与二值化核同一取整）
         tileT[i] = v > 255 ? 255 : v;
+    }
+    nX = g.nX; nY = g.nY;
+    return true;
+}
+
+// ============================================================
+// 【261206 实验·两尺度】小块状态：按图像尺寸所需容量分配（只增不减）；尺寸/步长/小块边长变了 → 状态回首帧
+//   只在配置路径调用（warmup / 首帧 / 尺寸变化——都在图捕获之前）；飞行中零分配零回读
+// ============================================================
+namespace {
+constexpr int kAtMaxCells = 16384;   // 小块数上限（2048×1536、stride 1、小块 16 个采样 → 128×96＝12288）
+}
+
+void LaserMarkingSeparationCUDA::Impl::freeAdaptiveCells() {
+    if (d_histC_) { cudaFree(d_histC_); d_histC_ = nullptr; }
+    if (d_pk_)    { cudaFree(d_pk_);    d_pk_ = nullptr; }
+    if (d_useC_)  { cudaFree(d_useC_);  d_useC_ = nullptr; }
+    if (d_emaC_)  { cudaFree(d_emaC_);  d_emaC_ = nullptr; }
+    if (d_Tqc_)   { cudaFree(d_Tqc_);   d_Tqc_ = nullptr; }
+    cellCap_ = 0;
+    cellCfg_[0] = cellCfg_[1] = cellCfg_[2] = cellCfg_[3] = 0;
+}
+
+void LaserMarkingSeparationCUDA::Impl::resetAdaptiveCells(cudaStream_t st) {
+    static const std::vector<float> kFirstCells(kAtMaxCells, -1.f);   // 静态存储期：异步 H2D 源在拷贝完成前恒有效
+    cudaMemsetAsync(d_histC_, 0, (size_t)cellCap_ * 256 * sizeof(unsigned int), st);
+    cudaMemcpyAsync(d_emaC_, kFirstCells.data(), (size_t)cellCap_ * sizeof(float), cudaMemcpyHostToDevice, st);
+}
+
+bool LaserMarkingSeparationCUDA::Impl::cellsReady(int rows, int cols) const {
+    const AdaptiveThresholdParams& p = params_.adaptive;
+    return d_Tqc_ != nullptr && cellCfg_[0] == rows && cellCfg_[1] == cols
+        && cellCfg_[2] == p.stride && cellCfg_[3] == p.peakCell;
+}
+
+void LaserMarkingSeparationCUDA::Impl::ensureAdaptiveCells(int rows, int cols, cudaStream_t st) {
+    const AdaptiveThresholdParams& p = params_.adaptive;
+    if (!p.enabled || !atIsTwoScale(p)) return;                 // 单尺度：不需要小块状态
+    if (cellsReady(rows, cols)) return;
+    // 容量按最小合法小块（16 个采样）计：之后把 peakCell 调大不必重新分配
+    const int nSx = atSampleCount(cols, p.stride), nSy = atSampleCount(rows, p.stride);
+    const int need = atCellCount(nSx, kAtTileAlign) * atCellCount(nSy, kAtTileAlign);
+    if (need > cellCap_) {
+        if (need > kAtMaxCells)
+            throw std::runtime_error("LaserMarkingSeparationCUDA: two-scale cell count " + std::to_string(need)
+                                     + " exceeds limit " + std::to_string(kAtMaxCells));
+        freeAdaptiveCells();
+        cudaError_t e = cudaMalloc(&d_histC_, (size_t)need * 256 * sizeof(unsigned int));
+        if (e == cudaSuccess) e = cudaMalloc(&d_pk_, (size_t)need * sizeof(int));
+        if (e == cudaSuccess) e = cudaMalloc(&d_useC_, (size_t)need * sizeof(int));
+        if (e == cudaSuccess) e = cudaMalloc(&d_emaC_, (size_t)need * sizeof(float));
+        if (e == cudaSuccess) e = cudaMalloc(&d_Tqc_, (size_t)need * sizeof(int));
+        if (e != cudaSuccess) {
+            freeAdaptiveCells();
+            throw std::runtime_error(std::string("LaserMarkingSeparationCUDA: two-scale cell state alloc failed: ")
+                                     + cudaGetErrorString(e));
+        }
+        cellCap_ = need;
+    }
+    resetAdaptiveCells(st);       // 新分配或网格变了 → 小块状态回首帧（流内发射：排在本帧各核之前、在飞帧之后）
+    cellCfg_[0] = rows; cellCfg_[1] = cols; cellCfg_[2] = p.stride; cellCfg_[3] = p.peakCell;
+}
+
+bool LaserMarkingSeparationCUDA::Impl::readAdaptiveCellsDiag(std::vector<int>& cellT, int& nX, int& nY) const {
+    if (!params_.adaptive.enabled || !atIsTwoScale(params_.adaptive) || !d_Tqc_ || !warmed_up_) return false;
+    if (!cellsReady(warmup_rows_, warmup_cols_)) return false;
+    const AtTileGrid g = atMakeCellGrid(warmup_cols_, warmup_rows_, params_.adaptive.stride, params_.adaptive.peakCell);
+    std::vector<int> tq((size_t)g.nX * g.nY);
+    if (cudaMemcpy(tq.data(), d_Tqc_, tq.size() * sizeof(int), cudaMemcpyDeviceToHost) != cudaSuccess) return false;
+    cellT.resize(tq.size());
+    for (size_t i = 0; i < tq.size(); ++i) {
+        const int v = (tq[i] + 8) >> 4;     // 1/16 级 → 整数级（与二值化核同一取整）
+        cellT[i] = v > 255 ? 255 : v;
     }
     nX = g.nX; nY = g.nY;
     return true;
@@ -1099,16 +1270,35 @@ void LaserMarkingSeparationCUDA::Impl::executePipeline(
     // ① Fused Gaussian + Threshold
     //    261201 自适应：先在设备端算本帧 T（子采样直方图核 → 分位/公式/平滑核，+2 个图节点，
     //    零主机回读、零分配），二值化核读设备端 T；关闭时走原标量路径（代码与改前一致）
-    if (params_.adaptive.enabled && atIsTiled(params_.adaptive)) {
+    const bool twoScale = params_.adaptive.enabled && atIsTwoScale(params_.adaptive);
+    if (params_.adaptive.enabled && (atIsTiled(params_.adaptive) || twoScale)) {
         // 261206 分块：直方图按块累加 → 每块一个线程块算 T → 二值化核逐像素读阈值场
         //   （仍只 +2 个图节点；零回读零分配；网格参数按值传入，图可捕获）
         const AtTileGrid grid = atMakeTileGrid(w, h, params_.adaptive.stride, params_.adaptive.gridX, params_.adaptive.gridY);
         dim3 gH((w + AT_BW * grid.stride - 1) / (AT_BW * grid.stride), (h + AT_BH * grid.stride - 1) / (AT_BH * grid.stride));
-        adaptiveTilesHistKernel<<<gH, dim3(AT_BW, AT_BH), 0, cs>>>(gp(d_inputBuffer), w, h, grid, d_histT_);
-        adaptiveTilesTKernel<<<grid.nX * grid.nY, 256, 0, cs>>>(d_histT_, params_.adaptive, atCrefInt(params_.adaptive),
-                                                                d_emaT_, d_Tq_, d_diagT_);
+        // 【261206 实验·两尺度】小块状态就绪（warmup/首帧/尺寸变化时在配置路径分配）→ 直方图同一趟按小块累加 →
+        //   分块 T 核 → 小块峰值核 → 小块 T 核 → 二值化核读小块场（与 atTileFieldSample 同一函数，per＝cell）；
+        //   未就绪（不应发生：未经 warmup 的 07 大图路径）→ 退回单尺度场（cell=0：直方图核不多一次原子加）
+        AtTileGrid fieldGrid = grid;
+        const int* fieldTq = d_Tq_;
+        if (twoScale && cellsReady(h, w)) {
+            const AtTileGrid cg = atMakeCellGrid(w, h, grid.stride, params_.adaptive.peakCell);
+            const int nc = cg.nX * cg.nY;
+            adaptiveTilesHistKernel<<<gH, dim3(AT_BW, AT_BH), 0, cs>>>(gp(d_inputBuffer), w, h, grid, d_histT_, cg.perX, cg.nX, cg.nY, d_histC_);
+            adaptiveTilesTKernel<<<grid.nX * grid.nY, 256, 0, cs>>>(d_histT_, params_.adaptive, atCrefInt(params_.adaptive),
+                                                                    d_emaT_, d_Tq_, d_diagT_, d_p50T_, d_p85T_);
+            adaptiveCellsPeakKernel<<<nc, 256, 0, cs>>>(d_histC_, params_.adaptive.peakPermille, d_pk_);
+            adaptiveCellsTKernel<<<(nc + 255) / 256, 256, 0, cs>>>(d_pk_, d_p50T_, d_p85T_, d_Tq_, grid, cg.perX, cg.nX, cg.nY,
+                                                                    params_.adaptive, atCrefInt(params_.adaptive), d_emaC_, d_Tqc_, d_useC_);
+            fieldGrid = cg;
+            fieldTq = d_Tqc_;
+        } else {
+            adaptiveTilesHistKernel<<<gH, dim3(AT_BW, AT_BH), 0, cs>>>(gp(d_inputBuffer), w, h, grid, d_histT_, 0, 0, 0, nullptr);
+            adaptiveTilesTKernel<<<grid.nX * grid.nY, 256, 0, cs>>>(d_histT_, params_.adaptive, atCrefInt(params_.adaptive),
+                                                                    d_emaT_, d_Tq_, d_diagT_, d_p50T_, d_p85T_);
+        }
         fusedGaussianThresholdKernel<2><<<gridSz(w,h),dim3(BW,BH),0,cs>>>(
-            gp(d_inputBuffer), gp(d_binary), w, h, params_.threshold, nullptr, grid, d_Tq_);
+            gp(d_inputBuffer), gp(d_binary), w, h, params_.threshold, nullptr, fieldGrid, fieldTq);
     } else if (params_.adaptive.enabled) {
         const int s = params_.adaptive.stride;
         dim3 gH((w + AT_BW * s - 1) / (AT_BW * s), (h + AT_BH * s - 1) / (AT_BH * s));
@@ -1199,6 +1389,8 @@ void LaserMarkingSeparationCUDA::Impl::warmup(int rows, int cols) {
     d_inputBuffer.upload(z);
     cv::cuda::Stream s;
     MaskSeparationTimings t;
+    // 261206 实验·两尺度：小块状态按本尺寸就位（在 executePipeline 之前；随后的 resetAdaptiveState 一并回首帧）
+    ensureAdaptiveCells(rows, cols, cv::cuda::StreamAccessor::getStream(s));
     cudaEventRecord(event_start_, cv::cuda::StreamAccessor::getStream(s));
     d_inputBuffer.upload(z, s);
     executePipeline(s, t);
@@ -1290,6 +1482,7 @@ LaserMarkingSeparationResult LaserMarkingSeparationCUDA::Impl::separate(
         if (graphDev_) { cudaGraphDestroy(graphDev_); graphDev_ = nullptr; }
         }
         auto cs = cv::cuda::StreamAccessor::getStream(stream);
+        ensureAdaptiveCells(r, c, cs);   // 261206 实验·两尺度：首帧/尺寸变化/参数变化后的小块状态（图捕获之前；单尺度立即返回）
         // 【速度优化·二轮】pinned 暂存上传（免 pageable staging/隐式同步）
         {
             const size_t n = static_cast<size_t>(r) * c;
@@ -1412,6 +1605,7 @@ LaserMarkingSeparationResult LaserMarkingSeparationCUDA::Impl::separateDev(
             ++paramsEpoch_;   // 【N-6】尺寸重建——内部缓冲全体重分配（指针变化）
         }
         auto cs = cv::cuda::StreamAccessor::getStream(stream);
+        ensureAdaptiveCells(r, c, cs);   // 261206 实验·两尺度：首帧/尺寸变化/参数变化后的小块状态（图捕获之前；单尺度立即返回）
         const size_t n = static_cast<size_t>(r) * c;
 
         const bool graphOff = !sepGraphEnabled_();

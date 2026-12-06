@@ -359,7 +359,8 @@ struct LaserFrontend::Impl {
                 // 每帧每侧各算各的；α 恒 1 无状态（不随 sepAdaptiveParams.emaAlpha）
                 AdaptiveThresholdParams pa = cfg.sepAdaptiveParams; pa.emaAlpha = 1.f;
                 AdaptiveThresholdState st;
-                if (atIsTiled(pa)) {
+                // 261206 实验·两尺度：大块 1×1 时也走阈值场（与扫描链同源同参——扫描链在两尺度下同样读小块场）
+                if (atIsTiled(pa) || atIsTwoScale(pa)) {
                     // 261206 分块局部阈值：与扫描链分块二值化核同一取值函数（逐位同）
                     std::vector<int> field((size_t)gray.rows * gray.cols);
                     const auto t = computeAdaptiveThresholdFieldHost(gray.ptr<uint8_t>(), gray.cols, gray.rows, (int)gray.step,
@@ -367,14 +368,23 @@ struct LaserFrontend::Impl {
                     thr8u.create(gray.rows, gray.cols, CV_8U);
                     for (size_t i = 0; i < field.size(); ++i) thr8u.data[i] = (uint8_t)(field[i] > 255 ? 255 : field[i]);
                     if (atLog_) {
-                        int tLo = 0, tHi = 0;
-                        for (size_t i = 0; i < t.Tq.size(); ++i) {
-                            if (i == 0 || t.Tq[i] < tLo) tLo = t.Tq[i];
-                            if (i == 0 || t.Tq[i] > tHi) tHi = t.Tq[i];
+                        const bool two = atIsTwoScale(pa);
+                        const std::vector<int>& tq = two ? t.cq : t.Tq;
+                        int tLo = 0, tHi = 0, nUse = 0;
+                        for (size_t i = 0; i < tq.size(); ++i) {
+                            if (i == 0 || tq[i] < tLo) tLo = tq[i];
+                            if (i == 0 || tq[i] > tHi) tHi = tq[i];
                         }
-                        std::printf("[laser] 分块自适应阈值 side=%d 网格 %dx%d cref=%.0f T=%d..%d（定值对照 L%d/R%d）\n",
-                                    side, t.nX, t.nY, pa.marginCref, (tLo + 8) >> 4, (tHi + 8) >> 4,
-                                    cfg.sepThresholdSide[0], cfg.sepThresholdSide[1]);
+                        for (unsigned char u : t.cuse) nUse += u;
+                        if (two)
+                            std::printf("[laser] 两尺度自适应阈值 side=%d 小块 %dx%d（%dx%d 样本/块，P%.1f 显著%d 阴影%d）网格 %dx%d cref=%.0f 降阈值小块 %d/%zu T=%d..%d（定值对照 L%d/R%d）\n",
+                                        side, t.cNX, t.cNY, pa.peakCell, pa.peakCell, pa.peakPermille / 10.f, pa.peakProminence, pa.peakShadow,
+                                        t.nX, t.nY, pa.marginCref, nUse, tq.size(), (tLo + 8) >> 4, (tHi + 8) >> 4,
+                                        cfg.sepThresholdSide[0], cfg.sepThresholdSide[1]);
+                        else
+                            std::printf("[laser] 分块自适应阈值 side=%d 网格 %dx%d cref=%.0f T=%d..%d（定值对照 L%d/R%d）\n",
+                                        side, t.nX, t.nY, pa.marginCref, (tLo + 8) >> 4, (tHi + 8) >> 4,
+                                        cfg.sepThresholdSide[0], cfg.sepThresholdSide[1]);
                     }
                 } else {
                     const auto s = computeAdaptiveThresholdHost(gray.ptr<uint8_t>(), gray.cols, gray.rows, (int)gray.step, pa, st);
