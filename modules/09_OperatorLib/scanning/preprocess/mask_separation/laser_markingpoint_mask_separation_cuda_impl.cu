@@ -780,7 +780,9 @@ __global__ void blockDilateSubKernel(
         if (anySrcFg == 0) {
             const int x = x0 + tx, y = y0 + ty;
             if (x < width && y < height) {
-                dst_dilated[(size_t)y * width + x] = 0;   // 双输出①：survivor 全 0
+                // 双输出①：survivor 全 0。判空（261206）：产线第④步传 dst_dilated=nullptr，原码在这里无条件写空指针——
+                //   本机多数情况静默、地址偏 1 即报非法访存（未定义行为；compute-sanitizer 单帧报约 16.7 万次非法写）
+                if (dst_dilated) dst_dilated[(size_t)y * width + x] = 0;
                 dst[(size_t)y * width + x] =
                     (anySub255 && subtrahend[(size_t)y * width + x] == 255)
                         ? 255 : 0;                        // 双输出②：laserRaw 拷贝写
@@ -862,8 +864,12 @@ static void launchBlockMorphDispatch(const uint8_t* s, uint8_t* d, int w, int h,
         const char* ga = getenv("JMW_SEPSKIP");
         return !(ga != nullptr && ga[0] == '0');
     }();
+    // ⚠ 改 markerKillSize / laserKillSize 时必须同步下面两个发射器的 case——块核是按半径模板实例化的：
+    //   261206 发现：产线 markerKillSize 由 39 换成 37 后，腐蚀半径 18、还原膨胀半径 19 都对不上原有的块核分支
+    //   （只有 6/19 与 7/20），第④步两半全部回落逐像素暴力核，整步 1.97 ms/图（占分离算子约八成耗时）。
     switch (kh) {
         case 6:  blockMorphKernel<6, true><<<g,b,0,st>>>(s,d,w,h,circle,false,false); return;
+        case 18: blockMorphKernel<18,true><<<g,b,0,st>>>(s,d,w,h,circle,k2SkipOn,p1pOn); return;   // markerKillSize=37（261206 补；与暴力核逐像素同，0.28→0.03 ms）
         case 19: blockMorphKernel<19,true><<<g,b,0,st>>>(s,d,w,h,circle,k2SkipOn,p1pOn); return;
         default: break;
     }
@@ -894,6 +900,7 @@ static void launchBlockDilateSubDispatch(const uint8_t* s, const uint8_t* sub,
     }();
     switch (kh) {
         case 7:  blockDilateSubKernel<7><<<g,b,0,st>>>(s,sub,dst,dstDil,w,h,circle,k3SkipOn); return;
+        case 19: blockDilateSubKernel<19><<<g,b,0,st>>>(s,sub,dst,dstDil,w,h,circle,false); return;  // markerKillSize=37→还原核 39（261206 补；与暴力核逐像素同，1.69→0.03 ms）
         case 20: blockDilateSubKernel<20><<<g,b,0,st>>>(s,sub,dst,dstDil,w,h,circle,false); return;
         default: break;
     }
