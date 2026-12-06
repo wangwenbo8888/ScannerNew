@@ -22,8 +22,6 @@
 #include "photogram_reconstruct.h"
 
 #include <Eigen/Dense>
-#include <Eigen/Sparse>
-#include <Eigen/SparseLU>
 
 #include <algorithm>
 #include <cmath>
@@ -47,6 +45,7 @@
 #include "Num.h"
 #include "Orientation.h"
 #include "Solver.h"
+#include "ba_schur.h"
 #include "track_matching.h"
 
 namespace calib {
@@ -332,7 +331,8 @@ bool miniBbaCore(const std::vector<std::tuple<int, int, double, double>>& obsLis
         while (true) {
             // miniBBA 用 PhotogramSolver（保留认证数值轨迹——Eigen 求解器的
             // 微小数值差会改变增量定向路径，导致多起点选出质量差的网）；
-            // runBBA/constrainedBBA 用 Eigen 稀疏（速度关键处）
+            // runBBA/constrainedBBA 自 261206 起用「法方程分块＋消去物点」（ba_schur.h；人工批准——
+            // 稀疏 LU 数值分解占稠密重建耗时 91%），本函数不动：建网轨迹保持原样
             pg::PhotogramSolver s(nunk);
             for (auto& r : rows) {
                 s.setRow(r.cols, r.vu, r.ru, 1.0);
@@ -741,62 +741,24 @@ std::vector<double> runBba(const BbaState& st, std::vector<Eigen::Vector3d>& wc,
         std::vector<double> delta;
         bool lamOver = false;
         while (true) {
-            // Eigen 稀疏求解（与约束段同款——全链统一）
+            // 261206 线性求解改为「法方程分块＋消去物点」（ba_schur.h；人工批准「换」）——
+            // 原「稀疏 AᵀA＋Eigen SparseLU」的数值分解占稠密重建总耗时 91%。口径逐项对应：
+            // 行权下限 kSolverWFloor、孤儿冻结（对角近零 → 单位刚度、梯度清零）、LM 阻尼。
+            // 列布局不变：相机 ci 占块 ci−1（6 列），物点 j 占列 basePt+3j..+2
             {
-                std::vector<Eigen::Triplet<double>> triplets;
-                const int nRows = (int)rows.size() * 2;
-                Eigen::VectorXd rhs(nRows);
-                int rr = 0;
-                for (auto& r : rows) {
-                    double wu = std::sqrt(std::max(r.w, kSolverWFloor));
-                    for (size_t k = 0; k < r.cols.size(); ++k) {
-                        triplets.emplace_back(rr, r.cols[k], r.vu[k] * wu);
-                        triplets.emplace_back(rr + 1, r.cols[k], r.vv[k] * wu);
-                    }
-                    rhs(rr) = r.ru * wu;
-                    rhs(rr + 1) = r.rv * wu;
-                    rr += 2;
+                std::vector<pg::BaLinearRow> lrows;
+                lrows.reserve(rows.size() * 2);
+                for (const auto& r : rows) {
+                    lrows.push_back({r.cols.data(), r.vu.data(), (int)r.cols.size(), r.ru, r.w});
+                    lrows.push_back({r.cols.data(), r.vv.data(), (int)r.cols.size(), r.rv, r.w});
                 }
-                Eigen::SparseMatrix<double> A(nRows, st.nunk);
-                A.setFromTriplets(triplets.begin(), triplets.end());
-                Eigen::SparseMatrix<double> N = (A.transpose() * A).pruned(1e-14);
-                Eigen::VectorXd c = A.transpose() * rhs;
-                // 孤儿变量冻结（结构级）：对角缺失或近零的未知量显式置单位刚度、
-                // 梯度清零 → dx=0。死点（全剔观测、或 |X| 曾被抛到 1e30 后 J≈0）
-                // 的对角经 pruned() 后结构缺失——迭代器式冻结看不见它们，LU 在
-                // 空方向给出 1e13~1e31 量级 dx → phi2 爆炸 → LM 全拒步（对拍实证
-                // 261129：同网 Python 收敛 0.10px 而 C++ 卡 3.5；约束阶梯同坑）
-                {
-                    double diagMax = 0.0;
-                    for (int i = 0; i < st.nunk; ++i)
-                        diagMax = std::max(diagMax, N.coeff(i, i));
-                    const double singFloor = std::max(diagMax * 1e-12, 1e-12);
-                    for (int i = 0; i < st.nunk; ++i)
-                        if (N.coeff(i, i) < singFloor) {
-                            N.coeffRef(i, i) = 1.0;
-                            c(i) = 0.0;
-                        }
-                }
-                for (int k = 0; k < N.outerSize(); ++k)
-                    for (Eigen::SparseMatrix<double>::InnerIterator it(N, k); it; ++it)
-                        if (it.row() == it.col())
-                            it.valueRef() *= (1.0 + lam);
-                Eigen::SparseLU<Eigen::SparseMatrix<double>> lu;
-                lu.compute(N);
-                if (lu.info() == Eigen::Success) {
-                    Eigen::VectorXd dxv = lu.solve(c);
-                    if (dxv.allFinite()) {
-                        if (debugLog() && iter == 0) {
-                            Eigen::VectorXd linRes = N * dxv - c;
-                            dlog("    [solve] nunk=" + std::to_string(st.nunk) +
-                                 " |c|=" + fmt(c.norm(), 4) + " |dx|=" +
-                                 fmt(dxv.norm(), 6) + " linRes=" +
-                                 fmt(linRes.norm() / std::max(c.norm(), 1e-30), 8));
-                        }
-                        delta.resize(st.nunk);
-                        for (int i = 0; i < st.nunk; ++i) delta[i] = dxv(i);
-                        break;
-                    }
+                pg::BaSchurStats ss;
+                if (pg::solveBaSchur(st.nCams - 1, st.npid, lrows, kSolverWFloor, lam, delta, &ss)) {
+                    if (debugLog() && iter == 0)
+                        dlog("    [solve] nunk=" + std::to_string(st.nunk) +
+                             " |dx|=" + fmt(ss.normDx, 6) +
+                             " 冻结=" + std::to_string(ss.nFrozen));
+                    break;
                 }
             }
             lam *= pg::LAM_UP;
@@ -967,6 +929,37 @@ ConstrainedResult constrainedBba(const BbaState& st, const std::vector<Eigen::Ve
     Eigen::MatrixXd Pt = Pt0;
     double lam = kLamConstrained0;
     int nAcc = 0, nRej = 0, nFail = 0;
+    // 261206 列映射（线性求解改「法方程分块＋消去物点」，ba_schur.h）：约束行把两个物点
+    // 耦合起来，把出现在约束里的物点并入稠密块——第 c 个约束物点占块 (st.nCams−1+c) 的前
+    // 3 列；其余物点保持独立的 3×3 块，按点序重排到稠密块之后。相机列不变。
+    std::vector<int> colMap(st.nunk, -1), densePt, freePt;
+    for (int i = 0; i < st.basePt; ++i) colMap[i] = i;
+    {
+        std::vector<char> inCst(st.npid, 0);
+        for (auto& [a, b, dtrue] : constraints) {
+            inCst[st.pidCol.at(a)] = 1;
+            inCst[st.pidCol.at(b)] = 1;
+        }
+        const int nBlk = (st.nCams - 1) + (int)std::count(inCst.begin(), inCst.end(), (char)1);
+        int c = 0, f = 0;
+        for (int j = 0; j < st.npid; ++j) {
+            if (inCst[j]) {
+                for (int k = 0; k < 3; ++k)
+                    colMap[st.basePt + 3 * j + k] = 6 * (st.nCams - 1 + c) + k;
+                densePt.push_back(j);
+                ++c;
+            } else {
+                for (int k = 0; k < 3; ++k) colMap[st.basePt + 3 * j + k] = 6 * nBlk + 3 * f + k;
+                freePt.push_back(j);
+                ++f;
+            }
+        }
+    }
+    const int nBlkSchur = (st.nCams - 1) + (int)densePt.size();
+    const int nFreePt = (int)freePt.size();
+    std::vector<int> mappedCols;              // 映射后的列号缓冲（各轮复用；每轮按实际总数备足→指针稳定）
+    std::vector<pg::BaLinearRow> lrows;
+    std::vector<double> deltaMapped;
     for (int it = 0; it < maxIt; ++it) {
         double phi = totalPhi(st, wc, Xc, Pt, constraints, wD);
         if (!std::isfinite(phi)) phi = 1e300;   // inf 门防护（点穿越相机面）：
@@ -1012,86 +1005,44 @@ ConstrainedResult constrainedBba(const BbaState& st, const std::vector<Eigen::Ve
         std::vector<double> delta;
         bool solved = true;
         {
-            // Eigen 稀疏求解（AMD 排序 SparseLU——替代 PhotogramSolver 自然序
-            // Cholesky；~1600 未知数下自然序填充爆炸致每次求解秒级，Eigen
-            // 排序后毫秒级——对拍验证数学等价：同一法方程 N·dx=c）
-            std::vector<Eigen::Triplet<double>> triplets;
-            const int nRows = (int)rowCols.size();
-            Eigen::VectorXd rhs(nRows);
-            for (int r = 0; r < nRows; ++r) {
-                double sw = std::sqrt(std::max(rowW[r], 1e-12));
-                for (size_t k = 0; k < rowCols[r].size(); ++k)
-                    triplets.emplace_back(r, rowCols[r][k], rowVals[r][k] * sw);
-                rhs(r) = rowRhs[r] * sw;
+            // 261206 线性求解改为「法方程分块＋消去物点」（ba_schur.h；人工批准「换」）——
+            // 原「稀疏 AᵀA＋Eigen SparseLU」在大网上每次求解秒级。口径对应：行权下限
+            // 1e-12（同原 sqrt(max(w,1e-12))）、孤儿冻结（对角近零 → 单位刚度、梯度清零）、
+            // LM 阻尼。约束物点已在函数开头的列映射里并入稠密块
+            // 列号缓冲按实际总数一次备足——下面存的是缓冲内的指针，中途再分配会让已存的
+            // 指针悬空（影像行每条观测拆 u/v 两行、每行 ≤9 列；约束行 6 列）
+            size_t nMapped = 0;
+            for (const auto& rc : rowCols) nMapped += rc.size();
+            mappedCols.clear();
+            mappedCols.reserve(nMapped);
+            lrows.clear();
+            lrows.reserve(rowCols.size());
+            for (size_t r = 0; r < rowCols.size(); ++r) {
+                const int n = (int)rowCols[r].size();
+                const int off = (int)mappedCols.size();
+                for (int k = 0; k < n; ++k) mappedCols.push_back(colMap[rowCols[r][k]]);
+                lrows.push_back({mappedCols.data() + off, rowVals[r].data(), n, rowRhs[r],
+                                 rowW[r]});
             }
-            Eigen::SparseMatrix<double> A(nRows, st.nunk);
-            A.setFromTriplets(triplets.begin(), triplets.end());
-            Eigen::SparseMatrix<double> N = (A.transpose() * A).pruned(1e-14);
-            Eigen::VectorXd c = A.transpose() * rhs;
-            // 孤儿变量冻结（结构级，同 runBba）：对角缺失/近零 → 显式单位刚度＋
-            // 梯度清零。死点 |X| 爆炸后 J≈0，零值项被 pruned() 删除成结构缺失，
-            // 迭代器式冻结看不见——LU 给 1e31 量级 dx、阶梯全拒步的直接根因
-            {
-                double diagMax = 0.0;
-                for (int i = 0; i < st.nunk; ++i)
-                    diagMax = std::max(diagMax, N.coeff(i, i));
-                const double singFloor = std::max(diagMax * 1e-12, 1e-12);
-                for (int i = 0; i < st.nunk; ++i)
-                    if (N.coeff(i, i) < singFloor) {
-                        N.coeffRef(i, i) = 1.0;
-                        c(i) = 0.0;
-                    }
-            }
-            // LM 阻尼：N_ii × (1+λ)
-            for (int k = 0; k < N.outerSize(); ++k)
-                for (Eigen::SparseMatrix<double>::InnerIterator it(N, k); it; ++it)
-                    if (it.row() == it.col())
-                        it.valueRef() *= (1.0 + lam);
-            Eigen::SparseLU<Eigen::SparseMatrix<double>> lu;
-            lu.compute(N);
-            if (lu.info() == Eigen::Success) {
-                Eigen::VectorXd dxv = lu.solve(c);
-                if (dxv.allFinite()) {
-                    if (debugLog() && it == 0) {
-                        Eigen::VectorXd linRes = N * dxv - c;
-                        Eigen::Index mx = 0;
-                        dxv.cwiseAbs().maxCoeff(&mx);
-                        int nMissingDiag = 0;
-                        std::string missIdx;
-                        for (int i = 0; i < st.nunk; ++i)
-                            if (N.coeff(i, i) == 0.0) {
-                                ++nMissingDiag;
-                                if (missIdx.size() < 80) missIdx += " " + std::to_string(i);
-                            }
-                        // 缺失点的 pid/观测计数（定位无行点来源）
-                        std::string missInfo;
-                        for (int i = 0; i < st.nunk && missInfo.size() < 120; ++i) {
-                            if (N.coeff(i, i) != 0.0 || i < st.basePt) continue;
-                            int pt = (i - st.basePt) / 3;
-                            if (i != st.basePt + 3 * pt) continue;   // 只看每点首坐标
-                            int pid = st.pids[pt], nobsPt = 0;
-                            for (auto& [ci, j, u, v] : st.obsArr)
-                                if (j == pt) ++nobsPt;
-                            missInfo += " pid" + std::to_string(pid) + ":" +
-                                        std::to_string(nobsPt) + "obs";
-                        }
-                        dlog("    [csolve] sigma=" + fmt(sigmaD, 4) +
-                             " |c|=" + fmt(c.norm(), 4) + " |dx|=" +
-                             fmt(dxv.norm(), 6) + " linRes=" +
-                             fmt(linRes.norm() / std::max(c.norm(), 1e-30), 8) +
-                             " maxComp[" + std::to_string(mx) + "]=" +
-                             fmt(dxv(mx), 3) + " N[" + std::to_string(mx) + "," +
-                             std::to_string(mx) + "]=" + fmt(N.coeff(mx, mx), 10) +
-                             " missingDiag=" + std::to_string(nMissingDiag) +
-                             " [" + missIdx + "]" + missInfo);
-                    }
-                    delta.resize(st.nunk);
-                    for (int i = 0; i < st.nunk; ++i) delta[i] = dxv(i);
-                } else {
-                    solved = false;
-                }
-            } else {
-                solved = false;
+            pg::BaSchurStats ss;
+            solved = pg::solveBaSchur(nBlkSchur, nFreePt, lrows, 1e-12, lam, deltaMapped, &ss);
+            if (solved) {
+                // 映射布局 → 原布局（相机列不变；约束物点取所在块的前 3 列；独立物点按序）
+                delta.assign(st.nunk, 0.0);
+                for (int i = 0; i < st.basePt; ++i) delta[i] = deltaMapped[i];
+                for (size_t c = 0; c < densePt.size(); ++c)
+                    for (int k = 0; k < 3; ++k)
+                        delta[st.basePt + 3 * densePt[c] + k] =
+                            deltaMapped[6 * (st.nCams - 1 + (int)c) + k];
+                for (size_t f = 0; f < freePt.size(); ++f)
+                    for (int k = 0; k < 3; ++k)
+                        delta[st.basePt + 3 * freePt[f] + k] =
+                            deltaMapped[6 * nBlkSchur + 3 * (int)f + k];
+                if (debugLog() && it == 0)
+                    dlog("    [csolve] sigma=" + fmt(sigmaD, 4) +
+                         " nunk=" + std::to_string(st.nunk) +
+                         " |dx|=" + fmt(ss.normDx, 6) +
+                         " 冻结=" + std::to_string(ss.nFrozen));
             }
         }
         if (!solved) {
@@ -1628,6 +1579,11 @@ PhotogramResult photogramReconstructDense(const std::vector<ImageObservation>& c
             double scale = sDen > 0.0 ? sNum / sDen : 1.0;
             stDense.Pt *= scale;
             for (auto& x : stDense.Xc) x *= scale;
+            // 261206 死点门限随模型一起缩放（人工批准「修」）：门限是定尺前按「模长中位数×100」
+            // 算的（见上方 normGate），原来却拿它比较定尺**之后**的坐标——实际松紧取决于定尺
+            // 因子：因子 >100 时所有点都被当成死点、成果为空（真机外另一构建的轨迹实测 0 个点）；
+            // 因子 6.6 时相当于中位数的 15 倍。同步缩放后恢复「中位数 100 倍」的原意
+            normGate *= scale;
             dlog("定尺因子: " + fmt(scale, 6) + " | 稠密 rms2d=" + fmt(stDense.effRms, 4) + "px");
 
             // 无约束距离检查：已在门内 → 跳过阶梯（CI 超时适配——约束阶梯

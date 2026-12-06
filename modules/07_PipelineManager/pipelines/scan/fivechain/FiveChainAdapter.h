@@ -24,6 +24,8 @@
 #include "pipelines/scan/FrameObsAccumulator.h"
 #include "core/common/calib_result_types.h"   // calib::LaserPlaneMapTempTable（struct 真身——防 class 误前置致名修饰分裂）
 #include "pipelines/scan/fivechain/fc_probe.h"   // 【probe v2】FrameProbe（快照式抽检落盘）
+#include "pipelines/scan/fivechain/fc_session_resume.h"   // 261206 会话内续采：已删位置索引
+#include "pipelines/globaloptim/laser_edit_exclusion.h"     // 261206 删除账（定案的删除带帧水位）
 #include <nlohmann/json.hpp>
 
 namespace Scanner::data {
@@ -109,6 +111,16 @@ public:
     /// `flat_center_fine` 缺节时 bit0/bit1 为 0（D 帧回落列模式＝精细扫描失效，261202 前产线一直如此）
     unsigned fineRowModeWiring() const;
 
+    /// 261206 断档恢复统计（config tracking_recovery；stopRealtime 后读取——执行器析构前留档）
+    struct RecoveryStats {
+        long long gapFillFrames = 0;      // 断档补帧：已补帧数
+        long long gapFillPts = 0;         // 断档补帧：已补激光点数
+        long long gapDropSegs = 0;        // 断档过长（或没有插值起点）放弃的段数
+        long long gapDropMotionSegs = 0;  // 261206 补帧运动门放弃的段数（两端运动过大）
+        long long laserCachedFrames = 0;  // 激光重放原料：已拷出的帧数
+    };
+    RecoveryStats recoveryStats() const { return recoveryStats_; }
+
     Scanner::Result start();
     void stop();
     bool isActive() const { return active_.load(); }
@@ -166,6 +178,47 @@ public:
 
     bool realtimeActive() const { return rtActive_.load(); }
 
+    // —— 261206 会话内续采（config session_resume.keepChainAlive；纯逻辑见 fc_session_resume.h）——
+    /// M 停采＝链保活暂停：桥停止出帧（暂停期到达的帧丢弃不入链），在飞帧排空后补一次
+    /// 全量推送；地图／发号／融合云／观测全部保留。链未启动／已在暂停＝空操作
+    void pauseRealtime();
+    /// M 启采＝原链续跑：首帧起跳过帧间光流、只认对地图的配准（≥fuseMinMatched），
+    /// 成功一次后恢复。链已停（会话已关闭）＝fail
+    Scanner::Result resumeRealtime();
+    /// 实时推送的显示侧过滤（待定案的删除）：已删激光位置全集（与仓库 syncEditExclusions
+    /// 同源同容差）——圈选删除不改融合算子里的点云，链保活后全量/增量推送会把已删点重新
+    /// 画出来；只滤「登记时已在融合云里的旧点」，之后新长出来的点不受影响。
+    /// 续采（resumeRealtime）时这批删除**定案**：已删点从融合算子里真正移除、仓库忘掉
+    /// 已删位置（不放回）、进「删除账」只对此刻之前的帧生效——此后不动扫描仪重扫，已删
+    /// 区域的点能重新出来
+    void setLiveEditExclusions(const std::vector<cv::Point3f>& deletedPositions, float tolMm);
+    /// 已定案的删除账（关闭会话的重放按帧水位排除；02 终局遍取用，与未定案的删除合并）
+    LaserEditLedger sealedLaserEditLedger() const;
+    /// 最近一次 resumeRealtime 是否做了删除定案（有待定案的删除且成功移除）。app 据此决定
+    /// 续采后能否把定案过的删除从撤销历史出账——未定案的必须留着，关闭会话时才有人把它们
+    /// 交给终版排除
+    bool lastResumeSealed() const { return lastResumeSealed_.load(std::memory_order_acquire); }
+    /// 删除定案（resumeRealtime 在静默态调用；有待定案的删除才做）：融合算子移除＋法线
+    /// 缓存与采集光心账本按幸存序重排＋断档缓存丢弃＋入删除账＋仓库定案＋全量推送。
+    /// 返回是否完成
+    bool sealPendingDeletions();
+    /// 整幅融合云下载到宿主（静默态调用）；失败＝false 且 out 清空
+    bool downloadFusedAll(std::vector<float>& out);
+    /// 等链内排空（暂停排水判据；pauseRealtime 与删除定案共用）：入链帧全部收割完、收割
+    /// 线程回到 collect 等待态、融合线程滞后 Finish 已落地。调用前桥已在暂停（无新帧入链）
+    bool waitDrained(int timeoutMs);
+    /// 续采诊断（链存活期／暂停期读取）
+    struct ResumeStats {
+        bool paused = false;              // 当前是否暂停
+        bool relockPending = false;       // 是否仍在等「对地图配准成功」
+        uint64_t pauseDropped = 0;        // 暂停期丢弃帧数
+        uint64_t relockFrames = 0;        // 续采后由地图配准接续的次数
+        uint64_t idRestarts = 0;          // 观测帧号检测到的采集重启次数
+        size_t deletedPositions = 0;      // 待定案的已删位置数
+        size_t sealedGroups = 0;          // 已定案删除账的组数（每次续采定案一组）
+    };
+    ResumeStats resumeStats() const;
+
 private:
     /// 实时桥：fc readFrame/cycleAt ← SlotRing 抓最新；逐帧元数据环形表
     struct RtBridge;
@@ -203,12 +256,23 @@ private:
     std::unique_ptr<RtBridge> bridge_;
     class FcHarnessCompat* harness_ = nullptr;              // 五链 harness（自有）
     std::unique_ptr<scr::fc::FiveChainExecutor> executor_;  // 五链执行器（INT_MAX 无界）
+    RecoveryStats recoveryStats_;                           // 261206 断档恢复统计（stopRealtime 留档）
     // 【probe v2】抽检落盘器（config/fc_dump.json probe 段；默认关＝执行器收
     // nullptr 全钩子短路）。adapter 持有——执行器只借指针（构造期注入，线程
     // 构造尾即启动，事后置指针有竞态）
     jmw::probe::FrameProbe frameProbe_;
     std::thread collector_;
     std::atomic<bool> rtActive_{false};
+    // 261206 会话内续采
+    std::atomic<bool> collectorIdle_{true};         // 收割线程阻塞在 collect（暂停排水判据）
+    std::atomic<uint64_t> collectorProcessed_{0};   // 收割线程已收割帧数（与桥 taken 相等＝链内已排空）
+    mutable std::mutex liveDeletedMtx_;             // liveDeleted_ 读写互斥（UI 线程写/收割线程读）
+    std::shared_ptr<const fc::FcDeletedPositions> liveDeleted_;   // 已删位置索引（空＝不过滤）
+    std::vector<cv::Point3f> liveDeletedPositions_;                // 同上——待定案的已删位置（定案时入删除账）
+    size_t liveDeletedBeforeCount_ = 0;                            // 登记待删集时的融合点数（过滤只对下标小于它的旧点）
+    float liveDeletedTolMm_ = 0.5f;                                // 待删集容差（定案时带进删除账）
+    LaserEditLedger sealedEdits_;                                  // 已定案的删除账（带帧水位；02 终局遍取用）
+    std::atomic<bool> lastResumeSealed_{false};                    // 最近一次续采是否做了删除定案
     // 261205 启停互斥：startRealtime/stopRealtime 串行化——两条停止路径（M 键停采
     // 的事件总线回调 × 界面 finish_scan 的 UI 线程）并发时后到者等先到者停完，
     // 防 pipeline_.reset() 在停机途中拆掉在停对象（fuse 线程尾帧 Finish UAF 崩溃）

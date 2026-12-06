@@ -11,6 +11,7 @@
 // ============================================================================
 #include <atomic>
 #include <cstddef>
+#include <map>
 #include <mutex>
 #include <set>
 #include <utility>
@@ -72,9 +73,23 @@ public:
     void setMinObsPerMarker(int n);
     int minObsPerMarker() const;
 
+    // —— 261206 断档补帧（config tracking_recovery.gapFill）——
+    /// 把 frameId 这一帧改记为「已按插值位姿补融合」：位姿换成 (R,T)、laserFuse=1（关闭会话
+    /// 的激光重放不再跳过它；全局优化把它当不信任帧——无标志点观测，位姿由前后信任帧的
+    /// 修正插值得到，而插值初值正是这里的补帧位姿）。调用方＝融合线程（补融合发生时）。
+    /// 顺序无关：该帧若尚未 push 进来（融合线程先于采集线程处理到）→ 先记下，push 时自动
+    /// 应用；clear() 清掉未应用的记录。返回 true＝已记录（当即应用或待应用）。
+    bool markGapFilled(uint64_t frameId, const double R[9], const double T[3]);
+
 private:
-    /// 261205 进快照／落盘的逐帧观测视图（调用方持锁）：已剔除编号与被输入门挡掉的观测不进
+    /// 261206 进快照／落盘的逐帧观测视图（调用方持锁）：已剔除编号与被输入门挡掉的观测不进
     std::vector<FrameObs> filteredLocked(std::vector<std::pair<int, int>>* droppedMinObs) const;
+    /// 261206 断档补帧：已标记「已按插值位姿补融合」但尚未 push 进来的帧（帧号→位姿）
+    struct GapNote {
+        double R[9];
+        double T[3];
+    };
+    std::map<uint64_t, GapNote> gapNotes_;
     mutable std::mutex mu_;                  // push(写) 与 snapshot(读) 互斥
     std::vector<FrameObs> obsList_;
     std::vector<std::vector<float>> laserFrames_;

@@ -20,6 +20,10 @@
 
 #include "base/EventBus.h"
 #include "pipelines/globaloptim/GlobalOptimObject.h"
+#include "pipelines/globaloptim/gba_pose_gate.h"
+#include "pipelines/globaloptim/laser_edit_exclusion.h"   // 激光编辑排除（按来源帧）
+#include "pipelines/globaloptim/laser_pose_consistency.h"   // 激光重放位姿一致性门（体素膨胀）
+#include "pipelines/globaloptim/marker_live_summary.h"      // 实时位姿下按 id 汇总标志点
 #include "pipelines/scan/FrameObsAccumulator.h"
 #include "pipelines/scan/ScanTypes.h"
 #include "scanning/global_optim/global_ba_cpu.h"
@@ -319,6 +323,7 @@ TEST(GlobalOptimObjectTest, LaserNotDegradedReplay) {
     const auto& out = obj.output();
     EXPECT_TRUE(out.laserReplayed);
     ASSERT_EQ(log->size(), 2u);                     // 重放调用次数 = 帧数
+    EXPECT_TRUE(out.laserNrmFinal.empty()) << "假重放不提供法线 → 终版法线为空（不崩、不错位）";
     for (int i = 0; i < 2; ++i) {
         EXPECT_EQ((*log)[i].xyz, laser[i]);         // host 激光逐帧一致
         for (int k = 0; k < 9; ++k)
@@ -525,5 +530,1093 @@ TEST(GlobalOptimObjectTest, LaserReplayFailDegrades) {
     EXPECT_EQ(ev.countOf(1609), 1u);               // 恰一次（非逐帧刷屏）
     ASSERT_EQ(log->size(), 2u);                    // 两帧都调用了（失败不中断重放）
     EXPECT_TRUE(out.laserReplayed);                // 重放整体已执行（部分失败如实聚合）
+}
+#endif
+
+// ============================================================================
+// 261206 全局优化验收门：实时位姿每次重定位都对齐标志点地图，优化只应做小修正（趟 2
+// 最终位姿变化最大 0.3°/2.4mm、趟 3 最大 3.8°/15.9mm）——**最终用于重放**的位姿修正量
+// 离谱即劣解，宁可放弃优化也不能拿去重放。原始解（建模前）里观测点少的帧常跑偏，由
+// 既有的「位姿修正多项式建模」鲁棒拟合剔除，不是验收对象（见用例 16）
+// ============================================================================
+
+/// 假 GBA：前 nSmall 帧小修正（smallDeg），其余帧转 grossDeg（劣解形态）；平移都挪 0.3mm
+calib::GlobalBAResult fakeGbaRotating(const calib::GlobalBAInput& in, size_t nSmall,
+                                      double smallDeg, double grossDeg) {
+    calib::GlobalBAResult r;
+    r.success = true;
+    for (size_t i = 0; i < in.frames.size(); ++i) {
+        calib::FramePose p;
+        p.frameId = in.frames[i].frameId;
+        const cv::Matx33d R = rotZ(i < nSmall ? smallDeg : grossDeg) * in.frames[i].R_init;
+        for (int a = 0; a < 3; ++a)
+            for (int b = 0; b < 3; ++b) p.R(a, b) = R(a, b);
+        p.t = in.frames[i].t_init + cv::Vec3d(0.3, 0.0, 0.0);
+        r.optimizedPoses.push_back(p);
+    }
+    return r;
+}
+
+// 9：劣解——假 GBA 把 4/6 帧转 20°（67% > 10%）→ 拒绝：位姿＝初值、质量 Degraded、
+//    上报 1611（劣解拒绝）且不报 1605（Fault——守门回退不是系统故障）
+TEST(GlobalOptimObjectTest, PoseGateRejectsGrossCorrection) {
+    const ScanScene scene = makeScanScene(6, 4, 1.0, 0.5);
+    FrameObsAccumulator acc(1 << 20);
+    pushObs(acc, scene);
+
+    GlobalOptimObject obj;
+    FakeSceneFeed sf;
+    FakeCloudRepo repo;
+    EventCollector ev;
+    PipelineDeps deps;
+    deps.eventBus = &ev.bus;
+    deps.sceneFeed = &sf;
+    deps.cloudRepo = &repo;
+    ASSERT_TRUE(obj.configure(deps).success);
+    obj.attachTestGba([](const calib::GlobalBAInput& in, const calib::GlobalBAParams&) {
+        return fakeGbaRotating(in, 2, 0.2, 20.0);
+    });
+
+    CancelToken cancel;
+    auto res = obj.run(acc, nullptr, cancel);
+    EXPECT_TRUE(res.success) << "守门回退应为 degraded 非 fail";
+    EXPECT_TRUE(res.isDegraded());
+    const auto& out = obj.output();
+    EXPECT_FALSE(out.gbaSuccess);
+    ASSERT_EQ(out.poses.size(), 6u);
+    for (size_t i = 0; i < 6; ++i)                    // 位姿 = 初值（逐元素一致）
+        for (int k = 0; k < 9; ++k)
+            EXPECT_DOUBLE_EQ(out.poses[i].R[k], scene.Rinit[i](k / 3, k % 3));
+    EXPECT_EQ(out.markerCloud.size(), 4u);            // 验收门拒绝：标志点按 id 汇总，一点一个
+    EXPECT_EQ(out.quality, Scanner::QualityFlag::Degraded);
+    EXPECT_TRUE(ev.hasCode(1611));                    // 劣解拒绝上报
+    EXPECT_FALSE(ev.hasCode(1605)) << "守门回退不是 Fault";
+    EXPECT_EQ(sf.freezes, (std::vector<bool>{true, false}));
+}
+
+// 10：正常小修正（全部帧转 0.5°）→ 放行：位姿＝优化解、质量 Normal、无 1611
+TEST(GlobalOptimObjectTest, PoseGatePassesSmallCorrection) {
+    const ScanScene scene = makeScanScene(6, 4, 1.0, 0.5);
+    FrameObsAccumulator acc(1 << 20);
+    pushObs(acc, scene);
+
+    GlobalOptimObject obj;
+    FakeSceneFeed sf;
+    FakeCloudRepo repo;
+    EventCollector ev;
+    PipelineDeps deps;
+    deps.eventBus = &ev.bus;
+    deps.sceneFeed = &sf;
+    deps.cloudRepo = &repo;
+    ASSERT_TRUE(obj.configure(deps).success);
+    obj.attachTestGba([](const calib::GlobalBAInput& in, const calib::GlobalBAParams&) {
+        return fakeGbaRotating(in, 100, 0.5, 20.0);
+    });
+
+    CancelToken cancel;
+    auto res = obj.run(acc, nullptr, cancel);
+    ASSERT_TRUE(res.success) << res.message;
+    EXPECT_FALSE(res.isDegraded());
+    const auto& out = obj.output();
+    EXPECT_TRUE(out.gbaSuccess);
+    ASSERT_EQ(out.poses.size(), 6u);
+    for (size_t i = 0; i < 6; ++i) {                  // 位姿 = 优化解（≠初值，恰转 0.5°）
+        EXPECT_GT(relAngleDeg(toMatx(out.poses[i]), scene.Rinit[i]), 0.4);
+        EXPECT_LT(relAngleDeg(toMatx(out.poses[i]), rotZ(0.5) * scene.Rinit[i]), 1e-6);
+    }
+    EXPECT_EQ(out.quality, Scanner::QualityFlag::Normal);
+    EXPECT_FALSE(ev.hasCode(1611));
+}
+
+// 11：开关可关——maxExceedFrac<0 时劣解照旧放行（原行为），便于对照与回退
+TEST(GlobalOptimObjectTest, PoseGateDisabledPassesGrossCorrection) {
+    const ScanScene scene = makeScanScene(6, 4, 1.0, 0.5);
+    FrameObsAccumulator acc(1 << 20);
+    pushObs(acc, scene);
+
+    GlobalOptimObject::Config cfg;
+    cfg.poseGate.maxExceedFrac = -1.0;
+    GlobalOptimObject obj(cfg);
+    FakeSceneFeed sf;
+    FakeCloudRepo repo;
+    EventCollector ev;
+    PipelineDeps deps;
+    deps.eventBus = &ev.bus;
+    deps.sceneFeed = &sf;
+    deps.cloudRepo = &repo;
+    ASSERT_TRUE(obj.configure(deps).success);
+    obj.attachTestGba([](const calib::GlobalBAInput& in, const calib::GlobalBAParams&) {
+        return fakeGbaRotating(in, 2, 0.2, 20.0);
+    });
+
+    CancelToken cancel;
+    auto res = obj.run(acc, nullptr, cancel);
+    ASSERT_TRUE(res.success) << res.message;
+    const auto& out = obj.output();
+    EXPECT_TRUE(out.gbaSuccess) << "验收门关闭：劣解照旧放行（原行为）";
+    ASSERT_EQ(out.poses.size(), 6u);
+    for (size_t i = 2; i < 6; ++i)
+        EXPECT_LT(relAngleDeg(toMatx(out.poses[i]), rotZ(20.0) * scene.Rinit[i]), 1e-6);
+    EXPECT_FALSE(ev.hasCode(1611));
+}
+
+// 12：验收门纯函数——超限帧计数、占比判定、无解帧不计、单项不限、关闭
+TEST(GbaPoseGateTest, CountsExceedingFramesAndRejectsByFraction) {
+    std::vector<FrameObs> obs(10);
+    std::vector<calib::FramePose> opt;
+    auto setPose = [&](int i, double deg, double shiftMm) {
+        opt[i].frameId = obs[i].frameId;
+        const cv::Matx33d R = rotZ(deg);
+        for (int a = 0; a < 3; ++a)
+            for (int b = 0; b < 3; ++b) opt[i].R(a, b) = R(a, b);
+        opt[i].t = cv::Vec3d(shiftMm, 0.0, 0.0);
+    };
+    obs.resize(10);
+    opt.resize(10);
+    for (int i = 0; i < 10; ++i) {
+        obs[i].frameId = static_cast<uint64_t>(100 + i);   // frameId 与下标错位：须按 id 对齐
+        setPose(i, 0.5, 0.0);
+    }
+    GbaPoseGateConfig cfg;                                // 缺省：10° / 50mm / 10%
+    auto r = gbaPoseGate(opt, obs, cfg);
+    EXPECT_EQ(r.solved, 10u);
+    EXPECT_EQ(r.exceed, 0u);
+    EXPECT_FALSE(r.reject);
+
+    setPose(3, 20.0, 0.0);                                // 1/10=10%：恰不超上限
+    r = gbaPoseGate(opt, obs, cfg);
+    EXPECT_EQ(r.exceed, 1u);
+    EXPECT_NEAR(r.exceedFrac, 0.10, 1e-12);
+    EXPECT_NEAR(r.maxRotDeg, 20.0, 1e-9);
+    EXPECT_FALSE(r.reject) << "恰好等于上限不拒绝";
+
+    setPose(4, 0.5, 80.0);                                // 平移超限同样计入 → 2/10
+    r = gbaPoseGate(opt, obs, cfg);
+    EXPECT_EQ(r.exceed, 2u);
+    EXPECT_NEAR(r.maxTransMm, 80.0, 1e-9);
+    EXPECT_TRUE(r.reject);
+
+    // 无解帧（优化输出缺这一帧）不计入分母
+    auto opt2 = opt;
+    opt2.erase(opt2.begin() + 3);
+    r = gbaPoseGate(opt2, obs, cfg);
+    EXPECT_EQ(r.solved, 9u);
+    EXPECT_EQ(r.exceed, 1u);
+
+    // 单项不限：旋转上限 0 → 只按平移判（20° 那帧不再计）
+    GbaPoseGateConfig cfgRotOff;
+    cfgRotOff.maxRotDeg = 0.0;
+    r = gbaPoseGate(opt, obs, cfgRotOff);
+    EXPECT_EQ(r.exceed, 1u);
+
+    // 关闭
+    GbaPoseGateConfig cfgOff;
+    cfgOff.maxExceedFrac = -1.0;
+    EXPECT_FALSE(gbaPoseGate(opt, obs, cfgOff).reject);
+
+    // 空输入不崩、不拒
+    const std::vector<calib::FramePose> noOpt;
+    const std::vector<FrameObs> noObs;
+    EXPECT_FALSE(gbaPoseGate(noOpt, noObs, cfg).reject);
+    EXPECT_FALSE(gbaPoseGate(noOpt, obs, cfg).reject);
+}
+
+// 13：PGO 新口径与验收门阈值随 Config 传到 09 参数（缺省即开）
+TEST(GlobalOptimObjectTest, ConfigCarriesPgoPolicyAndGateDefaults) {
+    const auto p = GlobalOptimObject::baParamsOf(GlobalOptimObject::Config{});
+    EXPECT_TRUE(p.enablePoseGraphPreopt);
+    EXPECT_TRUE(p.pgoRequireConvergence) << "缺省：PGO 未收敛＝回退预优化初值";
+    EXPECT_EQ(p.pgoMaxEdges, 100000) << "缺省：PGO 边数超 10 万即跳过";
+    GlobalOptimObject::Config cfg;
+    cfg.pgoRequireConvergence = false;
+    cfg.pgoMaxEdges = 0;
+    const auto p2 = GlobalOptimObject::baParamsOf(cfg);
+    EXPECT_FALSE(p2.pgoRequireConvergence);
+    EXPECT_EQ(p2.pgoMaxEdges, 0);
+    const GbaPoseGateConfig g;                            // 缺省阈值
+    EXPECT_DOUBLE_EQ(g.maxRotDeg, 10.0);
+    EXPECT_DOUBLE_EQ(g.maxTransMm, 50.0);
+    EXPECT_DOUBLE_EQ(g.maxExceedFrac, 0.10);
+}
+
+// 16：验收门判的是「最终位姿」而非原始解——原始解里少数帧跑偏（30 帧里 2 帧转 25°＝
+//     6.7%，超过本例收紧到 5% 的上限）时，位姿修正多项式建模的鲁棒拟合会把这些锚点
+//     当离群点剔掉，最终修正量仍然很小：应放行、优化位姿照用。若验收门判在原始解上，
+//     这里会被误拒（gbaSuccess=false、上报 1611）
+TEST(GlobalOptimObjectTest, PoseGateJudgesFinalPosesNotRawSolution) {
+    const ScanScene scene = makeScanScene(30, 4, 1.0, 0.5);
+    FrameObsAccumulator acc(1 << 20);
+    pushObs(acc, scene);
+
+    GlobalOptimObject::Config cfg;
+    cfg.poseGate.maxExceedFrac = 0.05;                    // 2/30=6.7% 的原始超限会被「判原始解」误拒
+    GlobalOptimObject obj(cfg);
+    FakeSceneFeed sf;
+    FakeCloudRepo repo;
+    EventCollector ev;
+    PipelineDeps deps;
+    deps.eventBus = &ev.bus;
+    deps.sceneFeed = &sf;
+    deps.cloudRepo = &repo;
+    ASSERT_TRUE(obj.configure(deps).success);
+    obj.attachTestGba([](const calib::GlobalBAInput& in, const calib::GlobalBAParams&) {
+        calib::GlobalBAResult r;
+        r.success = true;
+        for (size_t i = 0; i < in.frames.size(); ++i) {
+            calib::FramePose p;
+            p.frameId = in.frames[i].frameId;
+            const cv::Matx33d R = rotZ((i == 3 || i == 17) ? 25.0 : 0.2) * in.frames[i].R_init;
+            for (int a = 0; a < 3; ++a)
+                for (int b = 0; b < 3; ++b) p.R(a, b) = R(a, b);
+            p.t = in.frames[i].t_init + cv::Vec3d(0.3, 0.0, 0.0);
+            r.optimizedPoses.push_back(p);
+        }
+        return r;
+    });
+
+    CancelToken cancel;
+    const auto res = obj.run(acc, nullptr, cancel);
+    ASSERT_TRUE(res.success) << res.message;
+    const auto& out = obj.output();
+    EXPECT_TRUE(out.gbaSuccess) << "原始解的 2 个跑偏帧已被多项式建模剔除，最终位姿不该被拒: "
+                                << out.gbaMessage;
+    EXPECT_FALSE(ev.hasCode(1611));
+    ASSERT_EQ(out.poses.size(), 30u);
+    for (size_t i = 0; i < 30; ++i)                       // 最终位姿＝小修正（含被剔的那两帧）
+        EXPECT_LT(relAngleDeg(toMatx(out.poses[i]), scene.Rinit[i]), 1.5) << "帧 " << i;
+}
+
+// 17：帧号重复（会话中途续采后设备帧号从头计数——真机趟 3 的 3283 帧只有 2383 个不重复
+//     帧号）：优化输出与观测快照长度相同＝按序配对；按号配对会把帧配错对象
+TEST(GbaPoseGateTest, PairsByIndexWhenFrameIdsRepeat) {
+    std::vector<FrameObs> obs(4);
+    std::vector<calib::FramePose> opt(4);
+    for (int i = 0; i < 4; ++i) {
+        obs[i].frameId = 1;                               // 全部同号
+        opt[i].frameId = 1;
+        const cv::Matx33d R = rotZ(i == 2 ? 20.0 : 0.5);
+        for (int a = 0; a < 3; ++a)
+            for (int b = 0; b < 3; ++b) opt[i].R(a, b) = R(a, b);
+        opt[i].t = cv::Vec3d(0.0, 0.0, 0.0);
+    }
+    GbaPoseGateConfig cfg;
+    cfg.maxExceedFrac = 0.30;                            // 本例只有 4 帧：1/4＝25% 不拒、2/4＝50% 拒
+    const auto r = gbaPoseGate(opt, obs, cfg);
+    EXPECT_EQ(r.solved, 4u);
+    EXPECT_EQ(r.exceed, 1u) << "按序配对：恰第 2 帧超限（按号配对会 4 帧全对到末帧）";
+    EXPECT_FALSE(r.reject);
+    // gbaPoseGatePoses（out_.poses 的 double[9]/double[3] 形态）同口径
+    std::vector<Scanner::Pose> poses(4);
+    for (int i = 0; i < 4; ++i) {
+        poses[i].frameId = 1;
+        for (int k = 0; k < 9; ++k) poses[i].R[k] = opt[i].R(k / 3, k % 3);
+        for (int k = 0; k < 3; ++k) poses[i].t[k] = opt[i].t[k];
+    }
+    const auto r2 = gbaPoseGatePoses(poses, obs, cfg);
+    EXPECT_EQ(r2.solved, 4u);
+    EXPECT_EQ(r2.exceed, 1u);
+    EXPECT_FALSE(r2.reject);
+    poses[3].t[0] = 80.0;
+    EXPECT_TRUE(gbaPoseGatePoses(poses, obs, cfg).reject) << "2/4 超限";
+    poses.pop_back();
+    EXPECT_EQ(gbaPoseGatePoses(poses, obs, cfg).solved, 0u) << "长度不同＝不可按序配对：不判";
+}
+
+// ============================================================================
+// 261206 激光编辑排除（按来源帧原料点）。真机趟 3：扫描中圈选删掉 28.5 万点，关闭会话后
+// 只拦住 4.5 万——原「终版云按位置 0.5mm 剔除」追不上全局优化的位姿修正（趟 3 仅 0.4%
+// 的激光点位移 <0.5mm）。融合点＝落进该体素格的第一个原料点（09 laser_cloud_fuse_cuda
+// 「代表点」），被删格里的原料点在重放时不参与——无论位姿修正多少都不会把它重新填上。
+// ============================================================================
+
+// 14：纯逻辑——与融合算子同一体素量化；同格并入点一并排除；邻格不误伤；恰在格界上的
+//     代表点两侧格都保护（GPU 单精度与本头双精度运算差）；整帧过滤保序
+TEST(LaserEditExclusionTest, ExcludesRawPointsOfDeletedVoxelOnly) {
+    const double R[9] = {1, 0, 0, 0, 1, 0, 0, 0, 1};
+    const double t[3] = {100.0, 50.0, 300.0};
+    // 被删融合点（代表点）＝原料点 (10.20, 5.30, 60.40) 按实时位姿的世界位置
+    const float q0[3] = {10.20f, 5.30f, 60.40f};
+    const cv::Point3f rep(static_cast<float>(t[0] + q0[0]),
+                          static_cast<float>(t[1] + q0[1]),
+                          static_cast<float>(t[2] + q0[2]));
+    LaserEditExclusion ex;
+    EXPECT_FALSE(LaserEditExclusion::build({}, 0.5, ex)) << "空排除集＝不启用";
+    EXPECT_FALSE(LaserEditExclusion::build({rep}, 0.0, ex)) << "体素非正＝不启用";
+    ASSERT_TRUE(LaserEditExclusion::build({rep}, 0.5, ex));
+    ASSERT_FALSE(ex.empty());
+    ASSERT_EQ(ex.cells.size(), 1u) << "代表点不在格界附近：恰一个格";
+    EXPECT_TRUE(ex.excluded(q0[0], q0[1], q0[2], R, t)) << "代表点本身";
+    EXPECT_TRUE(ex.excluded(q0[0] + 0.10f, q0[1] - 0.10f, q0[2] + 0.05f, R, t))
+        << "同格并入点";
+    EXPECT_FALSE(ex.excluded(q0[0] + 0.60f, q0[1], q0[2], R, t)) << "邻格点不误伤";
+    EXPECT_FALSE(ex.excluded(q0[0], q0[1] + 0.60f, q0[2], R, t));
+    // 与融合算子同一量化：格键＝floor(g/voxel)，三轴各 21 位
+    EXPECT_EQ(LaserEditExclusion::cellKey(0.0, 0.0, 0.0, 2.0), 0ull);
+    EXPECT_EQ(LaserEditExclusion::cellKey(0.49, 0.0, 0.0, 2.0), 0ull);          // 仍在第 0 格
+    EXPECT_EQ(LaserEditExclusion::cellKey(0.50, 0.0, 0.0, 2.0), 1ull << 42);
+    EXPECT_EQ(LaserEditExclusion::cellKey(-0.01, 0.0, 0.0, 2.0), 0x1FFFFFull << 42);   // 负向 floor
+    EXPECT_EQ(LaserEditExclusion::cellKey(0.0, 0.50, 0.0, 2.0), 1ull << 21);
+    EXPECT_EQ(LaserEditExclusion::cellKey(0.0, 0.0, 0.50, 2.0), 1ull);
+    // 整帧过滤保序：5 点去 2 留 3
+    const std::vector<float> xyz = {q0[0], q0[1], q0[2],
+                                    q0[0] + 0.10f, q0[1] - 0.10f, q0[2] + 0.05f,
+                                    q0[0] + 0.60f, q0[1], q0[2],
+                                    0.f, 0.f, 0.f,
+                                    5.f, 5.f, 5.f};
+    std::vector<float> kept;
+    EXPECT_EQ(ex.filter(xyz, R, t, kept), 3u);
+    ASSERT_EQ(kept.size(), 9u);
+    EXPECT_FLOAT_EQ(kept[0], q0[0] + 0.60f);
+    EXPECT_FLOAT_EQ(kept[1], q0[1]);
+    EXPECT_FLOAT_EQ(kept[3], 0.f);
+    EXPECT_FLOAT_EQ(kept[6], 5.f);
+    // 恰在格界上的代表点：两侧格都保护
+    LaserEditExclusion onBoundary;
+    ASSERT_TRUE(LaserEditExclusion::build({cv::Point3f(110.5f, 55.3f, 360.4f)}, 0.5, onBoundary));
+    EXPECT_TRUE(onBoundary.excluded(10.49f, 5.3f, 60.4f, R, t));
+    EXPECT_TRUE(onBoundary.excluded(10.51f, 5.3f, 60.4f, R, t));
+    EXPECT_FALSE(onBoundary.excluded(10.49f, 5.3f, 60.9f, R, t)) << "只保护跨界的那一轴";
+}
+
+// ============================================================================
+// 261206 激光删除账（带定案水位；LaserEditLedger）。人工报「删除了那一部分的点后，继续
+// 扫描，扫描仪没动，那一部分的点扫描不出来了」：续采（M 启采）时把已删点从融合算子里真正
+// 移除，此前的删除就此定案——关闭会话的重放只对「定案之前的帧」排除这些体素格里的原料
+// 点；定案之后重扫进同一格的点是新的，不排除。水位＝定案时的观测帧数（帧的观测序号
+// < 水位才排除）；kAllFrames＝对所有帧（关闭会话时未定案的删除）
+// ============================================================================
+
+// 24a：只对观测序号 < 水位的帧排除；邻格不受影响；同格多次定案取最大水位；
+//     merge 取逐格最大；空账不排除
+TEST(LaserEditLedgerTest, WatermarkScopesExclusionToEarlierFrames) {
+    const double R[9] = {1, 0, 0, 0, 1, 0, 0, 0, 1};
+    const double t[3] = {100.0, 50.0, 300.0};
+    // 被删融合点（代表点）＝原料点 (10.20, 5.30, 60.40) 按实时位姿的世界位置（同用例 14）
+    const cv::Point3f rep(110.20f, 55.30f, 360.40f);
+
+    LaserEditLedger empty;
+    EXPECT_TRUE(empty.empty());
+    EXPECT_FALSE(empty.excluded(10.20f, 5.30f, 60.40f, R, t, 0));
+
+    LaserEditLedger led;
+    led.voxelSizeMm = 0.5;
+    led.add({rep}, 40);
+    ASSERT_EQ(led.positionCount(), 1u);
+    EXPECT_TRUE(led.excluded(10.20f, 5.30f, 60.40f, R, t, 39)) << "定案之前的帧：排除";
+    EXPECT_FALSE(led.excluded(10.20f, 5.30f, 60.40f, R, t, 40)) << "定案之后的帧（重扫的新点）：不排除";
+    // 容差 0.5mm（与仓库、原「终版云按位置 0.5mm 剔除」同口径）：被删格边界外侧容差内的
+    // 邻格点也排除——否则删除区域边缘会留一圈毛边；容差外不误伤
+    EXPECT_TRUE(led.excluded(9.90f, 5.30f, 60.40f, R, t, 39)) << "邻格内 0.3mm：容差内";
+    EXPECT_FALSE(led.excluded(9.60f, 5.30f, 60.40f, R, t, 39)) << "邻格内 0.6mm：容差外";
+    EXPECT_FALSE(led.excluded(10.80f, 5.30f, 60.40f, R, t, 0)) << "另一侧 0.6mm：容差外";
+
+    led.add({rep}, 100);                                   // 同一位置再次定案：水位更晚的组生效
+    EXPECT_EQ(led.positionCount(), 2u);
+    EXPECT_TRUE(led.excluded(10.20f, 5.30f, 60.40f, R, t, 99));
+    EXPECT_FALSE(led.excluded(10.20f, 5.30f, 60.40f, R, t, 100));
+
+    LaserEditLedger a, b;
+    a.voxelSizeMm = b.voxelSizeMm = 0.5;
+    a.add({rep}, 5);
+    b.add({rep}, 10);
+    b.add({cv::Point3f(200.25f, 55.25f, 360.25f)}, 7);     // 另一处
+    a.merge(b);
+    EXPECT_EQ(a.positionCount(), 3u);
+    EXPECT_TRUE(a.excluded(10.20f, 5.30f, 60.40f, R, t, 9)) << "merge：逐格取最大水位";
+    EXPECT_FALSE(a.excluded(10.20f, 5.30f, 60.40f, R, t, 10));
+    EXPECT_TRUE(a.excluded(100.25f, 5.25f, 60.25f, R, t, 6));
+    EXPECT_FALSE(a.excluded(100.25f, 5.25f, 60.25f, R, t, 7));
+
+    const auto all = LaserEditLedger::fromPositions({rep}, 0.5);
+    ASSERT_FALSE(all.empty());
+    EXPECT_TRUE(all.excluded(10.20f, 5.30f, 60.40f, R, t, LaserEditLedger::kAllFrames - 1))
+        << "kAllFrames＝对所有帧";
+    EXPECT_FALSE(LaserEditLedger::fromPositions({}, 0.5).excluded(0.f, 0.f, 0.f, R, t, 0))
+        << "空集＝不排除";
+    EXPECT_TRUE(LaserEditLedger::fromPositions({rep}, 0.0).empty()) << "体素非正＝空账";
+}
+
+// 24b：filter——按帧序号过滤一帧原料（交错 xyz），保留点按原序追加
+TEST(LaserEditLedgerTest, FilterKeepsOrderAndHonorsWatermark) {
+    const double R[9] = {1, 0, 0, 0, 1, 0, 0, 0, 1};
+    const double t[3] = {0, 0, 0};
+    LaserEditLedger led;
+    led.voxelSizeMm = 0.5;
+    led.add({cv::Point3f(10.20f, 5.30f, 60.40f)}, 40);
+    const std::vector<float> xyz = {10.20f, 5.30f, 60.40f,     // 被删格
+                                    20.25f, 20.25f, 20.25f,     // 别处
+                                    10.21f, 5.31f, 60.41f};     // 被删格（同格）
+    std::vector<float> kept;
+    EXPECT_EQ(led.filter(xyz, R, t, 39, kept), 1u);
+    ASSERT_EQ(kept.size(), 3u);
+    EXPECT_FLOAT_EQ(kept[0], 20.25f);
+    kept.clear();
+    EXPECT_EQ(led.filter(xyz, R, t, 40, kept), 3u) << "定案之后的帧：全保留";
+    EXPECT_EQ(kept.size(), 9u);
+}
+
+// ============================================================================
+// 261206 激光重放位姿一致性门（体素膨胀）。真机趟 4（15:06）：同一批 780 万原料点，按实时
+// 位姿融合得 186 万点、按全局优化位姿融合得 392 万点（+111%，离线复算与真机计数一致）
+// ——修正位姿每 10 帧变化 0.4~1.2mm，把同一个面上的点摊进两倍多的体素格＝人工报「全局
+// 优化后蹦出来很多点、位置也不对」。幅度验收门（10°/50mm）拦不住（该趟最大 7.45°/
+// 34.7mm）。本门直接量「同一批原料点在修正位姿下占据的体素格数」相对实时位姿的膨胀率：
+// 超过上限＝位姿修正在帧间不自洽，放弃优化位姿（沿实时位姿重放＝扫描中看到的点云）。
+// ============================================================================
+
+// n 个伪随机散布点（面上一片区域；线性同余，确定性）：各帧共用同一批点。真实数据的点在
+// 体素内的相位是散布的——位姿修正让各帧错开时格数才会成倍增长。（等间距点阵不行：整帧
+// 平移整数个体素后各帧的点正好彼此重合，格数几乎不变。）
+std::vector<float> makeScatterPoints(int n, uint32_t seed = 12345u) {
+    std::vector<float> xyz(3 * static_cast<size_t>(n));
+    uint32_t s = seed;
+    auto u01 = [&s]() {
+        s = s * 1664525u + 1013904223u;
+        return static_cast<float>(s >> 8) * (1.0f / 16777216.0f);
+    };
+    for (int k = 0; k < n; ++k) {
+        xyz[3 * k] = 10.0f + 50.0f * u01();
+        xyz[3 * k + 1] = 20.0f + 60.0f * u01();
+        xyz[3 * k + 2] = 50.0f + 4.0f * u01();
+    }
+    return xyz;
+}
+
+// nf 帧共用同一批相机系原料点；实时位姿与修正位姿都取恒等（调用方再改 R1/t1）
+std::vector<LaserVoxelFrame> makeCoincidentFrames(int nf, const std::vector<float>& xyz) {
+    std::vector<LaserVoxelFrame> fr(nf);
+    for (LaserVoxelFrame& f : fr) {
+        std::fill(std::begin(f.R0), std::end(f.R0), 0.0);
+        std::fill(std::begin(f.R1), std::end(f.R1), 0.0);
+        f.R0[0] = f.R0[4] = f.R0[8] = f.R1[0] = f.R1[4] = f.R1[8] = 1.0;
+        std::fill(std::begin(f.t0), std::end(f.t0), 0.0);
+        std::fill(std::begin(f.t1), std::end(f.t1), 0.0);
+        f.xyz = &xyz;
+    }
+    return fr;
+}
+
+// 20：位姿相同 → 两版格数相等、膨胀率 1、不拒绝
+TEST(LaserPoseVoxelGateTest, IdenticalPosesGiveNoInflation) {
+    const auto xyz = makeScatterPoints(20000);
+    const auto fr = makeCoincidentFrames(8, xyz);
+    LaserPoseVoxelGateConfig cfg;
+    cfg.enabled = true;
+    const auto rep = laserPoseVoxelGate(fr, 0.5, cfg);
+    ASSERT_TRUE(rep.inflation.valid);
+    EXPECT_EQ(rep.inflation.frames, 8u);
+    EXPECT_EQ(rep.inflation.points, 160000u);
+    EXPECT_GE(rep.inflation.voxLive, 16000u) << "随机散布点：格数≈点数（少量同格）";
+    EXPECT_EQ(rep.inflation.voxOpt, rep.inflation.voxLive);
+    EXPECT_DOUBLE_EQ(rep.inflation.ratio, 1.0);
+    EXPECT_FALSE(rep.reject);
+}
+
+// 21：全帧同一个刚体变换（整片点云一起转 7°、平移 37/−12/6.5mm）→ 格数只在栅格重新对齐的
+//     舍入内变化（±2%），不拒绝——门量的是帧间自洽，不是修正幅度
+TEST(LaserPoseVoxelGateTest, GlobalRigidChangeIsNotInflation) {
+    const auto xyz = makeScatterPoints(40000);
+    auto fr = makeCoincidentFrames(6, xyz);
+    const cv::Matx33d A = rotZ(7.0);
+    for (LaserVoxelFrame& f : fr) {
+        for (int r = 0; r < 3; ++r)
+            for (int c = 0; c < 3; ++c) f.R1[3 * r + c] = A(r, c);
+        f.t1[0] = 37.3;
+        f.t1[1] = -12.1;
+        f.t1[2] = 6.5;
+    }
+    LaserPoseVoxelGateConfig cfg;
+    cfg.enabled = true;
+    const auto rep = laserPoseVoxelGate(fr, 0.5, cfg);
+    ASSERT_TRUE(rep.inflation.valid);
+    EXPECT_NEAR(rep.inflation.ratio, 1.0, 0.02);
+    EXPECT_FALSE(rep.reject);
+}
+
+// 22：修正量逐帧递增（第 i 帧沿 x 挪 0.35·i mm）→ 各帧的点彼此错开，格数成倍膨胀（8 帧
+//     约 3.8 倍）→ 拒绝；门关（缺省）＝不拒绝；上限放宽到 600% 也不拒绝
+TEST(LaserPoseVoxelGateTest, FrameToFrameDriftInflatesAndRejects) {
+    const auto xyz = makeScatterPoints(20000);
+    auto fr = makeCoincidentFrames(8, xyz);
+    for (size_t i = 0; i < fr.size(); ++i) fr[i].t1[0] = 0.35 * static_cast<double>(i);
+    LaserPoseVoxelGateConfig cfg;
+    cfg.enabled = true;
+    const auto rep = laserPoseVoxelGate(fr, 0.5, cfg);
+    ASSERT_TRUE(rep.inflation.valid);
+    EXPECT_GE(rep.inflation.voxOpt, 3u * rep.inflation.voxLive);
+    EXPECT_TRUE(rep.reject);
+    cfg.enabled = false;
+    EXPECT_FALSE(laserPoseVoxelGate(fr, 0.5, cfg).reject);
+    cfg.enabled = true;
+    cfg.maxInflate = 6.0;
+    EXPECT_FALSE(laserPoseVoxelGate(fr, 0.5, cfg).reject);
+}
+
+// 23：原料点不足（少于 minPoints）→ 不判定（valid=false、不拒绝）；无激光帧同理
+TEST(LaserPoseVoxelGateTest, TooFewPointsIsNotJudged) {
+    const auto xyz = makeScatterPoints(1000);
+    auto fr = makeCoincidentFrames(4, xyz);
+    for (size_t i = 0; i < fr.size(); ++i) fr[i].t1[0] = 0.35 * static_cast<double>(i);
+    LaserPoseVoxelGateConfig cfg;
+    cfg.enabled = true;
+    const auto rep = laserPoseVoxelGate(fr, 0.5, cfg);
+    EXPECT_FALSE(rep.inflation.valid);
+    EXPECT_FALSE(rep.reject);
+    const auto none = laserPoseVoxelGate({}, 0.5, cfg);
+    EXPECT_FALSE(none.inflation.valid);
+    EXPECT_FALSE(none.reject);
+}
+
+// ============================================================================
+// 261206 实时位姿下按 id 汇总标志点（marker_live_summary.h）：验收门拒绝优化位姿后的
+// 标志点终版云。对象级接线见用例 28
+// ============================================================================
+
+/// 一帧观测：位姿＝恒等旋转＋平移 (tx,0,0)
+FrameObs liveFrame(uint64_t id, double tx, std::vector<MarkerObs> obs) {
+    FrameObs fo;
+    fo.frameId = id;
+    fo.t_init[0] = tx;
+    fo.markerObs = std::move(obs);
+    return fo;
+}
+
+MarkerObs liveObs(int gid, double x, double y, double z) {
+    MarkerObs mo;
+    mo.xyz[0] = x; mo.xyz[1] = y; mo.xyz[2] = z;
+    mo.globalId = gid;
+    return mo;
+}
+
+// 24：每个 id 一个点＝各轴中位数，按各帧实时位姿变换；匿名观测与非有限坐标不入；
+//     spread＝观测到中位点距离的中位数；观测多的 id 在前
+TEST(LiveMarkerSummaryTest, PerIdMedianWithLivePoses) {
+    std::vector<FrameObs> fr;
+    // id 7：帧 0（t=0）三条＋帧 1（t=10）两条 → 世界 x = {10, 10.4, 9.6, 20, 20.2}，中位 10.4
+    fr.push_back(liveFrame(0, 0.0, {liveObs(7, 10.0, 0, 0), liveObs(7, 10.4, 0.5, 0),
+                                    liveObs(7, 9.6, 0, 0), liveObs(-1, 500, 500, 500)}));
+    fr.push_back(liveFrame(1, 10.0, {liveObs(7, 10.0, 0, 0), liveObs(7, 10.2, 0, 0),
+                                     liveObs(7, std::numeric_limits<double>::quiet_NaN(), 0, 0)}));
+    fr.push_back(liveFrame(2, 0.0, {liveObs(3, -4.0, 2.0, 6.0)}));     // id 3：仅一条
+    const auto live = summarizeMarkersWithLivePoses(fr);
+    ASSERT_EQ(live.size(), 2u);
+    ASSERT_EQ(live[0].globalId, 7) << "观测多的在前";
+    EXPECT_EQ(live[0].obsCount, 5u) << "匿名观测与非有限坐标不计";
+    EXPECT_DOUBLE_EQ(live[0].X[0], 10.4);
+    EXPECT_DOUBLE_EQ(live[0].X[1], 0.0);
+    EXPECT_DOUBLE_EQ(live[0].X[2], 0.0);
+    // 到中位点 (10.4,0,0) 的距离 {0.4, 0.5, 0.8, 9.6, 9.8} → 中位 0.8
+    EXPECT_NEAR(live[0].spreadMm, 0.8, 1e-12);
+    ASSERT_EQ(live[1].globalId, 3);
+    EXPECT_EQ(live[1].obsCount, 1u);
+    EXPECT_DOUBLE_EQ(live[1].X[0], -4.0);
+    EXPECT_DOUBLE_EQ(live[1].X[1], 2.0);
+    EXPECT_DOUBLE_EQ(live[1].X[2], 6.0);
+    EXPECT_DOUBLE_EQ(live[1].spreadMm, 0.0);
+}
+
+// 25：观测数相同按 id 升序；帧间位姿不同（旋转＋平移）各按各的；偶数条取中间两个平均；
+//     无带编号观测＝空
+TEST(LiveMarkerSummaryTest, TiesByIdPerFramePoseAndEmpty) {
+    FrameObs a, b;
+    a.frameId = 0;                                    // 绕 z 转 90°，t=(1,2,3)
+    a.R_init[0] = 0; a.R_init[1] = -1; a.R_init[3] = 1; a.R_init[4] = 0;
+    a.t_init[0] = 1; a.t_init[1] = 2; a.t_init[2] = 3;
+    a.markerObs = {liveObs(9, 1, 0, 0), liveObs(4, 1, 0, 0)};        // 世界 (1,3,3)
+    b.frameId = 1;                                    // 恒等
+    b.markerObs = {liveObs(9, 1, 0, 0), liveObs(4, 3, 0, 0)};        // 世界 (1,0,0)、(3,0,0)
+    const auto live = summarizeMarkersWithLivePoses({a, b});
+    ASSERT_EQ(live.size(), 2u);
+    ASSERT_EQ(live[0].globalId, 4) << "观测数相同：id 小的在前";
+    ASSERT_EQ(live[1].globalId, 9);
+    EXPECT_DOUBLE_EQ(live[0].X[0], 2.0);              // {1, 3} → 2
+    EXPECT_DOUBLE_EQ(live[0].X[1], 1.5);              // {3, 0} → 1.5
+    EXPECT_DOUBLE_EQ(live[0].X[2], 1.5);
+    EXPECT_DOUBLE_EQ(live[1].X[0], 1.0);
+    EXPECT_DOUBLE_EQ(live[1].X[1], 1.5);
+    EXPECT_DOUBLE_EQ(live[1].X[2], 1.5);
+    EXPECT_TRUE(summarizeMarkersWithLivePoses({}).empty());
+    FrameObs anon;
+    anon.markerObs = {liveObs(-1, 1, 2, 3)};
+    EXPECT_TRUE(summarizeMarkersWithLivePoses({anon}).empty()) << "只有匿名观测＝空";
+}
+
+#ifdef JMW_BUILD_CUDA
+// 15：激光重放按来源帧排除——被删融合点＝帧 1 第 2 个原料点按实时位姿的世界位置 → 重放
+//     收到的帧 1 原料不含它（其余保序）、帧 0 原样；未设排除集时逐帧原料原样
+TEST(GlobalOptimObjectTest, LaserReplayExcludesDeletedVoxelSources) {
+    const ScanScene scene = makeScanScene(2, 4, 1.5, 0.8);
+    const std::vector<std::vector<float>> laser = {{1, 2, 3, 4, 5, 6},
+                                                   {7, 8, 9, 10, 11, 12, 13, 14, 15}};
+    FrameObsAccumulator acc(1 << 20);
+    pushObs(acc, scene, laser);
+    ASSERT_FALSE(acc.degradedLaser());
+
+    // 对照：未设排除集 → 原料原样
+    {
+        GlobalOptimObject plain;
+        FakeSceneFeed sf;
+        FakeCloudRepo repo;
+        PipelineDeps deps;
+        deps.sceneFeed = &sf;
+        deps.cloudRepo = &repo;
+        ASSERT_TRUE(plain.configure(deps).success);
+        auto log = std::make_shared<std::vector<FakeLaserReplay::Call>>();
+        plain.attachTestLaserFuseFactory([log] { return makeFakeLaserReplay(log); });
+        CancelToken cancel;
+        ASSERT_TRUE(plain.run(acc, nullptr, cancel).success);
+        ASSERT_EQ(log->size(), 2u);
+        EXPECT_EQ((*log)[1].xyz, laser[1]);
+    }
+
+    GlobalOptimObject obj;
+    FakeSceneFeed sf;
+    FakeCloudRepo repo;
+    PipelineDeps deps;
+    deps.sceneFeed = &sf;
+    deps.cloudRepo = &repo;
+    ASSERT_TRUE(obj.configure(deps).success);
+    auto log = std::make_shared<std::vector<FakeLaserReplay::Call>>();
+    obj.attachTestLaserFuseFactory([log] { return makeFakeLaserReplay(log); });
+    // 被删融合点＝帧 1 第 2 个原料点 (10,11,12) 按实时位姿（R_init/t_init）的世界位置
+    const cv::Vec3d w = cv::Matx33d(scene.Rinit[1]) * cv::Vec3d(10, 11, 12) + scene.tinit[1];
+    obj.setLaserEditExclusions({cv::Point3f(static_cast<float>(w[0]), static_cast<float>(w[1]),
+                                            static_cast<float>(w[2]))});
+
+    CancelToken cancel;
+    const auto res = obj.run(acc, nullptr, cancel);
+    ASSERT_TRUE(res.success) << res.message;
+    const auto& out = obj.output();
+    EXPECT_TRUE(out.laserReplayed);
+    EXPECT_TRUE(out.gbaSuccess) << "小修正场景：验收门放行，优化位姿照用";
+    ASSERT_EQ(log->size(), 2u);
+    EXPECT_EQ((*log)[0].xyz, laser[0]) << "帧 0 不受影响";
+    ASSERT_EQ((*log)[1].xyz.size(), 6u) << "帧 1：3 个原料点去掉 1 个";
+    EXPECT_FLOAT_EQ((*log)[1].xyz[0], 7.f);
+    EXPECT_FLOAT_EQ((*log)[1].xyz[2], 9.f);
+    EXPECT_FLOAT_EQ((*log)[1].xyz[3], 13.f);
+    EXPECT_FLOAT_EQ((*log)[1].xyz[5], 15.f);
+}
+
+// ============================================================================
+// 261206 一致性门接线（人工「可以，按建议」）：40 帧共用同一批随机散布世界点（原料点按各帧
+// 实时位姿反算到相机系）→ 实时位姿下各帧的点重合（格数≈点数）；假 GBA 的「修正」若让各帧
+// 的点彼此错开，格数就成倍膨胀
+// ============================================================================
+
+/// s.nFrames 帧共用 nPts 个世界点（随机散布，同 makeScatterPoints）；返回各帧相机系原料点
+std::vector<std::vector<float>> coincidentLaser(const ScanScene& s, int nPts) {
+    const auto world = makeScatterPoints(nPts);
+    std::vector<std::vector<float>> laser(s.nFrames);
+    for (int i = 0; i < s.nFrames; ++i) {
+        for (int k = 0; k < nPts; ++k) {
+            const cv::Vec3d P(world[3 * k], world[3 * k + 1], world[3 * k + 2]);
+            const cv::Vec3d q = cv::Matx33d(s.Rinit[i]).t() * (P - s.tinit[i]);
+            laser[i].push_back(static_cast<float>(q[0]));
+            laser[i].push_back(static_cast<float>(q[1]));
+            laser[i].push_back(static_cast<float>(q[2]));
+        }
+    }
+    return laser;
+}
+
+/// 假 GBA：mode 0＝第 i 帧沿世界 x 挪 0.35·i mm（帧间递增；40 帧最大 13.65mm——幅度门放行）；
+///         mode 1＝全帧同一刚体变换（世界系绕 z 转 0.5° 再平移 (2,0,0)）
+calib::GlobalBAResult fakeGbaWorldShift(const calib::GlobalBAInput& in, int mode) {
+    calib::GlobalBAResult r;
+    r.success = true;
+    const cv::Matx33d A = rotZ(0.5);
+    for (size_t i = 0; i < in.frames.size(); ++i) {
+        calib::FramePose p;
+        p.frameId = in.frames[i].frameId;
+        if (mode == 0) {
+            for (int a = 0; a < 3; ++a)
+                for (int b = 0; b < 3; ++b) p.R(a, b) = in.frames[i].R_init(a, b);
+            p.t = in.frames[i].t_init + cv::Vec3d(0.35 * static_cast<double>(i), 0.0, 0.0);
+        } else {
+            const cv::Matx33d Rp = A * in.frames[i].R_init;
+            for (int a = 0; a < 3; ++a)
+                for (int b = 0; b < 3; ++b) p.R(a, b) = Rp(a, b);
+            p.t = A * in.frames[i].t_init + cv::Vec3d(2.0, 0.0, 0.0);
+        }
+        r.optimizedPoses.push_back(p);
+    }
+    return r;
+}
+
+// 25：一致性门开＋帧间递增的修正 → 拒绝：位姿＝初值、gbaSuccess=false、Degraded、1611；
+//     重放收到的每帧位姿都是实时位姿（终版＝扫描中看到的点云）
+TEST(GlobalOptimObjectTest, VoxelGateRejectsCorrectionThatInflatesCloud) {
+    const ScanScene scene = makeScanScene(40, 4, 1.0, 0.5);
+    FrameObsAccumulator acc(16 << 20);
+    pushObs(acc, scene, coincidentLaser(scene, 20000));
+    ASSERT_FALSE(acc.degradedLaser());
+
+    GlobalOptimObject::Config cfg;
+    cfg.laserPoseVoxelGate = true;
+    cfg.laserVoxelSizeMm = 0.5f;
+    GlobalOptimObject obj(cfg);
+    FakeSceneFeed sf;
+    FakeCloudRepo repo;
+    EventCollector ev;
+    PipelineDeps deps;
+    deps.eventBus = &ev.bus;
+    deps.sceneFeed = &sf;
+    deps.cloudRepo = &repo;
+    ASSERT_TRUE(obj.configure(deps).success);
+    obj.attachTestGba([](const calib::GlobalBAInput& in, const calib::GlobalBAParams&) {
+        return fakeGbaWorldShift(in, 0);
+    });
+    auto log = std::make_shared<std::vector<FakeLaserReplay::Call>>();
+    obj.attachTestLaserFuseFactory([log] { return makeFakeLaserReplay(log); });
+
+    CancelToken cancel;
+    const auto res = obj.run(acc, nullptr, cancel);
+    EXPECT_TRUE(res.success) << res.message;
+    EXPECT_TRUE(res.isDegraded());
+    const auto& out = obj.output();
+    EXPECT_FALSE(out.gbaSuccess);
+    EXPECT_EQ(out.quality, Scanner::QualityFlag::Degraded);
+    EXPECT_NE(out.gbaMessage.find("膨胀"), std::string::npos) << out.gbaMessage;
+    ASSERT_EQ(out.poses.size(), 40u);
+    for (size_t i = 0; i < 40; ++i) {
+        for (int k = 0; k < 9; ++k)
+            EXPECT_DOUBLE_EQ(out.poses[i].R[k], scene.Rinit[i](k / 3, k % 3));
+        for (int k = 0; k < 3; ++k) EXPECT_DOUBLE_EQ(out.poses[i].t[k], scene.tinit[i][k]);
+    }
+    EXPECT_TRUE(ev.hasCode(1611));
+    EXPECT_FALSE(ev.hasCode(1605));
+    ASSERT_EQ(log->size(), 40u);
+    for (size_t i = 0; i < 40; ++i)
+        for (int k = 0; k < 3; ++k)
+            EXPECT_DOUBLE_EQ((*log)[i].T[k], scene.tinit[i][k]) << "重放用实时位姿，帧 " << i;
+}
+
+// 26：一致性门关（缺省）——同样的修正照用：gbaSuccess=true、位姿＝优化解、Normal、无 1611
+TEST(GlobalOptimObjectTest, VoxelGateOffByDefaultKeepsOptimizedPoses) {
+    const ScanScene scene = makeScanScene(40, 4, 1.0, 0.5);
+    FrameObsAccumulator acc(16 << 20);
+    pushObs(acc, scene, coincidentLaser(scene, 20000));
+    ASSERT_FALSE(acc.degradedLaser());
+
+    GlobalOptimObject obj;                                   // 缺省配置：门关
+    FakeSceneFeed sf;
+    FakeCloudRepo repo;
+    EventCollector ev;
+    PipelineDeps deps;
+    deps.eventBus = &ev.bus;
+    deps.sceneFeed = &sf;
+    deps.cloudRepo = &repo;
+    ASSERT_TRUE(obj.configure(deps).success);
+    obj.attachTestGba([](const calib::GlobalBAInput& in, const calib::GlobalBAParams&) {
+        return fakeGbaWorldShift(in, 0);
+    });
+    auto log = std::make_shared<std::vector<FakeLaserReplay::Call>>();
+    obj.attachTestLaserFuseFactory([log] { return makeFakeLaserReplay(log); });
+
+    CancelToken cancel;
+    const auto res = obj.run(acc, nullptr, cancel);
+    ASSERT_TRUE(res.success) << res.message;
+    EXPECT_FALSE(res.isDegraded());
+    const auto& out = obj.output();
+    EXPECT_TRUE(out.gbaSuccess);
+    EXPECT_EQ(out.quality, Scanner::QualityFlag::Normal);
+    EXPECT_FALSE(ev.hasCode(1611));
+    ASSERT_EQ(out.poses.size(), 40u);
+    for (size_t i = 0; i < 40; ++i) {
+        for (int k = 0; k < 3; ++k)
+            EXPECT_NEAR(out.poses[i].t[k], scene.tinit[i][k] + (k == 0 ? 0.35 * i : 0.0), 1e-6)
+                << "帧 " << i;
+    }
+    ASSERT_EQ(log->size(), 40u);
+    for (size_t i = 0; i < 40; ++i)
+        EXPECT_NEAR((*log)[i].T[0], scene.tinit[i][0] + 0.35 * i, 1e-6) << "重放用优化位姿";
+}
+
+// 27：一致性门开＋全帧同一刚体变换（格数不膨胀）→ 放行：位姿＝优化解、Normal、无 1611
+TEST(GlobalOptimObjectTest, VoxelGatePassesRigidCorrection) {
+    const ScanScene scene = makeScanScene(40, 4, 1.0, 0.5);
+    FrameObsAccumulator acc(16 << 20);
+    pushObs(acc, scene, coincidentLaser(scene, 20000));
+    ASSERT_FALSE(acc.degradedLaser());
+
+    GlobalOptimObject::Config cfg;
+    cfg.laserPoseVoxelGate = true;
+    cfg.laserVoxelSizeMm = 0.5f;
+    GlobalOptimObject obj(cfg);
+    FakeSceneFeed sf;
+    FakeCloudRepo repo;
+    EventCollector ev;
+    PipelineDeps deps;
+    deps.eventBus = &ev.bus;
+    deps.sceneFeed = &sf;
+    deps.cloudRepo = &repo;
+    ASSERT_TRUE(obj.configure(deps).success);
+    obj.attachTestGba([](const calib::GlobalBAInput& in, const calib::GlobalBAParams&) {
+        return fakeGbaWorldShift(in, 1);
+    });
+    auto log = std::make_shared<std::vector<FakeLaserReplay::Call>>();
+    obj.attachTestLaserFuseFactory([log] { return makeFakeLaserReplay(log); });
+
+    CancelToken cancel;
+    const auto res = obj.run(acc, nullptr, cancel);
+    ASSERT_TRUE(res.success) << res.message;
+    EXPECT_FALSE(res.isDegraded());
+    const auto& out = obj.output();
+    EXPECT_TRUE(out.gbaSuccess);
+    EXPECT_EQ(out.quality, Scanner::QualityFlag::Normal);
+    EXPECT_FALSE(ev.hasCode(1611));
+    const cv::Matx33d A = rotZ(0.5);
+    ASSERT_EQ(out.poses.size(), 40u);
+    for (size_t i = 0; i < 40; ++i) {
+        // 建模环节对恒定修正做多项式拟合带 1e-6° 量级的数值噪声——容差取 1e-4°
+        EXPECT_LT(relAngleDeg(toMatx(out.poses[i]), A * scene.Rinit[i]), 1e-4) << "帧 " << i;
+        for (int k = 0; k < 3; ++k)
+            EXPECT_NEAR(out.poses[i].t[k], (A * scene.tinit[i] + cv::Vec3d(2.0, 0.0, 0.0))[k],
+                        1e-6) << "帧 " << i;
+    }
+}
+
+// ============================================================================
+// 261206 被拒绝的优化位姿下，标志点终版云＝实时位姿逐 id 汇总。原口径走「GBA 失败兜底」
+// 的 5mm 体素重放：把配准失败帧的匿名观测（globalId<0、位姿过期）一并摊进云——真机趟 4
+// 得 378 点、趟 3 得 940 点，而真标志点只有 20 个。这份云经「末次快照落库」成为下一会话
+// 的续扫基准，净化后超过 150 点即被判「脏账、零种子起步」——补片接不上
+// ============================================================================
+
+// 28：门拒绝 → 每个 id 恰一个点＝实时位姿下该 id 全部观测世界坐标的中位数（观测带 20%
+//     的 26mm 粗差仍稳）；链断观测不入；已剔除 id 不回来
+TEST(GlobalOptimObjectTest, RejectedPosesSummarizeMarkersPerId) {
+    ScanScene scene = makeScanScene(40, 4, 0.0, 0.0);
+    for (int i = 0; i < scene.nFrames; ++i) scene.tinit[i] = scene.tgt[i];   // 初值＝真值
+    const auto laser = coincidentLaser(scene, 20000);
+    FrameObsAccumulator acc(16 << 20);
+    for (int i = 0; i < scene.nFrames; ++i) {
+        FrameObs fo;
+        fo.frameId = static_cast<uint64_t>(i);
+        for (int r = 0; r < 3; ++r)
+            for (int c = 0; c < 3; ++c) fo.R_init[3 * r + c] = scene.Rinit[i](r, c);
+        for (int k = 0; k < 3; ++k) fo.t_init[k] = scene.tinit[i][k];
+        for (int k = 0; k < 4; ++k) {
+            const cv::Vec3d X(scene.pts[k].x, scene.pts[k].y, scene.pts[k].z);
+            cv::Vec3d local = scene.Rgt[i].t() * (X - scene.tgt[i]);
+            if (i % 5 == 4)
+                local += cv::Vec3d(15.0, -15.0, 15.0);    // 8/40 帧粗差（过期位姿）
+            else
+                local += cv::Vec3d(0.02 * (i % 3 - 1), -0.03 * (i % 2), 0.01 * (i % 5 - 2));
+            MarkerObs mo;
+            mo.xyz[0] = local(0); mo.xyz[1] = local(1); mo.xyz[2] = local(2);
+            mo.globalId = k;
+            fo.markerObs.push_back(mo);
+        }
+        if (i % 7 == 3) {                                // 链断观测：离所有真值点 >100mm
+            const cv::Vec3d local =
+                scene.Rgt[i].t() * (cv::Vec3d(80.0, 80.0, 80.0) - scene.tgt[i]);
+            MarkerObs mo;
+            mo.xyz[0] = local(0); mo.xyz[1] = local(1); mo.xyz[2] = local(2);
+            mo.globalId = -1;
+            fo.markerObs.push_back(mo);
+        }
+        acc.push(std::move(fo), laser[i]);
+    }
+    acc.excludeMarkerObs({1}, true);                     // 用户删除了 id=1 的标志点
+
+    GlobalOptimObject::Config cfg;
+    cfg.laserPoseVoxelGate = true;
+    cfg.laserVoxelSizeMm = 0.5f;
+    GlobalOptimObject obj(cfg);
+    FakeSceneFeed sf;
+    FakeCloudRepo repo;
+    EventCollector ev;
+    PipelineDeps deps;
+    deps.eventBus = &ev.bus;
+    deps.sceneFeed = &sf;
+    deps.cloudRepo = &repo;
+    ASSERT_TRUE(obj.configure(deps).success);
+    obj.attachTestGba([](const calib::GlobalBAInput& in, const calib::GlobalBAParams&) {
+        return fakeGbaWorldShift(in, 0);
+    });
+    auto log = std::make_shared<std::vector<FakeLaserReplay::Call>>();
+    obj.attachTestLaserFuseFactory([log] { return makeFakeLaserReplay(log); });
+
+    CancelToken cancel;
+    const auto res = obj.run(acc, nullptr, cancel);
+    ASSERT_TRUE(res.success) << res.message;
+    const auto& out = obj.output();
+    ASSERT_FALSE(out.gbaSuccess) << "一致性门应拒绝";
+    ASSERT_TRUE(out.gbaMarkers.empty());
+    ASSERT_EQ(out.markerCloud.size(), 3u) << "id 0/2/3 各一个；id 1 已剔除；链断观测不入";
+    const int expect[3] = {0, 2, 3};
+    bool seen[3] = {false, false, false};
+    for (const auto& p : out.markerCloud) {
+        int hit = -1;
+        for (int a = 0; a < 3 && hit < 0; ++a) {
+            const double dx = p.x - scene.pts[expect[a]].x;
+            const double dy = p.y - scene.pts[expect[a]].y;
+            const double dz = p.z - scene.pts[expect[a]].z;
+            if (std::sqrt(dx * dx + dy * dy + dz * dz) < 0.06) hit = a;
+        }
+        ASSERT_GE(hit, 0) << "终版标志点不在任何未剔除的真值点 0.06mm 内: (" << p.x << ", "
+                          << p.y << ", " << p.z << ")";
+        EXPECT_FALSE(seen[hit]) << "同一个标志点出现两次";
+        seen[hit] = true;
+    }
+}
+
+#ifdef JMW_BUILD_CUDA
+// 29：激光重放按「删除账」的定案水位排除（续采时定案的删除）：被删融合点 W 所在格只对
+//     观测序号 < 水位的帧排除——帧 0、1（水位 2）原料里没有 W，帧 2（续采后重扫）照常有
+TEST(GlobalOptimObjectTest, LaserReplayHonorsSealedLedgerWatermark) {
+    const ScanScene scene = makeScanScene(3, 4, 1.0, 0.5);
+    const cv::Vec3d W(10.20, 5.30, 60.40), V(80.25, -40.25, 30.25);   // W＝被删融合点；V＝别处
+    std::vector<std::vector<float>> laser(3);
+    for (int i = 0; i < 3; ++i)                         // 各帧相机系原料：W 与 V 按实时位姿反算
+        for (const cv::Vec3d& P : {W, V}) {
+            const cv::Vec3d q = cv::Matx33d(scene.Rinit[i]).t() * (P - scene.tinit[i]);
+            laser[i].push_back(static_cast<float>(q[0]));
+            laser[i].push_back(static_cast<float>(q[1]));
+            laser[i].push_back(static_cast<float>(q[2]));
+        }
+    FrameObsAccumulator acc(1 << 20);
+    pushObs(acc, scene, laser);
+    ASSERT_FALSE(acc.degradedLaser());
+
+    LaserEditLedger ledger;
+    ledger.voxelSizeMm = 0.5;
+    ledger.add({cv::Point3f(static_cast<float>(W[0]), static_cast<float>(W[1]),
+                            static_cast<float>(W[2]))}, 2);
+
+    GlobalOptimObject::Config cfg29;                    // 与账本同体素（生产口径：02 两侧同源）
+    cfg29.laserVoxelSizeMm = 0.5f;
+    GlobalOptimObject obj(cfg29);
+    FakeSceneFeed sf;
+    FakeCloudRepo repo;
+    PipelineDeps deps;
+    deps.sceneFeed = &sf;
+    deps.cloudRepo = &repo;
+    ASSERT_TRUE(obj.configure(deps).success);
+    auto log = std::make_shared<std::vector<FakeLaserReplay::Call>>();
+    obj.attachTestLaserFuseFactory([log] { return makeFakeLaserReplay(log); });
+    obj.setLaserEditLedger(ledger);
+
+    CancelToken cancel;
+    ASSERT_TRUE(obj.run(acc, nullptr, cancel).success);
+    ASSERT_EQ(log->size(), 3u);
+    for (int i = 0; i < 3; ++i) {
+        const std::vector<float> onlyV(laser[i].begin() + 3, laser[i].end());
+        if (i < 2)
+            EXPECT_EQ((*log)[i].xyz, onlyV) << "定案之前的帧 " << i << "：W 不参与重放";
+        else
+            EXPECT_EQ((*log)[i].xyz, laser[i]) << "定案之后重扫的帧 " << i << "：W 照常参与";
+    }
+}
+#endif
+
+// ============================================================================
+// 261206 激光重放带法线（人工「带上法线」）。人工报「全局优化后激光点的光照没有了」：
+// 扫描中的激光走 loadLaserPoints（视线法线头灯着色）；关闭会话后视图从仓库重载，走的是
+// 不带着色的快照路径，且重放终版云没有法线。现让重放为每个融合点给出法线，定义与扫描中
+// 一致：法线＝「点位置 − 采集它的那一帧的相机光心」方向（融合点＝体素格内首个原料点，
+// 其光心即该帧位姿的 t，取修正后位姿）。
+// ============================================================================
+
+// 18：真重放适配器（CUDA）——单帧激光：融合点＝该帧原料点按修正后位姿放到世界系，
+//     法线＝normalize(p − t)，单位长
+TEST(GlobalOptimObjectTest, LaserReplayCarriesViewNormals) {
+    const ScanScene scene = makeScanScene(2, 4, 1.5, 0.8);
+    std::vector<std::vector<float>> laser(1);
+    laser[0] = {10.0f, 5.0f, 300.0f, 20.0f, -8.0f, 320.0f, -30.0f, 12.0f, 340.0f,
+                45.5f, 30.25f, 310.0f, -60.0f, -45.0f, 330.0f};
+    FrameObsAccumulator acc(1 << 20);
+    pushObs(acc, scene, laser);
+    ASSERT_FALSE(acc.degradedLaser());
+
+    GlobalOptimObject::Config cfg;
+    cfg.laserVoxelSizeMm = 0.5f;
+    GlobalOptimObject obj(cfg);
+    FakeSceneFeed sf;
+    FakeCloudRepo repo;
+    PipelineDeps deps;
+    deps.sceneFeed = &sf;
+    deps.cloudRepo = &repo;
+    ASSERT_TRUE(obj.configure(deps).success);
+    // 假 GBA：位姿＝初值，光心各挪 (2,0,0)——与初值可区分
+    const cv::Vec3d shift(2.0, 0.0, 0.0);
+    obj.attachTestGba([&shift](const calib::GlobalBAInput& in, const calib::GlobalBAParams&) {
+        calib::GlobalBAResult r;
+        r.success = true;
+        for (const auto& f : in.frames) {
+            calib::FramePose p;
+            p.frameId = f.frameId;
+            for (int a = 0; a < 3; ++a)
+                for (int b = 0; b < 3; ++b) p.R(a, b) = f.R_init(a, b);
+            p.t = f.t_init + shift;
+            r.optimizedPoses.push_back(p);
+        }
+        return r;
+    });
+
+    CancelToken cancel;
+    const auto res = obj.run(acc, nullptr, cancel);
+    ASSERT_TRUE(res.success) << res.message;
+    const auto& out = obj.output();
+    ASSERT_TRUE(out.laserReplayed);
+    ASSERT_EQ(out.laserXyzFinal.size(), 5u * 3) << "5 个原料点互不同格 → 5 个融合点";
+    ASSERT_EQ(out.laserNrmFinal.size(), out.laserXyzFinal.size())
+        << "终版法线与点一一对应（3N 交错）";
+    const cv::Vec3f c = cv::Vec3f(static_cast<float>(scene.tinit[0][0] + shift[0]),
+                                  static_cast<float>(scene.tinit[0][1] + shift[1]),
+                                  static_cast<float>(scene.tinit[0][2] + shift[2]));
+    for (size_t i = 0; i + 2 < out.laserXyzFinal.size(); i += 3) {
+        const cv::Vec3f p(out.laserXyzFinal[i], out.laserXyzFinal[i + 1], out.laserXyzFinal[i + 2]);
+        const cv::Vec3f n(out.laserNrmFinal[i], out.laserNrmFinal[i + 1], out.laserNrmFinal[i + 2]);
+        const cv::Vec3f d = p - c;
+        ASSERT_GT(cv::norm(d), 1.0f);
+        EXPECT_NEAR(cv::norm(n), 1.0f, 1e-4) << "单位法线（点 " << i / 3 << "）";
+        EXPECT_NEAR(n.dot(d) / cv::norm(d), 1.0f, 1e-4)
+            << "法线＝(点位置 − 光心) 方向（点 " << i / 3 << "）";
+    }
+}
+
+// 19：两个融合点落在同一体素格 → 只留首个；法线仍与融合点一一对应（不因去重错位）
+TEST(GlobalOptimObjectTest, LaserReplayNormalsStayAlignedAcrossFrames) {
+    const ScanScene scene = makeScanScene(2, 4, 1.0, 0.5);
+    // 帧 0：(10,5,300)、(20,-8,320)；帧 1（平移初值不同）：(10,5,300) 与帧 0 的点经各自位姿
+    // 落进同一格附近＋一个新点——只保证「法线长度＝点数×3」与单位长
+    std::vector<std::vector<float>> laser = {{10.0f, 5.0f, 300.0f, 20.0f, -8.0f, 320.0f},
+                                             {10.02f, 5.01f, 300.0f, -40.0f, 22.0f, 330.0f}};
+    FrameObsAccumulator acc(1 << 20);
+    pushObs(acc, scene, laser);
+    GlobalOptimObject::Config cfg;
+    cfg.laserVoxelSizeMm = 0.5f;
+    GlobalOptimObject obj(cfg);
+    FakeSceneFeed sf;
+    FakeCloudRepo repo;
+    PipelineDeps deps;
+    deps.sceneFeed = &sf;
+    deps.cloudRepo = &repo;
+    ASSERT_TRUE(obj.configure(deps).success);
+    obj.attachTestGba([](const calib::GlobalBAInput& in, const calib::GlobalBAParams&) {
+        calib::GlobalBAResult r;
+        r.success = true;
+        for (const auto& f : in.frames) {
+            calib::FramePose p;
+            p.frameId = f.frameId;
+            for (int a = 0; a < 3; ++a)
+                for (int b = 0; b < 3; ++b) p.R(a, b) = f.R_init(a, b);
+            p.t = f.t_init;
+            r.optimizedPoses.push_back(p);
+        }
+        return r;
+    });
+    CancelToken cancel;
+    ASSERT_TRUE(obj.run(acc, nullptr, cancel).success);
+    const auto& out = obj.output();
+    ASSERT_TRUE(out.laserReplayed);
+    ASSERT_FALSE(out.laserXyzFinal.empty());
+    ASSERT_EQ(out.laserNrmFinal.size(), out.laserXyzFinal.size());
+    for (size_t i = 0; i + 2 < out.laserNrmFinal.size(); i += 3)
+        EXPECT_NEAR(cv::norm(cv::Vec3f(out.laserNrmFinal[i], out.laserNrmFinal[i + 1],
+                                        out.laserNrmFinal[i + 2])), 1.0f, 1e-4);
 }
 #endif

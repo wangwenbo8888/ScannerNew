@@ -29,6 +29,12 @@ public:
     /// 会话基线点数（beginCloudSession 折入的既有内容量——UI「基线＋会话实时
     /// 值」拼显示用；261018 轻计数通道配套）
     virtual size_t cloudBaselineCount() const { return 0; }
+    /// 261206 编辑删除定案（续采时调用——07 FiveChainAdapter::resumeRealtime）：已删点
+    /// 此时已从实时融合算子里真正移除，此后不再需要按「已删位置」过滤推送。清掉仓库的
+    /// 已删位置记忆与暂存点且**不放回**（与 beginCloudSession 的「记忆随会话作废」同义，
+    /// 但不折基线）——之后重扫到同一位置的点可正常入仓。缺省空实现（唯一实现
+    /// PointCloudBuffer）
+    virtual void commitEditExclusions() {}
 };
 
 } // namespace Scanner::data

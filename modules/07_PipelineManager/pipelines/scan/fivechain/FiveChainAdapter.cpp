@@ -11,6 +11,7 @@
 #include "SlotRing.h"
 #include "EnhancedFrame.h"
 #include "fc_executor.h"
+#include "fc_session_resume.h"   // 261206 会话内续采：会话帧号／已删位置索引／配置
 
 #include <cuda_runtime.h>
 #include <opencv2/core/cuda_stream_accessor.hpp>
@@ -1160,7 +1161,8 @@ int fcRegDiagLevel() {
 constexpr const char* kFcRegSrcName[] = {"first", "flow", "fuse", "hold", "skip"};
 constexpr const char* kFcRdMkName[] = {"nomask", "ccl", "split", "zernike", "merge", "undist",
                                        "ellipse0", "match", "pair0", "conic0", "ok"};
-constexpr const char* kFcRdFlowName[] = {"none", "adopt", "opfail", "few", "jump", "drift"};
+constexpr const char* kFcRdFlowName[] = {"none", "adopt", "opfail", "few", "jump", "drift",
+                                         "resume"};
 constexpr const char* kFcRdLossName[] = {"none", "dist", "normal", "gid", "lib"};
 constexpr const char* kFcRdFuseName[] = {"ok", "nopre", "normopp", "throttle", "sel",
                                          "opfail", "few", "rmse", "jump", "exc"};
@@ -1496,6 +1498,16 @@ void FcHarnessCompat::runRegistrationImpl(scr::CycleProductsCompat& p, bool reco
                 diagRegHold_.fetch_add(1, std::memory_order_relaxed);
             }
         }
+        // 261206 续采后首帧起跳过帧间光流（config session_resume.keepChainAlive）：暂停期间
+        // 设备可能被移动，上帧状态（prevState_）已过期——只认对地图的绝对配准（下方 fuse
+        // 兜底，≥fuseMinMatched 点），成功一次后恢复光流（见 fuseOk 分支）。首帧口径
+        //（prevState 空时 ≥2 点、无跳变门）不适用于续采：融合云里已有百万级的点，
+        // 一帧歪掉就抹不掉
+        if (flowOkGated && relockPending_.load(std::memory_order_acquire)) {
+            flowOkGated = false;
+            regFuseDiag_.flowGate = kRdFlowResume;     // 261206 诊断
+            p.flowMessageDiag += " [resume-relock: 续采后只认地图配准]";
+        }
         if (flowOkGated) {
             p.regSource = prevState_.empty() ? "first" : "flow";
             regFuseDiag_.flowGate = kRdFlowAdopt;        // 261205 诊断
@@ -1524,11 +1536,19 @@ void FcHarnessCompat::runRegistrationImpl(scr::CycleProductsCompat& p, bool reco
                 holdStreak_ = 0;   // 重置 → 快路径恢复 + 慢路径每帧尝试
             }
             calib::MarkerPointSet cur;
+            std::string curSrc;   // 261206 诊断：逐点来源（c＝过圆性检验／g＝几何一致校验补收）
             for (const auto& m : p.conic.markers) {
                 if (!m.validCircle) continue;
                 cur.positions.emplace_back(m.centerX, m.centerY, m.centerZ);
                 cur.normals.emplace_back(m.normalX, m.normalY, m.normalZ);
+                curSrc.push_back(m.message == "geom" ? 'g' : 'c');
             }
+            // 261206 断档急切重定位（config tracking_recovery.relockEveryFrame）：本帧有效标志点
+            // 已够配准门槛（≥fuseMinMatched）就不受 hold 连击节流——快/慢路径每帧都试。原先
+            // 连击 >15 后快路径停手、慢路径每 3 帧一次；21:11 真机趟诊断帧里 66 帧「想试却被
+            // 节流」。验收门（matched≥4／rmse／跳变）不变——只改「试不试」，不改「收不收」。
+            const bool eagerRelock = recovery_.relockEveryFrame
+                && static_cast<int>(cur.positions.size()) >= cfg_.runtime.fuseMinMatched;
             // 法线合理性门：双峰法线（正反混合）拒走兜底（折中解不如拒绝）
             lastNormalOpposeRatio_ = checkNormalPlausibility(cur.normals);
             regFuseDiag_.normOpp = static_cast<float>(lastNormalOpposeRatio_ * 100.0);   // 261205 诊断
@@ -1545,7 +1565,7 @@ void FcHarnessCompat::runRegistrationImpl(scr::CycleProductsCompat& p, bool reco
                     std::min(fuseParams_.triangleMaxPoints,
                              cfg_.runtime.fuseSubsetMax)));
                 std::vector<int> sel;
-                if (holdStreak_ <= 15) {
+                if (holdStreak_ <= 15 || eagerRelock) {
                     sel = cullByView(cur, libMax);
                     if (sel.size() >= 3) {
                         p.regFuse = fuseExecute(cur, sel);
@@ -1561,10 +1581,12 @@ void FcHarnessCompat::runRegistrationImpl(scr::CycleProductsCompat& p, bool reco
                 } else {
                     regFuseDiag_.fastBlock = kRdFuseThrottle;   // 快路径停手（hold 连击 >15）
                 }
+                std::string fuseMsgs;   // 261206 诊断：各路径算子原话（快路径结果可能被慢路径覆盖）
+                if (!p.regFuse.success) fuseMsgs = "fast: " + p.regFuse.message;
                 bool fuseOk = acceptFuse(p.regFuse);
                 bool fromSlow = false;      // 本帧胜出解是否来自慢路径
                 std::vector<int> sel2;      // 慢路径子集（胜出时译下标）
-                const bool slowPathTurn = holdStreak_ <= 15 || (holdStreak_ % 3) == 0;
+                const bool slowPathTurn = holdStreak_ <= 15 || (holdStreak_ % 3) == 0 || eagerRelock;
                 // 261205 诊断：快路径拦截门（acceptFuse 三条件同序拆解——只读）
                 if (!fuseOk && regFuseDiag_.fastTried != 0) {
                     regFuseDiag_.fastBlock = !p.regFuse.success ? kRdFuseOpFail
@@ -1630,12 +1652,34 @@ void FcHarnessCompat::runRegistrationImpl(scr::CycleProductsCompat& p, bool reco
                           : (regFuseDiag_.slowBlock != 0 ? regFuseDiag_.slowBlock
                              : (regFuseDiag_.fastBlock != 0 ? regFuseDiag_.fastBlock
                                 : static_cast<int>(kRdFuseThrottle)))));
+                // 261206 诊断：地图重定位的算子原话进 [FC-REGDIAG]（此前只有拦截门代码，
+                //「刚够 4 个地图点时 37% 失败」的机制无从从日志判定）
+                lastFuseMsg_ = p.regFuse.message;
+                if (lastFuseMsg_.size() > 90) lastFuseMsg_.resize(90);
+                // 261206 诊断落盘（config tracking_recovery.fuseFailDump）：有效点够门槛却重定位
+                // 失败 → 把算子的输入（当前点＋地图子集，位置/法线/来源）与输出写盘，供离线
+                // 精确复现（地图点坐标是逐步慢融合更新的，事后从日志重建不到 1mm 级）
+                if (!fuseOk && recovery_.fuseFailDump > 0 && fuseFailDumps_ < recovery_.fuseFailDump
+                    && static_cast<int>(cur.positions.size()) >= cfg_.runtime.fuseMinMatched) {
+                    if (!p.regFuse.success)
+                        fuseMsgs += (fuseMsgs.empty() ? "" : " | ") + std::string("last: ")
+                                  + p.regFuse.message;
+                    dumpFuseFail_(p, cur, curSrc, sel, sel2, fuseMsgs);
+                }
                 if (fuseOk) {
                     p.regSource = "fuse";
                     p.regMatched = static_cast<int>(p.regFuse.matchedCount);
                     for (int i = 0; i < 9; ++i) p.R[i] = p.regFuse.R.val[i];
                     for (int i = 0; i < 3; ++i) p.T[i] = p.regFuse.T.val[i];
                     lastRegSuccessTime_ = std::chrono::steady_clock::now();
+                    // 261206 续采重定位：对地图配准成功一次 → 恢复帧间光流
+                    if (relockPending_.exchange(false, std::memory_order_acq_rel)) {
+                        resumeRelockFrames_.fetch_add(1, std::memory_order_relaxed);
+                        JMW_LOG_WARN("07-FiveChain",
+                            "[fivechain] 续采重定位成功: matched={} rmse={:.4f}（快/慢路径={}）"
+                            "——恢复帧间光流",
+                            p.regFuse.matchedCount, p.regFuse.rmse, fromSlow ? "慢" : "快");
+                    }
                     // 子集局部下标 → 库下标（快/慢路径按胜出来源译码）
                     const bool slowWon = fromSlow && !sel2.empty();
                     const std::vector<int>& usedSel = slowWon ? sel2 : sel;
@@ -1807,6 +1851,107 @@ void FcHarnessCompat::runRegistration(scr::CycleProductsCompat& p, bool record) 
     if (!prevState_.empty()) prevSnap = prevState_;
     runRegistrationImpl(p, record);
     regDiagEnd(p, t0, prevSnap);
+}
+
+// ---------------------------------------------------------------------------
+// 261206 断档补帧回执（融合线程）：这一帧已按插值位姿补融合 → 观测累加器改记插值位姿并
+// 计入激光重放（关闭会话时全局优化把它当不信任帧，位姿由前后信任帧的修正插值得到）
+// ---------------------------------------------------------------------------
+void FcHarnessCompat::noteGapFilled(uint64_t frameId, const cv::Matx33d& R, const cv::Vec3d& T) {
+    if (adapter_ != nullptr) adapter_->obs().markGapFilled(frameId, R.val, T.val);
+}
+
+// ---------------------------------------------------------------------------
+// 261206 诊断落盘：地图重定位失败现场（config tracking_recovery.fuseFailDump，缺省 0＝不落）
+// 背景：21:11 真机趟「视野里恰好 4 个点在地图里」时重定位成功率仅 63%，日志只有拦截门
+// 代码、没有失败机制；地图点坐标是逐步慢融合更新的，事后从日志重建不到 1mm 级——只能在
+// 失败当场把算子的输入输出原样记下来，离线用同一算子精确复现。
+// 文本格式（diagnostics/fc_fuse_fail/fuse_<帧号>.txt）：
+//   frame/params/msg 头行 → CUR n 行「x y z nx ny nz 来源(c|g)」（当前帧有效点，设备系）
+//   → LIB n 行「地图下标 编号 x y z nx ny nz」（本次喂给算子的地图子集现值，世界系）
+// ---------------------------------------------------------------------------
+void FcHarnessCompat::dumpFuseFail_(const scr::CycleProductsCompat& p,
+                                    const calib::MarkerPointSet& cur,
+                                    const std::string& curSrc,
+                                    const std::vector<int>& sel,
+                                    const std::vector<int>& sel2,
+                                    const std::string& msgs) {
+    ++fuseFailDumps_;
+    try {
+        namespace fs = std::filesystem;
+        const fs::path dir = fs::path("diagnostics") / "fc_fuse_fail";
+        fs::create_directories(dir);
+        char name[64] = {0};
+        std::snprintf(name, sizeof(name), "fuse_%06lld.txt",
+                      static_cast<long long>(cycleCount_.load(std::memory_order_relaxed)));
+        std::ofstream out((dir / name).string(), std::ios::trunc);
+        if (!out) {
+            JMW_LOG_WARN("07-FiveChain", "[FC-FUSEFAILDUMP] 落盘失败（目录不可写）：{}", dir.string());
+            return;
+        }
+        char buf[512];
+        std::snprintf(buf, sizeof(buf),
+                      "frame %lld holdStreak %d mapSize %d minMatched %d lastMatched %d lastCorr %d "
+                      "lastRmse %.4f lastSuccess %d\n",
+                      static_cast<long long>(cycleCount_.load(std::memory_order_relaxed)), holdStreak_,
+                      static_cast<int>(globalSet_.positions.size()), cfg_.runtime.fuseMinMatched,
+                      static_cast<int>(p.regFuse.matchedCount),
+                      static_cast<int>(p.regFuse.totalCorrespondences), p.regFuse.rmse,
+                      p.regFuse.success ? 1 : 0);
+        out << "# JMWFCFUSEFAIL 1\n"
+               "# 261206 地图重定位失败现场（离线精确复现原料）——CUR 当前帧有效点（设备系；末列 "
+               "c 过圆性检验／g 几何一致校验补收）｜LIB 喂给算子的地图子集现值（世界系）\n"
+            << buf << "msg " << msgs << "\n";
+        std::snprintf(buf, sizeof(buf),
+                      "params matchMode %d triGateMm %.4f triGateRatio %.6f triNormalDeg %.1f "
+                      "sideTolMm %.4f sideTolRatio %.6f maxRmseMm %.3f fastSel %d slowSel %d\n",
+                      fuseParams_.matchMode, fuseParams_.triangleVerifyGateMm,
+                      fuseParams_.triangleVerifyGateRatio, fuseParams_.triangleNormalMaxAngleDeg,
+                      fuseParams_.triangleSideTolMm, fuseParams_.triangleSideTolRatio,
+                      cfg_.runtime.fuseMaxRmseMm, static_cast<int>(sel.size()),
+                      static_cast<int>(sel2.size()));
+        out << buf;
+        out << "fastSel";
+        for (int k : sel) out << ' ' << k;
+        out << "\nslowSel";
+        for (int k : sel2) out << ' ' << k;
+        out << "\n";
+        out << "CUR " << cur.positions.size() << "\n";
+        for (size_t k = 0; k < cur.positions.size(); ++k) {
+            std::snprintf(buf, sizeof(buf), "%.4f %.4f %.4f %.5f %.5f %.5f %c\n",
+                          cur.positions[k].x, cur.positions[k].y, cur.positions[k].z,
+                          cur.normals[k](0), cur.normals[k](1), cur.normals[k](2),
+                          k < curSrc.size() ? curSrc[k] : 'c');
+            out << buf;
+        }
+        std::vector<int> libIdx;
+        for (int k : sel)
+            if (k >= 0 && k < static_cast<int>(globalSet_.positions.size())) libIdx.push_back(k);
+        for (int k : sel2)
+            if (k >= 0 && k < static_cast<int>(globalSet_.positions.size())) libIdx.push_back(k);
+        std::sort(libIdx.begin(), libIdx.end());
+        libIdx.erase(std::unique(libIdx.begin(), libIdx.end()), libIdx.end());
+        std::vector<int> gidOfLib(globalSet_.positions.size(), -1);   // 地图下标 → 编号
+        for (const auto& kv : globalIndexById_)
+            if (kv.second < gidOfLib.size()) gidOfLib[kv.second] = kv.first;
+        out << "LIB " << libIdx.size() << "\n";
+        for (int k : libIdx) {
+            const auto& q = globalSet_.positions[static_cast<size_t>(k)];
+            const auto& n = globalSet_.normals[static_cast<size_t>(k)];
+            std::snprintf(buf, sizeof(buf), "%d %d %.4f %.4f %.4f %.5f %.5f %.5f\n", k,
+                          gidOfLib[static_cast<size_t>(k)], q.x, q.y, q.z, n(0), n(1), n(2));
+            out << buf;
+        }
+        out.close();
+        JMW_LOG_INFO("07-FiveChain",
+            "[FC-FUSEFAILDUMP] 重定位失败现场已落盘 {}/{}：diagnostics/fc_fuse_fail/{}（有效点 {} "
+            "地图 {} msg={}）", fuseFailDumps_, recovery_.fuseFailDump, name, cur.positions.size(),
+            globalSet_.positions.size(), msgs);
+    } catch (const std::exception& e) {
+        JMW_LOG_WARN("07-FiveChain", "[FC-FUSEFAILDUMP] 落盘异常（忽略，不影响配准）：{}", e.what());
+    } catch (...) {
+        JMW_LOG_WARN("07-FiveChain", "[FC-FUSEFAILDUMP] 落盘未知异常（忽略，不影响配准）");
+    }
 }
 
 void FcHarnessCompat::regDiagLogConfig() {
@@ -2134,12 +2279,12 @@ void FcHarnessCompat::regDiagEnd(scr::CycleProductsCompat& p,
     }
     if (p.usedFrameFuse || d.fuseBlock == kRdFuseNoPre || d.fuseBlock == kRdFuseExc
         || d.fuseBlock == kRdFuseNormOpp) {
-        s += fmt::format(" | fuse opp={:.0f} fast[{}] slow[{}] blk={}", d.normOpp,
+        s += fmt::format(" | fuse opp={:.0f} fast[{}] slow[{}] blk={} msg={}", d.normOpp,
                          fcRdPathStr(d.fastTried, d.fastSel, d.fastMatched, d.fastCorr, d.fastRmse,
                                      d.fastBlock),
                          fcRdPathStr(d.slowTried, d.slowSel, d.slowMatched, d.slowCorr, d.slowRmse,
                                      d.slowBlock),
-                         kFcRdFuseName[d.fuseBlock]);
+                         kFcRdFuseName[d.fuseBlock], lastFuseMsg_);   // 261206 算子原话
     }
     s += fmt::format(" | lib={} streak={}", d.libSize, d.holdStreak);
     JMW_LOG_INFO("07-FiveChain", "{}", s);
@@ -2404,6 +2549,16 @@ struct FiveChainAdapter::RtBridge {
     // 261007 per-tube 路由诊断（readerLoop 单线程写；stopRealtime 汇总读）
     std::atomic<long> tubeFrames_[4]{0, 0, 0, 0};
     std::atomic<int> lastTube_{-1};
+    // 261206 会话内暂停（链保活，config session_resume.keepChainAlive）：true＝取到帧即
+    // 丢弃不入链（暂停期设备仍在出帧时），链空转等续采；pausedDropped＝暂停期丢弃帧数
+    std::atomic<bool> paused{false};
+    std::atomic<uint64_t> pausedDropped{0};
+    // 261206 入链帧数（readFrame 决定不入弃、即入链处计数）：与收割线程「已收割帧数」相等
+    // ＝链内已排空——暂停补全量推送的判据。读帧线程等帧时手里始终握着一个作业，「在飞
+    // 作业数归零」在暂停期永远等不到，不能用
+    std::atomic<uint64_t> taken{0};
+    // 261206 观测帧号（会话内唯一——reader 线程单写；采集重启后设备帧号从头重复）
+    fc::FcSessionFrameIds sessionIds;
 
     // 逐 fc-idx 元数据＋帧宿主（shared_ptr 保活 frameGray 浅拷贝——Overwrite 环
     // 槽位复用后老帧数据仍存活至在飞结束）
@@ -2520,7 +2675,14 @@ struct FiveChainAdapter::RtBridge {
                     f = grab.grabLatest(counter, sk);
                     if (f) {
                         skippedTotal.fetch_add(sk, std::memory_order_relaxed);
-                        break;
+                        // 261206 暂停（链保活）：取到的帧丢弃不入链——续采之前的帧一律不要
+                        if (paused.load(std::memory_order_acquire)) {
+                            f.reset();
+                            pausedDropped.fetch_add(1, std::memory_order_relaxed);
+                        } else {
+                            taken.fetch_add(1, std::memory_order_relaxed);
+                            break;
+                        }
                     }
                     std::this_thread::sleep_for(std::chrono::milliseconds(2));
                 }
@@ -2882,6 +3044,16 @@ Scanner::Result FiveChainAdapter::startRealtime(
         // ① 桥（算法几何：默认标定表几何 1688×1400；env JMW_FC_W/H 覆盖，0=直通；
         //    原点默认居中推定，JMW_FC_CROP_X/Y 定点——离线求解器 JMW_FC_SOLVE 定标）
         bridge_ = std::make_unique<RtBridge>(ring, dropThreshold);
+        // 261206 会话内续采状态复位（新会话；harness 为新建，其续采状态自带缺省）
+        collectorIdle_.store(true, std::memory_order_release);
+        collectorProcessed_.store(0, std::memory_order_release);
+        {
+            std::lock_guard<std::mutex> lk(liveDeletedMtx_);
+            liveDeleted_.reset();
+            liveDeletedPositions_.clear();
+            liveDeletedBeforeCount_ = 0;
+            sealedEdits_ = LaserEditLedger{};
+        }
         {
             int aw = cfg_.algoWidth, ah = cfg_.algoHeight;
             if (const char* e = getenv("JMW_FC_W")) aw = atoi(e);
@@ -2943,6 +3115,20 @@ Scanner::Result FiveChainAdapter::startRealtime(
         harness_->cfg.fivechain = cfg_;                    // 双名兼容
         if (opJson_ != nullptr)
             harness_->cfg_.operators = *opJson_;           // 算子参数源全链应用（v3/flow/fuse/标志点链）
+        // 261206 定位断档的恢复与补帧配置（config tracking_recovery；缺省全关＝行为逐位不变）。
+        // 执行器（fuseLoop）稍后自同一份 cfg_.operators 读；这里先读出来打印生效值
+        harness_->recovery_ = fc::fcTrackingRecoveryOf(harness_->cfg_.operators);
+        recoveryStats_ = RecoveryStats{};         // 每会话重新计
+        {
+            const auto& rc = harness_->recovery_;
+            JMW_LOG_WARN("07-FiveChain",
+                "[FC-RECOVERY] 断档恢复配置（config tracking_recovery）：急切重定位={}｜断档补帧={}（上限 {} 帧；"
+                "运动门：两端旋转 <{}° 且平移 <{}mm 才补，0＝不限）｜"
+                "激光重放原料={}｜重定位失败落盘={} 份",
+                rc.relockEveryFrame ? "开" : "关", rc.gapFill ? "开" : "关", rc.gapFillMaxFrames,
+                rc.gapFillMaxRotDeg, rc.gapFillMaxTransMm,
+                rc.laserReplay ? "开" : "关", rc.fuseFailDump);
+        }
         // 261102 补接线：operators.ccl → RLE 路径 CCL 门限（FcHarnessCompat
         // 原硬编码 800 且从不读配置——在线标志点组件 ~400-600px 被全滤成 0
         // 的根因）；缺省/无节点保持 800 沙盒对拍口径
@@ -3024,7 +3210,9 @@ Scanner::Result FiveChainAdapter::startRealtime(
             // reader 线程回调——cur 即本帧（L/R 已读，executor 读后即调）
             const auto& f = bridge_->cur;
             if (!f) return;
-            p.metaFrameId = f->frameId;
+            // 261206 观测帧号取会话内唯一值：采集重启后设备帧号从头重复，按帧号查表的
+            // 逻辑（断档补帧标记、全局优化按号取位姿）会配错；没有重启的会话里与设备帧号相同
+            p.metaFrameId = bridge_->sessionIds.of(f->frameId);
             p.snapR1 = f->snapshot.R1; p.snapR2 = f->snapshot.R2;
             p.snapP1 = f->snapshot.P1; p.snapP2 = f->snapshot.P2;
             p.snapQ = cv::Mat(f->snapshot.Q);              // Mat(Matx) 深拷（16 double）
@@ -3259,7 +3447,13 @@ void FiveChainAdapter::collectorLoop() {
     for (;;) {
         scr::CycleProductsCompat prod;
         std::string err;
+        // 261206 暂停排水判据（pauseRealtime 读）：置位后即阻塞在 collect——此刻本线程
+        // 不碰任何推送状态，暂停线程可安全地补一次全量推送
+        collectorIdle_.store(true, std::memory_order_release);
         if (!executor_->collect(idx, prod, err)) break;    // F 关闭且空＝会话终
+        collectorIdle_.store(false, std::memory_order_release);
+        // 261206 暂停排水判据：已收割帧数（与桥的入链帧数 taken 相等＝链内已排空）
+        collectorProcessed_.store(static_cast<uint64_t>(idx) + 1, std::memory_order_release);
         // 261205 视线法线兜底：最近一帧配准位姿平移（collector 线程写读）
         lastPoseT_[0] = prod.T[0];
         lastPoseT_[1] = prod.T[1];
@@ -3396,6 +3590,17 @@ void FiveChainAdapter::collectorLoop() {
         // 通过三维校验（conic）的点数——配准门槛（≥4）用的是 valid
         JMW_LOG_INFO("07-FiveChain", "[FC-MK] f={} det={} valid={} regSrc={}",
                      idx, prod.markersDetected, prod.markersValid, prod.regSource);
+        // 261206 诊断留痕：配准成功帧的位姿（设备系→世界系，与激光融合所用同值；每配准帧
+        // 一行）。此前日志无位姿——逐帧观测文件被下一趟覆盖或走⑤重置不落盘时，配准序列
+        // 无从复查（真机趟 1 噪点归因即卡在此）
+        if (prod.regSource == "first" || prod.regSource == "flow" || prod.regSource == "fuse") {
+            JMW_LOG_INFO("07-FiveChain",
+                "[FC-POSE] f={} src={} R=[{:.6f},{:.6f},{:.6f},{:.6f},{:.6f},{:.6f},{:.6f},{:.6f},{:.6f}] "
+                "t=[{:.4f},{:.4f},{:.4f}]",
+                idx, prod.regSource,
+                prod.R[0], prod.R[1], prod.R[2], prod.R[3], prod.R[4], prod.R[5], prod.R[6], prod.R[7], prod.R[8],
+                prod.T[0], prod.T[1], prod.T[2]);
+        }
         // 261205 误匹配归因：逐帧有效标志点明细——来源（c＝过 conic 圆性检验／g＝几何一致
         // 校验补收）＋左右目椭圆编号＋相机系 xyz(mm)。任一三维标志点可追到帧/目/来源
         if (prod.markersValid > 0 && !prod.conic.markers.empty()) {
@@ -3494,7 +3699,11 @@ void FiveChainAdapter::collectorLoop() {
                 rsWin.laserFused += prod.laserPoints3D;
                 if (prod.laserPoints3D == 0) ++rsWin.laserOkZero;   // 配准成功但激光链零点
             } else {
-                rsWin.laserDropped += prod.laserPoints3D;           // hold/skip 位姿过期被丢
+                rsWin.laserDropped += prod.laserPoints3D;           // hold/skip 位姿过期帧的激光点。
+                                                                           // 261206 注意：gapFill 开时这些点大多进
+                                                                           // 断档缓存、跟踪恢复后补融合——本计数仍照记
+                                                                           //（不含补帧），真实丢失＝dropped − [FC-GAPFILL]
+                                                                           // 会话合计点数（真机趟 2：294 万中补回 224.5 万）
             }
             const auto nowS = std::chrono::steady_clock::now();
             if (nowS >= rsNext) {
@@ -3813,14 +4022,44 @@ void FiveChainAdapter::renderPushIfDue(bool forceFull) {
     }
     if (!sceneFeed_) return;
 
+    // 261206 实时推送显示侧过滤（待定案的删除）：圈选删除不改融合算子里的点云，全量推送
+    //（周期性 fullEvery／暂停／收尾）会把已删的旧点重新画出来。只滤「登记待删集时已在融合
+    // 云里的旧点」（下标 < 登记时的融合点数）——之后新长出来的点不在删除之列；续采定案时
+    // 旧点已从融合算子移除，待删集清空，本过滤随之不再生效。仓库侧另有同款记忆
+    std::shared_ptr<const fc::FcDeletedPositions> deleted;
+    size_t deletedBeforeCount = 0;
+    {
+        std::lock_guard<std::mutex> lk(liveDeletedMtx_);
+        deleted = liveDeleted_;
+        deletedBeforeCount = liveDeletedBeforeCount_;
+    }
+    const size_t nAll = fusedXyz.size() / 3;
+    const bool filterOn = deleted && !deleted->empty() && nAll > 0;
+    std::vector<uint8_t> keep;                      // 与下载段逐点对齐（filterOn 时有效）
+    size_t nFiltered = 0;
+    if (filterOn) {
+        keep.resize(nAll);
+        for (size_t i = 0; i < nAll; ++i) {
+            const bool k = !(dlFrom + i < deletedBeforeCount
+                             && deleted->isDeleted(fusedXyz[i * 3], fusedXyz[i * 3 + 1],
+                                                   fusedXyz[i * 3 + 2]));
+            keep[i] = k ? 1 : 0;
+            if (!k) ++nFiltered;
+        }
+    }
+
     // UI 块：全量抽稀 ≤200 万（FuseConsumer 同口径）
     std::vector<float> uiXyz;
     size_t uiStride = 1;
     constexpr size_t kUiMaxPts = 2000000;
-    if (fullPush && fusedXyz.size() / 3 > kUiMaxPts) {
-        uiStride = (fusedXyz.size() / 3 + kUiMaxPts - 1) / kUiMaxPts;
-        uiXyz.reserve((fusedXyz.size() / 3 + uiStride - 1) / uiStride * 3);
-        for (size_t i = 0; i * 3 < fusedXyz.size(); i += uiStride) {
+    if (fullPush && nAll > kUiMaxPts)
+        uiStride = (nAll + kUiMaxPts - 1) / kUiMaxPts;
+    // 过滤生效或有抽稀 → 逐点组 UI 块；否则原数组直接移交（原路径逐位不变）
+    const bool buildUi = filterOn || uiStride > 1;
+    if (buildUi) {
+        uiXyz.reserve((nAll + uiStride - 1) / uiStride * 3);
+        for (size_t i = 0; i < nAll; i += uiStride) {
+            if (filterOn && !keep[i]) continue;
             uiXyz.push_back(fusedXyz[i * 3 + 0]);
             uiXyz.push_back(fusedXyz[i * 3 + 1]);
             uiXyz.push_back(fusedXyz[i * 3 + 2]);
@@ -3828,16 +4067,16 @@ void FiveChainAdapter::renderPushIfDue(bool forceFull) {
     }
     // 261205 视线法线随 UI 块同口径抽稀（与 renderKeep_ 逐点对齐）
     std::vector<float> uiNrm;
-    const size_t nAll = fusedXyz.size() / 3;
     if (haveNrm && laserNrmPack_.size() >= dlFrom + nAll) {
         uiNrm.reserve((nAll + uiStride - 1) / uiStride * 3);
         for (size_t i = 0; i < nAll; i += uiStride) {
+            if (filterOn && !keep[i]) continue;
             float nn[3];
             fcUnpackNormal(laserNrmPack_[dlFrom + i], nn);
             uiNrm.insert(uiNrm.end(), nn, nn + 3);
         }
     }
-    renderKeep_ = uiXyz.empty() ? std::move(fusedXyz) : std::move(uiXyz);
+    renderKeep_ = buildUi ? std::move(uiXyz) : std::move(fusedXyz);
     renderKeepNrm_ = std::move(uiNrm);
 
     CloudViewHandle h;
@@ -3875,6 +4114,247 @@ void FiveChainAdapter::renderPushIfDue(bool forceFull) {
     JMW_LOG_INFO("07-FiveChain",
         "[FiveChainAdapter] 推送渲染: 融合云={} 点（{}：UI {} 点）",
         curPts, fullPush ? "全量" : "增量", h.laserCount);
+    if (nFiltered > 0 && fullPush)
+        JMW_LOG_INFO("07-FiveChain",
+            "[FiveChainAdapter] 全量推送按已删位置过滤: {} 点未上屏（已删位置索引 {} 个）",
+            nFiltered, deleted->size());
+}
+
+// ---------------------------------------------------------------------------
+// pauseRealtime / resumeRealtime — 261206 会话内续采（config session_resume.keepChainAlive）
+// 人工报「删除后续采接不上」：原 M 停采即 stopRealtime（拆链、标志点地图随之销毁），M 键
+// 再启采 resume() 返回失败。现 M 停采＝链保活暂停：桥停止出帧、在飞帧排空后补一次全量
+// 推送（就绪态编辑看到的是完整点云），地图／发号／融合云／观测全部保留；M 启采＝原链
+// 续跑，首帧起跳过帧间光流、只认对地图的配准（暂停期间设备可能被移动，上帧状态已过期）
+// ---------------------------------------------------------------------------
+void FiveChainAdapter::pauseRealtime() {
+    std::lock_guard<std::mutex> lk(stopMtx_);       // 与 startRealtime/stopRealtime 串行
+    if (!rtActive_.load() || !bridge_ || !executor_) return;
+    if (bridge_->paused.exchange(true, std::memory_order_acq_rel)) return;   // 已在暂停
+    // 排水（上限 1.5s，判据见 waitDrained）。静默态下本线程补一次全量推送：仓库＋UI 收口，
+    // 就绪态编辑看到的是完整点云。超时则不补——续采后的首个结果照常推增量。
+    //（「续采后只认地图配准」的标记在 resumeRealtime 才置——此处置会让暂停瞬间还在处理
+    // 的最后几帧被强制改走地图配准，地图配准不成的帧会白丢）
+    const bool drained = waitDrained(1500);
+    if (drained) {
+        renderPushIfDue(true);
+    }
+    JMW_LOG_INFO("07-FiveChain",
+        "[FiveChainAdapter] 实时链暂停（链保活，等续采）: 排水={} 入链 {} 帧/已收割 {} 帧 "
+        "融合云={} 点 地图={} 点——已融合数据与标志点地图保留，就绪态可编辑",
+        drained ? "完成" : "超时",
+        bridge_->taken.load(), collectorProcessed_.load(),
+        fuse_ ? fuse_->GetFusedPointCount() : 0,
+        harness_ ? harness_->globalSet_.size() : 0);
+}
+
+Scanner::Result FiveChainAdapter::resumeRealtime() {
+    std::lock_guard<std::mutex> lk(stopMtx_);
+    if (!rtActive_.load() || !bridge_)
+        return Scanner::Result::fail("五链实时链已停止（会话已关闭）——续扫请关闭会话后新开会话");
+    const bool wasPaused = bridge_->paused.load(std::memory_order_acquire);
+    // 续采＝此前的删除定案（静默态、恢复出帧之前）：已删点从融合算子里真正移除——不动
+    // 扫描仪重扫，已删区域的点才能重新出来。失败（链未排空/下载失败）则保留待定案，
+    // 下次续采再定案；期间已删点仍按显示侧过滤与仓库记忆拦着
+    const bool sealed = wasPaused && sealPendingDeletions();
+    // 只有待删集已全部定案才算「已定案」——定案期间界面若又同步了新的删除（留着没定案），
+    // app 必须保留撤销历史（关闭会话时仍要有人把未定案的交给终版排除）
+    bool pendingLeft = false;
+    {
+        std::lock_guard<std::mutex> lk(liveDeletedMtx_);
+        pendingLeft = liveDeleted_ && !liveDeleted_->empty();
+    }
+    lastResumeSealed_.store(sealed && !pendingLeft, std::memory_order_release);
+    bridge_->paused.store(false, std::memory_order_release);
+    // 首帧起只认地图配准；地图为空（会话还没见过标志点）＝无从重定位，按常规走
+    const bool relock = harness_ && !harness_->globalSet_.empty();
+    if (harness_) harness_->relockPending_.store(relock, std::memory_order_release);
+    JMW_LOG_INFO("07-FiveChain",
+        "[FiveChainAdapter] 实时链续采: {}｜首帧起{}｜暂停期丢弃 {} 帧｜地图 {} 点｜删除定案={}{}",
+        wasPaused ? "暂停后原链续跑" : "链本在运行",
+        relock ? "只认对地图的配准（跳过帧间光流），成功一次后恢复"
+               : "按常规配准（地图空）",
+        bridge_->pausedDropped.load(), harness_ ? harness_->globalSet_.size() : 0,
+        sealed ? "已做" : "无待定案的删除", pendingLeft ? "（定案期间又有新删除，留待下次）" : "");
+    return Scanner::Result::ok(wasPaused ? "五链续采：链保活，原链续跑" : "五链续采：链在运行");
+}
+
+void FiveChainAdapter::setLiveEditExclusions(const std::vector<cv::Point3f>& deletedPositions,
+                                             float tolMm) {
+    auto ex = fc::FcDeletedPositions::build(deletedPositions, tolMm);
+    std::lock_guard<std::mutex> lk(liveDeletedMtx_);
+    liveDeleted_ = std::move(ex);
+    liveDeletedPositions_ = deletedPositions;
+    liveDeletedTolMm_ = tolMm;
+    // 登记时刻的融合点数：过滤只对下标小于它的旧点（之后新长出来的点不在删除之列）
+    liveDeletedBeforeCount_ = fuse_ ? fuse_->GetFusedPointCount() : 0;
+}
+
+LaserEditLedger FiveChainAdapter::sealedLaserEditLedger() const {
+    std::lock_guard<std::mutex> lk(liveDeletedMtx_);
+    return sealedEdits_;
+}
+
+bool FiveChainAdapter::downloadFusedAll(std::vector<float>& out) {
+    out.clear();
+    if (!fuse_) return false;
+    const auto ctx = fuse_->GetDeviceContext();
+    if (!ctx.d_fusedXyz || ctx.fusedPointCount == 0) return true;
+    out.resize(ctx.fusedPointCount * 3);
+    const cudaStream_t cs = cv::cuda::StreamAccessor::getStream(dlStream_);
+    if (cudaMemcpyAsync(out.data(), ctx.d_fusedXyz, out.size() * sizeof(float),
+                        cudaMemcpyDeviceToHost, cs) != cudaSuccess
+        || cudaStreamSynchronize(cs) != cudaSuccess) {
+        out.clear();
+        return false;
+    }
+    return true;
+}
+
+// ---------------------------------------------------------------------------
+// sealPendingDeletions — 261206 删除定案（续采时）
+// 人工报「删除了那一部分的点后，继续扫描，扫描仪没动，那一部分的点扫描不出来了」：圈选
+// 删除只删了三维视图与仓库里的点，融合算子（显存体素哈希）里的体素还在——不动扫描仪重扫，
+// 新打的激光点全落进这些「还占着」的体素，被当作重复点，那一块就一直空着（以前「关会话→
+// 新开会话」能重扫出来，是因为新会话的融合算子是空的）。现续采时把已删点从融合算子里真正
+// 移除（removePoints：设备端压缩，幸存点按原序前移），此前的删除就此定案：
+//   · 仓库忘掉已删位置（commitEditExclusions——不放回，此后重扫到的点可正常入仓）；
+//   · 进「删除账」：关闭会话的重放只对定案之前的帧排除这些体素格，重扫出来的点是新的；
+//   · 暂停前未补的断档缓存丢弃（否则续采后会用旧数据把刚删的体素填上）。
+// 静默态调用（暂停排水后：收割线程阻塞在 collect、融合线程空闲）。
+// ---------------------------------------------------------------------------
+bool FiveChainAdapter::sealPendingDeletions() {
+    std::shared_ptr<const fc::FcDeletedPositions> pending;
+    std::vector<cv::Point3f> positions;
+    {
+        std::lock_guard<std::mutex> lk(liveDeletedMtx_);
+        pending = liveDeleted_;
+        positions = liveDeletedPositions_;
+    }
+    if (!pending || pending->empty()) return false;
+    if (!waitDrained(1500)) {
+        JMW_LOG_WARN("07-FiveChain",
+            "[FiveChainAdapter] 删除定案: 链内未排空——本次不定案（已删位置仍按待定案处理，"
+            "下次续采再定案）");
+        return false;
+    }
+    // —— 融合算子里找到这些点（已删位置本身就是融合点的推送副本：距离 0）——
+    std::vector<float> cloud;
+    if (!downloadFusedAll(cloud)) {
+        JMW_LOG_WARN("07-FiveChain",
+            "[FiveChainAdapter] 删除定案: 融合云下载失败——本次不定案");
+        return false;
+    }
+    const size_t n = cloud.size() / 3;
+    std::vector<uint8_t> keep(n, 1);
+    std::vector<uint32_t> remove;
+    for (size_t i = 0; i < n; ++i) {
+        if (pending->isDeleted(cloud[3 * i], cloud[3 * i + 1], cloud[3 * i + 2])) {
+            keep[i] = 0;
+            remove.push_back(static_cast<uint32_t>(i));
+        }
+    }
+    if (!remove.empty()) {
+        // 设备端压缩（幸存点按原序前移）；与下方下载同一条流——次序天然有保证
+        const auto st = fuse_->removePoints(remove, dlStream_);
+        if (!st.success) {
+            JMW_LOG_WARN("07-FiveChain",
+                "[FiveChainAdapter] 删除定案: 融合算子移除失败（{}）——本次不定案", st.message);
+            return false;
+        }
+        // 法线缓存按幸存序重排（缓存是融合点下标的前缀；未覆盖的尾部由下次全量推送按账本补）
+        {
+            std::vector<uint32_t> remapped;
+            remapped.reserve(laserNrmPack_.size());
+            const size_t m = std::min(n, laserNrmPack_.size());
+            for (size_t i = 0; i < m; ++i)
+                if (keep[i]) remapped.push_back(laserNrmPack_[i]);
+            laserNrmPack_.swap(remapped);
+        }
+        // 采集光心账本按幸存序重排：段末下标 → 该段之前的幸存点数（无幸存点的段消失）
+        if (harness_) {
+            std::lock_guard<std::mutex> lk(harness_->fusedCamMtx_);
+            auto& led = harness_->fusedCamLedger_;
+            std::vector<std::pair<uint64_t, cv::Vec3d>> remapped;
+            remapped.reserve(led.size());
+            uint64_t prev = 0, keptSoFar = 0;
+            size_t idx = 0;
+            for (const auto& e : led) {
+                const size_t end = static_cast<size_t>(std::min<uint64_t>(e.first, n));
+                while (idx < end) keptSoFar += keep[idx++];
+                if (keptSoFar > prev) {
+                    remapped.emplace_back(keptSoFar, e.second);
+                    prev = keptSoFar;
+                }
+            }
+            led.swap(remapped);
+        }
+    }
+    // 暂停前若有定位断档（断档帧的激光还缓存着没补），续采后跟踪一恢复就会按插值位姿补
+    // 融合——定案之前的数据会把刚删的体素用旧点填上：整段丢弃
+    if (executor_) executor_->dropGapBuffer();
+    const uint64_t watermark = collectorProcessed_.load(std::memory_order_acquire);
+    {
+        std::lock_guard<std::mutex> lk(liveDeletedMtx_);
+        // 复核：定案期间（排水等待可达 1.5s）界面若又同步过（再删/撤销），以新的一份为准继续
+        // 留作待定案——本次只定案开头取的快照
+        if (liveDeleted_ != pending)
+            JMW_LOG_WARN("07-FiveChain",
+                "[FiveChainAdapter] 删除定案: 期间待删集有更新（现 {} 个位置）——新的一份留待下次续采定案",
+                liveDeleted_ ? liveDeleted_->size() : 0);
+        // 删除账按融合算子的实际体素建格（重放查表须用同一口径）
+        sealedEdits_.voxelSizeMm = fuse_
+            ? static_cast<double>(fuse_->GetParams().voxelSize) : static_cast<double>(cfg_.voxelSizeMm);
+        sealedEdits_.add(positions, watermark, liveDeletedTolMm_);
+        liveDeleted_ = (liveDeleted_ == pending) ? nullptr : liveDeleted_;
+        if (liveDeleted_ == nullptr) {
+            liveDeletedPositions_.clear();
+        } else {
+            // 新的一份留着：压缩后下标前移，把「旧点」水位压到当前融合点数
+            liveDeletedBeforeCount_ = std::min(liveDeletedBeforeCount_,
+                                               fuse_ ? fuse_->GetFusedPointCount() : 0);
+        }
+    }
+    if (warehouse_) warehouse_->commitEditExclusions();
+    renderPushIfDue(true);       // 全量：UI 与仓库收口到压缩后的融合云
+    JMW_LOG_WARN("07-FiveChain",
+        "[FiveChainAdapter] 删除定案（续采）: 已删位置 {} 个 → 融合算子移除 {} 点（融合云 {} → {} 点）"
+        "｜此前的删除不可撤销；重扫到的点按新点入云｜删除账 {} 个位置（只对此前 {} 帧生效）",
+        positions.size(), remove.size(), n, fuse_ ? fuse_->GetFusedPointCount() : 0,
+        sealedLaserEditLedger().positionCount(), watermark);
+    return true;
+}
+
+// 等链内排空（暂停排水判据；pauseRealtime 与删除定案共用）：入链帧全部收割完、收割线程
+// 回到 collect 等待态、融合线程滞后 Finish 已落地。调用前桥已在暂停（无新帧入链）
+bool FiveChainAdapter::waitDrained(int timeoutMs) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));   // 让过「已过暂停判定、尚未计数」的一瞬
+    const auto t0 = std::chrono::steady_clock::now();
+    while (std::chrono::steady_clock::now() - t0 < std::chrono::milliseconds(timeoutMs)) {
+        const uint64_t taken = bridge_->taken.load(std::memory_order_acquire);
+        if (collectorProcessed_.load(std::memory_order_acquire) >= taken
+            && collectorIdle_.load(std::memory_order_acquire)
+            && bridge_->taken.load(std::memory_order_acquire) == taken
+            && executor_ && !executor_->fusePending())
+            return true;
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    }
+    return false;
+}
+
+FiveChainAdapter::ResumeStats FiveChainAdapter::resumeStats() const {
+    ResumeStats s;
+    s.paused = bridge_ && bridge_->paused.load();
+    s.relockPending = harness_ && harness_->relockPending_.load();
+    s.pauseDropped = bridge_ ? bridge_->pausedDropped.load() : 0;
+    s.relockFrames = harness_ ? harness_->resumeRelockFrames_.load() : 0;
+    s.idRestarts = bridge_ ? bridge_->sessionIds.restarts() : 0;
+    {
+        std::lock_guard<std::mutex> lk(liveDeletedMtx_);
+        s.deletedPositions = liveDeleted_ ? liveDeleted_->size() : 0;
+        s.sealedGroups = sealedEdits_.groupCount();
+    }
+    return s;
 }
 
 // ---------------------------------------------------------------------------
@@ -3947,6 +4427,11 @@ void FiveChainAdapter::stopRealtime() {
         bridge_ ? bridge_->skippedTotal.load() : 0,
         bridge_ ? bridge_->cropFrames_.load() : 0,
         fuse_ ? fuse_->GetFusedPointCount() : 0);
+    if (bridge_ && bridge_->pausedDropped.load() > 0)
+        JMW_LOG_INFO("07-FiveChain",
+            "[FiveChainAdapter] 暂停期丢弃 {} 帧（链保活）；续采后由地图配准接续 {} 次",
+            bridge_->pausedDropped.load(),
+            harness_ ? harness_->resumeRelockFrames_.load() : 0);
     // 261030 崩溃修复（停止竞态——0xC0000005 读 0x748＝collect 在析构中对象上
     // 成员读）：原序「executor_.reset() 先于 collector_.join()」——收割线程可能
     // 正阻塞在 executor_->collect()（chF_ 等待），析构把通道/成员抽走＝UAF。
@@ -3955,6 +4440,14 @@ void FiveChainAdapter::stopRealtime() {
     if (bridge_) bridge_->stopped.store(true);    // readFrame 速败→墓碑排空
     if (executor_) executor_->requestStop();      // 软停：解阻塞 collect/全部等待者
     if (collector_.joinable()) collector_.join(); // 收割线程先退干净（无人再用执行器）
+    if (executor_) {                               // 261206 断档恢复统计留档（F 通道已排空＝补帧已全部发生）
+        const auto c = executor_->recoveryCounters();
+        recoveryStats_.gapFillFrames = c.gapFillFrames;
+        recoveryStats_.gapFillPts = c.gapFillPts;
+        recoveryStats_.gapDropSegs = c.gapDropSegs;
+        recoveryStats_.gapDropMotionSegs = c.gapDropMotionSegs;
+        recoveryStats_.laserCachedFrames = c.laserCachedFrames;
+    }
     executor_.reset();                            // 此后析构安全（stopAll 幂等）
     if (markerFuseOp_) markerFuseOp_->Clear();
     renderPushIfDue(true);                        // 终局全量（仓库+UI 收口）

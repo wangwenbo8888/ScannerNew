@@ -42,7 +42,10 @@
 #include "pipelines/scan/fivechain/fc_executor.h"
 #include "pipelines/scan/fivechain/ccl_cpu.h"
 #include "pipelines/scan/FrameObsAccumulator.h"
+#include "pipelines/scan/ScanPipeline.h"               // 体素生效值单一事实源（261206）
 #include "pipelines/globaloptim/GlobalOptimObject.h"   // GBA 全链验证用例
+#include "pipelines/globaloptim/gba_pose_gate.h"        // 位姿修正量验收门配置（261206 审计用例）
+#include "pipelines/globaloptim/marker_live_summary.h"  // 实时位姿下按 id 汇总标志点（261206 审计用例）
 #include "pipelines/calibcompute/CalibComputeTypes.h"  // CancelToken
 #include "SlotRing.h"   // startRealtime 帧环仿真
 #include "EnhancedFrame.h"   // 【261120 回归】缺温表在线链喂帧（完整类型）
@@ -2728,6 +2731,274 @@ TEST(FcReplay, WhiteboardPlaneDiagnosis) {
 }
 
 // ============================================================================
+// 【261206】真机检查点上的全局优化位姿审计（离线验证口；env JMW_FC_GBACHK=<checkpoint>
+// 启用，缺席 SKIP）。同一份逐帧观测跑两遍：
+//   ① 旧口径（env 覆盖：PGO 未收敛照用、边数不限、验收门关）——复现真机趟 3 的劣解形态
+//      （耗时：PGO 超时约 2 分钟；须显式设 JMW_FC_GBA_AUDIT_OLD=1 才跑）
+//   ② 新口径（Config 缺省：PGO 边数超限跳过＋未收敛回退＋位姿修正量验收门）
+// 每遍打印「优化位姿相对实时位姿」的旋转/平移分布；env JMW_FC_GBA_OUT=<目录> 时把输出
+// 位姿写成 poses_old.csv / poses_new.csv、终版激光云写成 final_old.ply / final_new.ply，
+// 供逐帧激光一致性复核。位姿一律按观测顺序配对（帧号在会话中途续采后会从头重复——趟 3
+// 的 3283 帧只有 2383 个不重复帧号；按号配对曾导致「24% 帧被转 10°~45°」的误判）。
+// 判据（新口径）：结果不得劣于实时位姿——要么优化被采用且验收门通过，要么被拒绝且
+// 位姿＝实时位姿。
+// ============================================================================
+TEST(FcReplay, GbaCheckpointPoseAudit) {
+    const char* ckPath = getenv("JMW_FC_GBACHK");
+    if (ckPath == nullptr) GTEST_SKIP() << "JMW_FC_GBACHK=<obs checkpoint> 未设";
+    namespace sp = Scanner::pipeline;
+    const char* outDir = getenv("JMW_FC_GBA_OUT");
+    auto relRot = [](const double Ropt[9], const double Rinit[9]) {
+        double d[9] = {0};
+        for (int r = 0; r < 3; ++r)
+            for (int c = 0; c < 3; ++c)
+                for (int k = 0; k < 3; ++k) d[3 * r + c] += Ropt[3 * r + k] * Rinit[3 * c + k];
+        double cs = (d[0] + d[4] + d[8] - 1.0) * 0.5;
+        cs = std::max(-1.0, std::min(1.0, cs));
+        return std::acos(cs) * 180.0 / CV_PI;
+    };
+    // 返回：新口径判据是否成立（优化被采用且验收门通过，或被拒绝且位姿＝实时位姿）
+    const bool runOld = getenv("JMW_FC_GBA_AUDIT_OLD") != nullptr;
+    // 261206 一致性门（体素膨胀）离线验证：新口径跑两遍——门关（得到修正位姿下的膨胀率）、
+    // 门开（膨胀超限则必须被拒绝：位姿＝实时、终版点数＝实时位姿重放的格数）
+    struct Pass { bool oldPolicy, voxelGate; const char* tag; };
+    const std::vector<Pass> passes = runOld
+        ? std::vector<Pass>{{true, false, "旧口径"}, {false, false, "新口径·门关"},
+                            {false, true, "新口径·门开"}}
+        : std::vector<Pass>{{false, false, "新口径·门关"}, {false, true, "新口径·门开"}};
+    bool verdict = false;          // 门关遍：不劣于实时位姿
+    bool verdictGate = true;       // 门开遍：拒绝行为与膨胀率一致
+    double ratioGateOff = 1.0, voxLiveGateOff = 0.0;
+    size_t markerCountGateOff = 0;   // 门关遍的终版标志点数（对账用）
+    for (const Pass& ps : passes) {
+        const bool oldPolicy = ps.oldPolicy;
+        const char* tag = ps.tag;
+        sp::FrameObsAccumulator acc(size_t{1} << 30);
+        const auto lr = acc.loadCheckpoint(ckPath);
+        ASSERT_TRUE(lr.success) << lr.message;
+        // env 覆盖须在 run 之前设好（baParamsOf/gateConfigOf 在 run 内读取；空值＝删除）
+        _putenv_s("JMW_FC_GB_PGO_CONV", oldPolicy ? "0" : "");
+        _putenv_s("JMW_FC_GB_PGO_EDGES", oldPolicy ? "0" : "");
+        _putenv_s("JMW_FC_GB_GATE_FRAC", oldPolicy ? "-1" : "");
+        sp::GlobalOptimObject::Config gcfg;         // 与 02 终局遍同参：重放体素＝实时链生效体素 0.5mm
+        gcfg.laserVoxelSizeMm = 0.5f;
+        gcfg.laserPoseVoxelGate = ps.voxelGate;
+        sp::GlobalOptimObject go(gcfg);
+        sp::PipelineDeps deps;
+        ASSERT_TRUE(go.configure(deps).success);
+        sp::CancelToken cancel;
+        const auto t0 = std::chrono::steady_clock::now();
+        const auto r = go.run(acc, [](int, const std::string&) {}, cancel);
+        const auto el = std::chrono::duration_cast<std::chrono::milliseconds>(
+                            std::chrono::steady_clock::now() - t0).count();
+        ASSERT_TRUE(r.success) << r.message;
+        const auto& out = go.output();
+        const auto snap = acc.snapshot();
+        ASSERT_EQ(out.poses.size(), snap.obs.size());
+        std::vector<double> rot, tr;
+        rot.reserve(snap.obs.size());
+        tr.reserve(snap.obs.size());
+        for (size_t i = 0; i < snap.obs.size(); ++i) {
+            rot.push_back(relRot(out.poses[i].R, snap.obs[i].R_init));
+            double dt2 = 0.0;
+            for (int k = 0; k < 3; ++k) {
+                const double d = out.poses[i].t[k] - snap.obs[i].t_init[k];
+                dt2 += d * d;
+            }
+            tr.push_back(std::sqrt(dt2));
+        }
+        auto pct = [](std::vector<double> v, double p) {
+            std::sort(v.begin(), v.end());
+            return v[static_cast<size_t>(p * (v.size() - 1))];
+        };
+        auto fracOver = [](const std::vector<double>& v, double lim) {
+            return 100.0 * std::count_if(v.begin(), v.end(), [lim](double x) { return x > lim; }) / v.size();
+        };
+        const auto& st = out.gbaStats;
+        fprintf(stderr,
+                "[GBA-AUDIT %s] 帧=%zu gba=%s 质量=%d 时延=%lldms｜PGO 边=%lld 迭代=%d 收敛=%d "
+                "弃用=%d 跳过=%d｜迭代=%d 初RMSE=%.4f 末RMSE=%.4f: %s\n",
+                tag, out.frameCount, out.gbaSuccess ? "ok" : "FAIL",
+                static_cast<int>(out.quality), static_cast<long long>(el),
+                st.pgoEdges, st.pgoIterations, st.pgoConverged ? 1 : 0, st.pgoReverted ? 1 : 0,
+                st.pgoSkipped ? 1 : 0, st.ceresIterations, st.initialRMSE, st.finalRMSE,
+                out.gbaMessage.c_str());
+        fprintf(stderr,
+                "[GBA-AUDIT %s] 位姿变化: 旋转 P50=%.2f° P90=%.2f° 最大=%.1f°｜转≥10° 的帧 %.1f%%｜"
+                "平移 P50=%.2f P90=%.2f 最大=%.1f mm｜挪≥50mm 的帧 %.1f%%\n",
+                tag, pct(rot, 0.5), pct(rot, 0.9), pct(rot, 1.0), fracOver(rot, 10.0),
+                pct(tr, 0.5), pct(tr, 0.9), pct(tr, 1.0), fracOver(tr, 50.0));
+        // 261206 终版法线（人工「带上法线」）：数量与点对齐＋抽样单位长（真 CUDA 重放适配器）
+        size_t nrmBad = 0;
+        if (!out.laserXyzFinal.empty()) {
+            if (out.laserNrmFinal.size() != out.laserXyzFinal.size()) ++nrmBad;
+            for (size_t i = 0; i + 2 < out.laserNrmFinal.size() && nrmBad < 5; i += 997 * 3) {
+                const float len = static_cast<float>(std::sqrt(
+                    out.laserNrmFinal[i] * out.laserNrmFinal[i] +
+                    out.laserNrmFinal[i + 1] * out.laserNrmFinal[i + 1] +
+                    out.laserNrmFinal[i + 2] * out.laserNrmFinal[i + 2]));
+                if (std::fabs(len - 1.0f) > 1e-3f) ++nrmBad;
+            }
+        }
+        fprintf(stderr, "[GBA-AUDIT %s] 终版激光 %zu 点｜法线 %zu 个浮点（对齐应为 %zu）｜异常 %zu\n",
+                tag, out.laserXyzFinal.size() / 3, out.laserNrmFinal.size(),
+                out.laserXyzFinal.size(), nrmBad);
+        // 261206 标志点与终版激光是否同系：每个终版标志点到最近激光点的距离（标志点贴在
+        // 工件面上，应亚毫米~1mm 级；两云脱离时为毫米~厘米级）。4mm 格哈希＋27 邻域
+        double mkDistP50 = 0.0, mkDistP90 = 0.0, mkDistMax = 0.0;
+        size_t mkNoLaser = 0;
+        {
+            constexpr float kCell = 4.0f;
+            auto keyOf = [](int64_t ix, int64_t iy, int64_t iz) {
+                return ((ix + (1 << 20)) << 42) | ((iy + (1 << 20)) << 21) | (iz + (1 << 20));
+            };
+            auto cellOf = [&](float v) { return static_cast<int64_t>(std::floor(v / kCell)); };
+            std::unordered_map<int64_t, std::vector<uint32_t>> grid;
+            const size_t nL = out.laserXyzFinal.size() / 3;
+            grid.reserve(nL / 4 + 1);
+            for (uint32_t i = 0; i < nL; ++i)
+                grid[keyOf(cellOf(out.laserXyzFinal[3 * i]), cellOf(out.laserXyzFinal[3 * i + 1]),
+                           cellOf(out.laserXyzFinal[3 * i + 2]))].push_back(i);
+            std::vector<double> md;
+            md.reserve(out.markerCloud.size());
+            for (const auto& m : out.markerCloud) {
+                double best = std::numeric_limits<double>::infinity();
+                const int64_t cx = cellOf(m.x), cy = cellOf(m.y), cz = cellOf(m.z);
+                for (int dx = -1; dx <= 1; ++dx)
+                    for (int dy = -1; dy <= 1; ++dy)
+                        for (int dz = -1; dz <= 1; ++dz) {
+                            const auto it = grid.find(keyOf(cx + dx, cy + dy, cz + dz));
+                            if (it == grid.end()) continue;
+                            for (const uint32_t i : it->second) {
+                                const double ddx = out.laserXyzFinal[3 * i] - m.x;
+                                const double ddy = out.laserXyzFinal[3 * i + 1] - m.y;
+                                const double ddz = out.laserXyzFinal[3 * i + 2] - m.z;
+                                best = std::min(best, std::sqrt(ddx * ddx + ddy * ddy + ddz * ddz));
+                            }
+                        }
+                if (std::isfinite(best))
+                    md.push_back(best);
+                else
+                    ++mkNoLaser;
+            }
+            std::sort(md.begin(), md.end());
+            if (!md.empty()) {
+                mkDistP50 = md[md.size() / 2];
+                mkDistP90 = md[(md.size() - 1) * 9 / 10];
+                mkDistMax = md.back();
+            }
+        }
+        fprintf(stderr,
+                "[GBA-AUDIT %s] 终版标志点 %zu 点（快照内带编号 id %zu 个）｜到最近激光点距离 "
+                "P50=%.3f P90=%.3f 最大=%.3f mm｜4mm 内无激光点 %zu 个\n",
+                tag, out.markerCloud.size(), sp::summarizeMarkersWithLivePoses(snap.obs).size(),
+                mkDistP50, mkDistP90, mkDistMax, mkNoLaser);
+        if (!oldPolicy && !ps.voxelGate) markerCountGateOff = out.markerCloud.size();
+        // 261206 一致性门（体素膨胀）：同一批参与重放的原料点在「实时位姿」与「本次输出位姿」
+        // 下的融合格数（与门内统计同一函数；minPoints=0＝总是统计）
+        {
+            std::vector<sp::LaserVoxelFrame> vf;
+            for (size_t i = 0; i < snap.obs.size(); ++i) {
+                const auto& fo = snap.obs[i];
+                if (fo.laserCacheSlot == sp::FrameObs::kNoLaserSlot || fo.laserFuse == 0) continue;
+                if (fo.laserCacheSlot >= snap.laserFrames.size()) continue;
+                sp::LaserVoxelFrame f;
+                for (int k = 0; k < 9; ++k) {
+                    f.R0[k] = fo.R_init[k];
+                    f.R1[k] = out.poses[i].R[k];
+                }
+                for (int k = 0; k < 3; ++k) {
+                    f.t0[k] = fo.t_init[k];
+                    f.t1[k] = out.poses[i].t[k];
+                }
+                f.xyz = &snap.laserFrames[fo.laserCacheSlot];
+                vf.push_back(f);
+            }
+            const auto infl = sp::laserVoxelInflation(vf, gcfg.laserVoxelSizeMm, 0);
+            fprintf(stderr,
+                    "[GBA-AUDIT %s] 体素膨胀: 帧=%zu 原料点=%zu｜融合格数 实时位姿=%zu "
+                    "本次输出位姿=%zu（%+.1f%%）\n",
+                    tag, infl.frames, infl.points, infl.voxLive, infl.voxOpt,
+                    100.0 * (infl.ratio - 1.0));
+            if (!oldPolicy && !ps.voxelGate) {
+                ratioGateOff = infl.ratio;
+                voxLiveGateOff = static_cast<double>(infl.voxLive);
+            }
+        }
+        if (outDir != nullptr) {
+            namespace fs = std::filesystem;
+            const std::string base = std::string(outDir) + (oldPolicy ? "\\poses_old" : "\\poses_new");
+            if (std::ofstream f(base + ".csv"); f) {
+                f << "frameId,r00,r01,r02,r10,r11,r12,r20,r21,r22,t0,t1,t2\n";
+                f << std::setprecision(17);
+                for (const auto& p : out.poses) {
+                    f << p.frameId;
+                    for (int k = 0; k < 9; ++k) f << ',' << p.R[k];
+                    for (int k = 0; k < 3; ++k) f << ',' << p.t[k];
+                    f << '\n';
+                }
+            }
+            if (!out.laserXyzFinal.empty()) {
+                const std::string ply = std::string(outDir) + (oldPolicy ? "\\final_old.ply" : "\\final_new.ply");
+                if (std::ofstream f(ply); f) {
+                    f << "ply\nformat ascii 1.0\nelement vertex " << out.laserXyzFinal.size() / 3
+                      << "\nproperty float x\nproperty float y\nproperty float z\nend_header\n";
+                    for (size_t i = 0; i + 2 < out.laserXyzFinal.size(); i += 3)
+                        f << out.laserXyzFinal[i] << ' ' << out.laserXyzFinal[i + 1] << ' '
+                          << out.laserXyzFinal[i + 2] << '\n';
+                }
+            }
+        }
+        if (!oldPolicy) {
+            const sp::GbaPoseGateConfig gc = sp::GlobalOptimObject::gateConfigOf(sp::GlobalOptimObject::Config{});
+            // acos 在 1 附近的数值噪声可达几 e-6°——“位姿＝实时”的判定容差取 1e-4°／1e-9mm
+            const bool posesAreInit = pct(rot, 1.0) < 1e-4 && pct(tr, 1.0) < 1e-9;
+            bool v = out.gbaSuccess ? (fracOver(rot, gc.maxRotDeg) <= 100.0 * gc.maxExceedFrac &&
+                                       fracOver(tr, gc.maxTransMm) <= 100.0 * gc.maxExceedFrac)
+                                    : posesAreInit;
+            // 终版有激光却无法线＝显示不带着色（真适配器必须提供）
+            v = v && (out.laserXyzFinal.empty() || nrmBad == 0);
+            fprintf(stderr, "[GBA-AUDIT %s] 判据（不劣于实时位姿）=%s\n", tag, v ? "成立" : "不成立");
+            if (!ps.voxelGate) {
+                verdict = v;
+            } else {
+                // 门开：修正位姿下膨胀超限 ⇒ 必须拒绝（位姿＝实时、终版点数＝实时位姿重放的
+                // 格数）；未超限 ⇒ 照常采用。拒绝后重放沿实时位姿——终版仍带法线
+                const double maxInflate = sp::GlobalOptimObject::laserVoxelGateConfigOf(gcfg).maxInflate;
+                const bool shouldReject = ratioGateOff > 1.0 + maxInflate;
+                const double finalPts = static_cast<double>(out.laserXyzFinal.size() / 3);
+                if (shouldReject) {
+                    const bool countMatches = voxLiveGateOff > 0 &&
+                                              std::fabs(finalPts - voxLiveGateOff) <= 0.005 * voxLiveGateOff;
+                    // 拒绝后的终版标志点经「末次快照落库」成为下一会话的续扫基准——02 种子
+                    // 净化后 >150 点即判「脏账、零种子起步」（补片接不上），故必须 ≤150
+                    const bool markersSeedable = out.markerCloud.size() <= 150;
+                    verdictGate = !out.gbaSuccess && posesAreInit && countMatches && nrmBad == 0 &&
+                                  !out.laserXyzFinal.empty() && markersSeedable;
+                    fprintf(stderr,
+                            "[GBA-AUDIT %s] 应拒绝（膨胀 %.1f%% > 上限 %.0f%%）：gba=%s 位姿＝实时=%s｜"
+                            "终版 %.0f 点 vs 实时位姿重放 %.0f 格（偏差 %+.2f%%）｜终版标志点 %zu 点"
+                            "（门关遍 %zu 点；续扫基准%s）｜判据=%s\n",
+                            tag, 100.0 * (ratioGateOff - 1.0), 100.0 * maxInflate,
+                            out.gbaSuccess ? "采用" : "拒绝", posesAreInit ? "是" : "否", finalPts,
+                            voxLiveGateOff,
+                            voxLiveGateOff > 0 ? 100.0 * (finalPts / voxLiveGateOff - 1.0) : 0.0,
+                            out.markerCloud.size(), markerCountGateOff,
+                            markersSeedable ? "可用" : "将被判脏账拒种", verdictGate ? "成立" : "不成立");
+                } else {
+                    verdictGate = v && out.gbaSuccess;
+                    fprintf(stderr, "[GBA-AUDIT %s] 膨胀 %.1f%% 未超上限 %.0f%%：照常采用｜判据=%s\n",
+                            tag, 100.0 * (ratioGateOff - 1.0), 100.0 * maxInflate,
+                            verdictGate ? "成立" : "不成立");
+                }
+            }
+        }
+    }
+    EXPECT_TRUE(verdict) << "门关：结果劣于实时位姿（优化被拒绝却没回到实时位姿，或验收门放行了超限修正）";
+    EXPECT_TRUE(verdictGate) << "门开：拒绝行为与体素膨胀率不一致，或拒绝后终版点数不等于实时位姿重放";
+}
+
+// ============================================================================
 // GBA on checkpoint（261030）：在真机会话 checkpoint 上离线复跑全局优化——
 // 验证关键帧子采样修复（15025 帧原 fail(fallback) 无重放）＋终版云平面率
 // ============================================================================
@@ -4039,6 +4310,541 @@ TEST(FcReplay, LaserViewNormals) {
     std::cout << "[LaserViewNormals] pushes=" << pushes.size() << " withPts=" << nWithPts
               << " withNrm=" << nWithNrm << " pts=" << totalPts << " final=" << last.pts.size()
               << " worstCos=" << worstCos << " poses=" << poses.size() << std::endl;
+}
+
+// ============================================================================
+// 【261206】会话内续采（config session_resume.keepChainAlive；人工报「删除后续采接不上」）
+// 端到端：实时链喂一段帧 → pauseRealtime（链保活暂停）→ 暂停期再喂帧（不得入链）→
+// resumeRealtime（原链续跑；设备帧号模拟重启后从头重复）→ 再喂一段帧 → 暂停、圈选删除
+// 一块 → resumeRealtime（＝删除定案）→ 扫描仪不动、把首段的帧原样再喂一遍（重扫）→
+// 关闭会话重放。断言：
+//   ① 暂停：链仍活着；暂停后补了一条全量推送（就绪态编辑看到完整点云）
+//   ② 暂停期写入的帧被丢弃：观测帧数不再增长、无新推送、丢弃计数 >0
+//   ③ 续采：观测帧数继续增长；观测帧号全程无重复且按序单调（设备帧号重启后从头重复）；
+//      首帧起只认地图配准、成功一次后清除（relockFrames==1、relockPending=false）
+//   ④ 删除定案（人工报「删除了那一部分的点后，继续扫描，扫描仪没动，那一部分的点扫描
+//      不出来了」）：续采时已删点从融合算子里真正移除（全量推送＝压缩后的融合云）、仓库
+//      收到定案（commitEditExclusions）、待删集清空
+//   ⑤ 扫描仪不动重扫：已删区域的点重新出来
+//   ⑥ 关闭会话的重放：已定案的删除只对定案之前的帧排除——重扫出来的点留在终版里；
+//      对照：同一批位置按「对全部帧生效」排除，终版该区域明显更少
+// 需 JMW_FC_RT=1＋沙盒；缺席 SKIP。
+// ============================================================================
+namespace {
+// 假仓库：记推送（全量/增量＋点数）与「删除定案」调用次数
+struct FakeWarehouse : Scanner::data::ICloudWarehouse {
+    mutable std::mutex mtx;
+    int commits = 0;
+    std::vector<std::pair<bool, size_t>> pushes;   // (全量?, 点数)
+    std::vector<float> lastFull;
+    void beginCloudSession() override {}
+    void pushSessionCloud(const std::vector<float>& xyz) override {
+        std::lock_guard<std::mutex> lk(mtx);
+        pushes.emplace_back(true, xyz.size() / 3);
+        lastFull = xyz;
+    }
+    void appendSessionCloud(const std::vector<float>& xyz) override {
+        std::lock_guard<std::mutex> lk(mtx);
+        pushes.emplace_back(false, xyz.size() / 3);
+    }
+    void commitEditExclusions() override {
+        std::lock_guard<std::mutex> lk(mtx);
+        ++commits;
+    }
+    int commitCount() const {
+        std::lock_guard<std::mutex> lk(mtx);
+        return commits;
+    }
+    std::vector<float> lastFullCopy() const {
+        std::lock_guard<std::mutex> lk(mtx);
+        return lastFull;
+    }
+};
+} // namespace
+
+TEST(FcReplay, PauseResumeKeepsChainAlive) {
+    namespace sp = Scanner::pipeline;
+    if (getenv("JMW_FC_RT") == nullptr)
+        GTEST_SKIP() << "JMW_FC_RT=1 未设";
+
+    const fs::path sb = locateSandbox();
+    ASSERT_FALSE(sb.empty()) << "沙盒根未定位（JMW_FC_SANDBOX 或 CWD 向上搜索）";
+    ReplayRig rig;
+    std::string err;
+    ASSERT_TRUE(buildRig(sb, rig, err)) << err;
+
+    auto feed = std::make_unique<FakeLaserFeed>();
+    FakeLaserFeed* ff = feed.get();
+    auto wh = std::make_unique<FakeWarehouse>();
+    FakeWarehouse* whp = wh.get();
+    // 激光重放原料打开：关闭会话的重放才有逐帧激光可放（⑥ 的验证前提）
+    nlohmann::json operators = rig.operators;
+    operators["tracking_recovery"]["laserReplay"] = true;
+    Scanner::data::SlotRing<Scanner::data::EnhancedFrame> ring(4);
+    // 产线形态：带激光温表＋名义立体标定；假 feed 收显示推送、假仓库收点云
+    auto adapter = std::make_unique<sp::FiveChainAdapter>(
+        sp::FiveChainConfig{}, *rig.obs, whp, ff, &operators);
+    adapter->attachCalib(rig.tc.K1, rig.tc.D1, rig.tc.K2, rig.tc.D2,
+                         rig.tc.W, rig.tc.H, rig.tc.laserTable);
+    adapter->attachStereoNominal(rig.tc.R1, rig.tc.R2, rig.tc.P1, rig.tc.P2,
+                                 rig.tc.Q, rig.tc.K1c, rig.tc.K2c,
+                                 rig.tc.D1, rig.tc.D2, rig.tc.Rext, rig.tc.Tcomp);
+    ASSERT_TRUE(adapter->startRealtime(ring, 0).success);
+
+    const size_t frameBytes = static_cast<size_t>(rig.rawW) * static_cast<size_t>(rig.rawH);
+    // 喂 count 帧：图像取数据集第 (from+i) 帧；设备帧号 idBase+i
+    auto feedFrames = [&](int from, int count, uint64_t idBase, int gapMs) {
+        for (int i = 0; i < count; ++i) {
+            const int k = (from + i) % rig.total;
+            auto f = std::make_shared<Scanner::data::EnhancedFrame>();
+            f->frameId = idBase + static_cast<uint64_t>(i);
+            cv::Mat rawL(rig.rawH, rig.rawW, CV_8UC1,
+                         rig.rawL.data() + frameBytes * static_cast<size_t>(k));
+            cv::Mat rawR(rig.rawH, rig.rawW, CV_8UC1,
+                         rig.rawR.data() + frameBytes * static_cast<size_t>(k));
+            f->grayL = rawL.clone();
+            f->grayR = rawR.clone();
+            f->temperature = 25.0;
+            f->tvKnown = true;
+            f->tvLeftSkew = (k % 2 == 0);
+            f->scanMode = Scanner::ScanMode::MarkerPlusLaser;
+            f->snapshot.R1 = rig.tc.R1; f->snapshot.R2 = rig.tc.R2;
+            f->snapshot.P1 = rig.tc.P1; f->snapshot.P2 = rig.tc.P2;
+            f->snapshot.Q = rig.tc.Q;
+            f->snapshot.stereoTier = 35;
+            f->snapshot.laserTier = 35;
+            ring.write(f);
+            std::this_thread::sleep_for(std::chrono::milliseconds(gapMs));
+        }
+    };
+    auto pushCount = [&]() {
+        std::lock_guard<std::mutex> lk(ff->mtx);
+        return ff->pushes.size();
+    };
+    auto lastPush = [&]() {
+        std::lock_guard<std::mutex> lk(ff->mtx);
+        return ff->pushes.empty() ? FakeLaserFeed::Push{} : ff->pushes.back();
+    };
+
+    // —— 首段 ——
+    const int N1 = std::min(60, rig.total);
+    feedFrames(0, N1, 0, 10);
+    std::this_thread::sleep_for(std::chrono::milliseconds(2000));   // 尾帧走完全链
+    ASSERT_GT(rig.obs->frameCount(), 0u) << "首段无观测";
+
+    // ① 暂停：链保活＋全量推送
+    adapter->pauseRealtime();
+    EXPECT_TRUE(adapter->realtimeActive()) << "暂停后链应仍活着";
+    auto st = adapter->resumeStats();
+    EXPECT_TRUE(st.paused);
+    EXPECT_FALSE(st.relockPending)
+        << "暂停时不提前置「只认地图配准」——暂停瞬间在飞的最后几帧照常走光流（续采时才置）";
+    const auto pausePush = lastPush();
+    EXPECT_FALSE(pausePush.append) << "暂停后应补一次全量推送";
+    const size_t nPaused = rig.obs->frameCount();
+    const size_t nPushPaused = pushCount();
+
+    // ② 暂停期写入的帧被丢弃
+    feedFrames(N1, 12, static_cast<uint64_t>(N1), 20);
+    std::this_thread::sleep_for(std::chrono::milliseconds(700));
+    EXPECT_EQ(rig.obs->frameCount(), nPaused) << "暂停期不得有帧入链";
+    EXPECT_EQ(pushCount(), nPushPaused) << "暂停期不得有推送";
+    EXPECT_GE(adapter->resumeStats().pauseDropped, 1u) << "暂停期到达的帧应被丢弃";
+
+    // ③ 续采：设备帧号重启后从头重复
+    auto rr = adapter->resumeRealtime();
+    ASSERT_TRUE(rr.success) << rr.message;
+    EXPECT_FALSE(adapter->resumeStats().paused);
+    EXPECT_FALSE(adapter->lastResumeSealed()) << "没有待定案的删除：不算定案";
+    EXPECT_TRUE(adapter->resumeStats().relockPending) << "地图非空：续采首帧起只认地图配准";
+    const int N2 = std::min(60, rig.total);
+    feedFrames(N1 + 12, N2, 0, 10);
+    std::this_thread::sleep_for(std::chrono::milliseconds(2000));
+    const size_t nResumed = rig.obs->frameCount();
+    EXPECT_GT(nResumed, nPaused) << "续采后观测应继续增长";
+    st = adapter->resumeStats();
+    EXPECT_GE(st.idRestarts, 1u) << "应检测到采集重启（设备帧号回退）";
+    EXPECT_EQ(st.relockFrames, 1u) << "续采后由地图配准接续恰一次";
+    EXPECT_FALSE(st.relockPending) << "接续成功后应恢复帧间光流";
+    {
+        const auto snap = rig.obs->snapshot();
+        std::vector<uint64_t> ids;
+        ids.reserve(snap.obs.size());
+        for (const auto& fo : snap.obs) ids.push_back(fo.frameId);
+        auto sorted = ids;
+        std::sort(sorted.begin(), sorted.end());
+        EXPECT_EQ(std::adjacent_find(sorted.begin(), sorted.end()), sorted.end())
+            << "观测帧号全程无重复";
+        EXPECT_TRUE(std::is_sorted(ids.begin(), ids.end())) << "观测帧号按序单调";
+    }
+
+    // ④ 删除定案：暂停期间圈选删除一块（以 center 为心 6mm 球内的全部点）→ 续采时定案
+    //    ——已删点从融合算子里真正移除（全量推送＝压缩后的融合云）、仓库收到定案、待删集清空
+    const float kBall = 6.f;
+    auto dist2 = [](const cv::Point3f& a, const cv::Point3f& b) {
+        const float dx = a.x - b.x, dy = a.y - b.y, dz = a.z - b.z;
+        return dx * dx + dy * dy + dz * dz;
+    };
+    auto countInBall = [&](const std::vector<cv::Point3f>& pts, const cv::Point3f& c) {
+        size_t n = 0;
+        for (const auto& x : pts)
+            if (dist2(x, c) <= kBall * kBall) ++n;
+        return n;
+    };
+    adapter->pauseRealtime();
+    const auto fullBefore = lastPush();
+    ASSERT_FALSE(fullBefore.append);
+    ASSERT_GT(fullBefore.pts.size(), 200u) << "融合云点太少，无法验证";
+    const cv::Point3f center = fullBefore.pts[fullBefore.pts.size() / 3];
+    std::vector<cv::Point3f> ball;                     // 球内全部点＝这次圈选删除的集合
+    for (const auto& x : fullBefore.pts)
+        if (dist2(x, center) <= kBall * kBall) ball.push_back(x);
+    const size_t s = ball.size();
+    ASSERT_GE(s, 20u) << "球内点太少";
+    adapter->setLiveEditExclusions(ball, 0.5f);
+    EXPECT_EQ(adapter->resumeStats().deletedPositions, s);
+    ASSERT_TRUE(adapter->resumeRealtime().success);    // 续采＝此前的删除定案
+    EXPECT_EQ(adapter->resumeStats().deletedPositions, 0u) << "定案后待删集清空";
+    EXPECT_EQ(whp->commitCount(), 1) << "仓库应收到一次删除定案";
+    EXPECT_TRUE(adapter->lastResumeSealed()) << "待删集已全部定案";
+    const auto fullAfter = lastPush();                 // 定案后的全量推送（融合算子已压缩）
+    ASSERT_FALSE(fullAfter.append);
+    EXPECT_EQ(countInBall(fullAfter.pts, center), 0u) << "已删的点不再在融合云里";
+    // 融合算子里被移除的＝距任一已删位置 ≤0.5mm 的点（球面外侧容差内的点也算——与仓库
+    // 「已删位置 0.5mm 容差」同口径）
+    size_t expectedRemoved = 0;
+    for (const auto& x : fullBefore.pts) {
+        if (dist2(x, center) > (kBall + 0.6f) * (kBall + 0.6f)) continue;
+        for (const auto& d : ball)
+            if (dist2(x, d) <= 0.5f * 0.5f) {
+                ++expectedRemoved;
+                break;
+            }
+    }
+    EXPECT_GE(expectedRemoved, s);
+    EXPECT_EQ(fullAfter.pts.size(), fullBefore.pts.size() - expectedRemoved) << "其余点照推";
+    if (!fullAfter.nrm.empty())
+        EXPECT_EQ(fullAfter.nrm.size(), fullAfter.pts.size()) << "法线与点逐点对齐（按幸存序重排）";
+    EXPECT_EQ(whp->lastFullCopy().size() / 3, fullAfter.pts.size()) << "仓库全量同步为压缩后的融合云";
+    const auto ledger = adapter->sealedLaserEditLedger();
+    EXPECT_FALSE(ledger.empty()) << "定案的删除进删除账";
+    const auto sealedAt = adapter->resumeStats();      // 定案例程后、重扫前
+    EXPECT_EQ(sealedAt.pauseDropped, 12u);
+
+    // ⑤ 扫描仪没动重扫：把首段的帧原样再喂一遍（帧号接着走）→ 球内重新长出点
+    feedFrames(0, N1, static_cast<uint64_t>(N2 + 20), 10);
+    std::this_thread::sleep_for(std::chrono::milliseconds(2000));
+    adapter->pauseRealtime();
+    const auto rescan = lastPush();
+    ASSERT_FALSE(rescan.append);
+    const size_t inBall = countInBall(rescan.pts, center);
+    EXPECT_GE(inBall, s / 2) << "重扫后已删区域的点应重新出来（原 " << s << " 个）";
+    EXPECT_GE(rescan.pts.size(), fullAfter.pts.size() + s / 2);
+    const auto stFinal = adapter->resumeStats();       // 停链前取（停链后桥已释放）
+    ASSERT_TRUE(adapter->resumeRealtime().success);
+    adapter->stopRealtime();
+    EXPECT_FALSE(adapter->realtimeActive());
+    const auto finalPush = lastPush();
+    EXPECT_FALSE(finalPush.append) << "终局应为全量推送";
+    EXPECT_GE(countInBall(finalPush.pts, center), s / 2) << "终局全量推送里重扫的点仍在";
+
+    // ⑥ 关闭会话的重放：已定案的删除只对定案之前的帧排除——重扫出来的点留在终版；
+    //    对照：同一批位置按「对全部帧生效」排除，终版球内明显更少
+    {
+        const float vox = sp::ScanPipeline::effectiveVoxelSizeMm(
+            static_cast<float>(sp::FiveChainConfig{}.voxelSizeMm));
+        auto replayBallCount = [&](const std::function<void(sp::GlobalOptimObject&)>& setup) {
+            sp::GlobalOptimObject::Config goCfg;
+            goCfg.laserVoxelSizeMm = vox;
+            sp::GlobalOptimObject go(goCfg);
+            setup(go);
+            sp::PipelineDeps deps;
+            if (!go.configure(deps).success) return size_t(0);
+            sp::CancelToken cancel;
+            if (!go.run(*rig.obs, [](int, const std::string&) {}, cancel).success) return size_t(0);
+            const auto& f = go.output().laserXyzFinal;
+            size_t n = 0;
+            for (size_t i = 0; i + 2 < f.size(); i += 3) {
+                const float dx = f[i] - center.x, dy = f[i + 1] - center.y, dz = f[i + 2] - center.z;
+                if (dx * dx + dy * dy + dz * dz <= kBall * kBall) ++n;
+            }
+            return n;
+        };
+        const size_t sealedN = replayBallCount([&](sp::GlobalOptimObject& go) {
+            go.setLaserEditLedger(ledger);
+        });
+        const size_t allN = replayBallCount([&](sp::GlobalOptimObject& go) {
+            go.setLaserEditExclusions(ball);
+        });
+        EXPECT_GE(sealedN, s / 2) << "定案的删除只排除定案之前的帧——重扫的点留在终版";
+        EXPECT_LT(allN, sealedN) << "对照：对全部帧排除则重扫的点也被排除";
+        std::cout << "[PauseResume] 终版重放球内: 定案账=" << sealedN << " 对照(全部帧)=" << allN
+                  << "（删除前 " << s << "）" << std::endl;
+    }
+    std::cout << "[PauseResume] obs: 首段后 " << nPaused << " → 续采后 " << nResumed
+              << " → 收尾 " << rig.obs->frameCount() << "｜暂停期丢弃 "
+              << stFinal.pauseDropped << " 帧｜重启 " << stFinal.idRestarts
+              << " 次｜地图配准接续 " << stFinal.relockFrames << " 次｜全量推送 "
+              << fullBefore.pts.size() << " → 定案后 " << fullAfter.pts.size()
+              << "（删 " << s << "）→ 重扫后 " << rescan.pts.size() << "（球内 " << inBall
+              << "）｜终局 " << finalPush.pts.size() << std::endl;
+}
+
+// ============================================================================
+// 【261206】定位断档的恢复与补帧＋激光重放原料（config tracking_recovery）端到端：
+// 同一段帧跑两遍——开关关（原行为）与开，断言：
+//   ① 关：观测缓存里没有激光帧、全局优化不重放、补帧计数为 0（行为不变）
+//   ② 开：有激光的帧都进了缓存；laserFuse=1（计入重放）的帧都有激光数据——补的帧也在内；
+//      关闭会话的激光重放真的跑了并产出点云
+//   ③ 补帧计数与缓存内容自洽
+// 需 JMW_FC_RT=1＋沙盒；缺席 SKIP。
+// ============================================================================
+namespace {
+
+struct RtRecoveryResult {
+    size_t obsFrames = 0;        // 观测缓存帧数
+    size_t cachedFrames = 0;     // 带激光缓存的帧数
+    size_t fuseFlagFrames = 0;   // laserFuse=1（计入重放）的帧数
+    size_t fuseFlagNoLaser = 0;  // laserFuse=1 却没有激光数据＝不一致
+    size_t fuseFlagPts = 0;      // laserFuse=1 帧的激光点总数
+    bool replayed = false;       // 全局优化的激光重放是否执行
+    size_t replayPts = 0;        // 重放产出点数
+    float replayVoxelMm = 0.0f;  // 重放实际使用的体素（mm）
+    bool runOk = false;
+    std::string runMsg, gbaMsg;
+    std::vector<cv::Point3f> live;     // 扫描中实时融合的点云（终局全量推送）
+    std::vector<cv::Point3f> replay;   // 关闭会话重放出的终版激光云
+    Scanner::pipeline::FiveChainAdapter::RecoveryStats stats;
+};
+
+RtRecoveryResult runRecoveryCase(const fs::path& sb, const nlohmann::json& recovery,
+                                 int maxFrames, float replayVoxelMm = -1.0f) {
+    namespace sp = Scanner::pipeline;
+    // replayVoxelMm＜0＝按 02 终局遍生效口径取值（界面档经 ScanPipeline::
+    // effectiveVoxelSizeMm 换算——与实时链同源；本用例实时链用五链默认档）
+    if (replayVoxelMm < 0.0f)
+        replayVoxelMm = sp::ScanPipeline::effectiveVoxelSizeMm(
+            static_cast<float>(sp::FiveChainConfig{}.voxelSizeMm));
+    RtRecoveryResult res;
+    res.replayVoxelMm = replayVoxelMm;
+    ReplayRig rig;
+    std::string err;
+    if (!buildRig(sb, rig, err)) {
+        res.runMsg = "buildRig: " + err;
+        return res;
+    }
+    nlohmann::json operators = rig.operators;
+    if (!recovery.is_null()) operators["tracking_recovery"] = recovery;
+    auto feed = std::make_unique<FakeLaserFeed>();
+    Scanner::data::SlotRing<Scanner::data::EnhancedFrame> ring(4);
+    auto adapter = std::make_unique<sp::FiveChainAdapter>(
+        sp::FiveChainConfig{}, *rig.obs, nullptr, feed.get(), &operators);
+    adapter->attachCalib(rig.tc.K1, rig.tc.D1, rig.tc.K2, rig.tc.D2,
+                         rig.tc.W, rig.tc.H, rig.tc.laserTable);
+    adapter->attachStereoNominal(rig.tc.R1, rig.tc.R2, rig.tc.P1, rig.tc.P2,
+                                 rig.tc.Q, rig.tc.K1c, rig.tc.K2c,
+                                 rig.tc.D1, rig.tc.D2, rig.tc.Rext, rig.tc.Tcomp);
+    auto sr = adapter->startRealtime(ring, 0);
+    if (!sr.success) {
+        res.runMsg = "startRealtime: " + sr.message;
+        return res;
+    }
+    const int N = std::min(maxFrames, rig.total);
+    const size_t frameBytes = static_cast<size_t>(rig.rawW) * static_cast<size_t>(rig.rawH);
+    for (int i = 0; i < N; ++i) {
+        auto f = std::make_shared<Scanner::data::EnhancedFrame>();
+        f->frameId = static_cast<uint64_t>(i);
+        cv::Mat rawL(rig.rawH, rig.rawW, CV_8UC1,
+                     rig.rawL.data() + frameBytes * static_cast<size_t>(i));
+        cv::Mat rawR(rig.rawH, rig.rawW, CV_8UC1,
+                     rig.rawR.data() + frameBytes * static_cast<size_t>(i));
+        f->grayL = rawL.clone();
+        f->grayR = rawR.clone();
+        f->temperature = 25.0;
+        f->tvKnown = true;
+        f->tvLeftSkew = (i % 2 == 0);
+        f->scanMode = Scanner::ScanMode::MarkerPlusLaser;
+        f->snapshot.R1 = rig.tc.R1; f->snapshot.R2 = rig.tc.R2;
+        f->snapshot.P1 = rig.tc.P1; f->snapshot.P2 = rig.tc.P2;
+        f->snapshot.Q = rig.tc.Q;
+        f->snapshot.stereoTier = 35;
+        f->snapshot.laserTier = 35;
+        ring.write(f);
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(2500));   // 尾帧走完全链
+    adapter->stopRealtime();
+    res.stats = adapter->recoveryStats();
+    {
+        std::lock_guard<std::mutex> lk(feed->mtx);
+        if (!feed->pushes.empty()) res.live = feed->pushes.back().pts;   // 终局全量推送
+    }
+    const auto snap = rig.obs->snapshot();
+    res.obsFrames = snap.obs.size();
+    for (const auto& fo : snap.obs) {
+        const bool has = fo.laserCacheSlot != sp::FrameObs::kNoLaserSlot
+                         && fo.laserCacheSlot < snap.laserFrames.size()
+                         && !snap.laserFrames[fo.laserCacheSlot].empty();
+        if (has) ++res.cachedFrames;
+        if (fo.laserFuse != 0) {
+            ++res.fuseFlagFrames;
+            if (has)
+                res.fuseFlagPts += snap.laserFrames[fo.laserCacheSlot].size() / 3;
+            else
+                ++res.fuseFlagNoLaser;
+        }
+    }
+    // 关闭会话的终局遍：全局优化（优化后位姿）＋激光重放（体素按 02 口径传入）
+    sp::GlobalOptimObject::Config goCfg;
+    goCfg.laserVoxelSizeMm = replayVoxelMm;
+    sp::GlobalOptimObject go(goCfg);
+    sp::PipelineDeps deps;
+    if (!go.configure(deps).success) {
+        res.runMsg = "GlobalOptimObject 装配失败";
+        return res;
+    }
+    sp::CancelToken cancel;
+    const auto r = go.run(*rig.obs, [](int, const std::string&) {}, cancel);
+    const auto& out = go.output();
+    res.runOk = r.success;
+    res.runMsg = r.message;
+    res.gbaMsg = out.gbaMessage;
+    res.replayed = out.laserReplayed;
+    res.replayPts = out.laserXyzFinal.size() / 3;
+    res.replay.reserve(res.replayPts);
+    for (size_t i = 0; i + 2 < out.laserXyzFinal.size(); i += 3)
+        res.replay.emplace_back(out.laserXyzFinal[i], out.laserXyzFinal[i + 1],
+                                out.laserXyzFinal[i + 2]);
+    return res;
+}
+
+// 点云各轴跨度（mm）
+cv::Point3f extentOf(const std::vector<cv::Point3f>& v) {
+    cv::Point3f lo(1e30f, 1e30f, 1e30f), hi(-1e30f, -1e30f, -1e30f);
+    for (const auto& p : v) {
+        lo.x = std::min(lo.x, p.x); lo.y = std::min(lo.y, p.y); lo.z = std::min(lo.z, p.z);
+        hi.x = std::max(hi.x, p.x); hi.y = std::max(hi.y, p.y); hi.z = std::max(hi.z, p.z);
+    }
+    return hi - lo;
+}
+
+} // namespace
+
+// ============================================================================
+// 【261206】重放体素与实时链同源（单一事实源 ScanPipeline::effectiveVoxelSizeMm）
+// 真机实证（12-06 两趟）：界面体素档 0.1mm——实时链按「低于下限→五链默认 0.5」
+// 融合（225 万点），关闭会话的激光重放却按 02 自钳的「低于 0.25 用 0.25」重融合
+// （417 万点）：同趟同数据终版点数虚高近一倍，飞点过滤 0.7s→8.9s。
+// 判据：档位 ≥ 下限按档位；否则落五链默认（FiveChainConfig::voxelSizeMm）。
+// ============================================================================
+TEST(FcReplay, EffectiveVoxelSingleSourceForLiveAndReplay) {
+    namespace sp = Scanner::pipeline;
+    const float def = static_cast<float>(sp::FiveChainConfig{}.voxelSizeMm);   // 五链默认档
+    EXPECT_GT(def, sp::ScanPipeline::kVoxelFloorMm) << "五链默认档应高于下限（否则下限形同虚设）";
+    EXPECT_EQ(sp::ScanPipeline::effectiveVoxelSizeMm(0.1f), def)
+        << "界面档 0.1mm：低于下限→五链默认（真机口径）";
+    EXPECT_EQ(sp::ScanPipeline::effectiveVoxelSizeMm(0.0f), def) << "未设档（0）→五链默认";
+    EXPECT_EQ(sp::ScanPipeline::effectiveVoxelSizeMm(sp::ScanPipeline::kVoxelFloorMm),
+              sp::ScanPipeline::kVoxelFloorMm) << "下限档位本身生效";
+    EXPECT_EQ(sp::ScanPipeline::effectiveVoxelSizeMm(0.3f), 0.3f) << "高于下限：按档位";
+    EXPECT_EQ(sp::ScanPipeline::effectiveVoxelSizeMm(1.0f), 1.0f);
+}
+
+TEST(FcReplay, RecoveryGapFillAndLaserReplay) {
+    if (getenv("JMW_FC_RT") == nullptr)
+        GTEST_SKIP() << "JMW_FC_RT=1 未设";
+    const fs::path sb = locateSandbox();
+    ASSERT_FALSE(sb.empty()) << "沙盒根未定位（JMW_FC_SANDBOX 或 CWD 向上搜索）";
+
+    const RtRecoveryResult off = runRecoveryCase(sb, nlohmann::json(), 200);
+    ASSERT_GT(off.obsFrames, 0u) << off.runMsg;
+    EXPECT_EQ(off.cachedFrames, 0u) << "开关关：激光帧不进缓存（原行为）";
+    EXPECT_EQ(off.stats.gapFillFrames, 0) << "开关关：不补帧";
+    EXPECT_EQ(off.stats.laserCachedFrames, 0) << "开关关：不拷激光重放原料";
+    EXPECT_FALSE(off.replayed) << "开关关：全局优化不做激光重放";
+    EXPECT_EQ(off.replayPts, 0u);
+
+    const nlohmann::json on = {
+        {"relockEveryFrame", true}, {"gapFill", true}, {"gapFillMaxFrames", 45},
+        {"laserReplay", true}, {"fuseFailDump", 0}};
+    const RtRecoveryResult onR = runRecoveryCase(sb, on, 200);
+    ASSERT_GT(onR.obsFrames, 0u) << onR.runMsg;
+    std::cout << "[RecoveryRT] 开关开：观测帧 " << onR.obsFrames << " 带激光缓存 " << onR.cachedFrames
+              << "｜计入重放 " << onR.fuseFlagFrames << " 帧 " << onR.fuseFlagPts << " 点｜补帧 "
+              << onR.stats.gapFillFrames << " 帧 " << onR.stats.gapFillPts << " 点｜断档过长放弃 "
+              << onR.stats.gapDropSegs << " 段｜运动门放弃 "
+              << onR.stats.gapDropMotionSegs << " 段｜激光重放=" << (onR.replayed ? 1 : 0) << " 产出 "
+              << onR.replayPts << " 点（重放体素 " << onR.replayVoxelMm << "mm）｜gba=" << onR.gbaMsg
+              << std::endl;
+    std::cout << "[RecoveryRT] 开关关：观测帧 " << off.obsFrames << " 带激光缓存 " << off.cachedFrames
+              << "｜gba=" << off.gbaMsg << std::endl;
+    EXPECT_GT(onR.cachedFrames, 0u) << "开关开：有激光的帧应进缓存";
+    EXPECT_EQ(onR.stats.laserCachedFrames, static_cast<long long>(onR.cachedFrames))
+        << "执行器拷出帧数应等于观测缓存里带激光的帧数";
+    EXPECT_EQ(onR.fuseFlagNoLaser, 0u) << "计入重放的帧必须有激光数据（补的帧也在内）";
+    EXPECT_LE(onR.stats.gapFillPts, static_cast<long long>(onR.fuseFlagPts))
+        << "补帧点数不应超过计入重放帧的激光点总数";
+    EXPECT_TRUE(onR.replayed) << "开关开：关闭会话的激光重放应执行（gba=" << onR.gbaMsg << "）";
+    EXPECT_GT(onR.replayPts, 0u) << "激光重放应产出点云";
+    EXPECT_TRUE(onR.runOk) << onR.runMsg;
+    // 几何合理性：重放云与实时融合云应是同一片表面（同一批激光点、位姿只差毫米级修正）
+    //——空间范围各轴跨度应在同量级。位姿约定/坐标顺序用错时重放云会散成一团，此处即暴露
+    if (!onR.live.empty() && !onR.replay.empty()) {
+        const cv::Point3f el = extentOf(onR.live), er = extentOf(onR.replay);
+        std::cout << "[RecoveryRT] 跨度 实时云 (" << el.x << "," << el.y << "," << el.z << ")  重放云 ("
+                  << er.x << "," << er.y << "," << er.z << ") mm｜点数 实时 " << onR.live.size()
+                  << " 重放 " << onR.replay.size() << std::endl;
+        for (int a = 0; a < 3; ++a) {
+            const float l = a == 0 ? el.x : a == 1 ? el.y : el.z;
+            const float r = a == 0 ? er.x : a == 1 ? er.y : er.z;
+            if (l > 1.0f) {
+                EXPECT_GT(r, 0.5f * l) << "重放云跨度过小（轴 " << a << "）——像散点/错位";
+                EXPECT_LT(r, 1.5f * l) << "重放云跨度过大（轴 " << a << "）——位姿约定可能用错";
+            }
+        }
+    }
+}
+
+// 【261206】重放体素与实时链同源（端到端）：02 终局遍把界面档经 07 单一事实源换算后
+// 传给重放——同源体素下重放点数应与实时融合云相当；旧口径（02 自钳「低于 0.25 用
+// 0.25」）同数据重放点数明显偏多＝真机「实时 225 万 → 终版 417 万」的离线对应。
+// 需 JMW_FC_RT=1＋沙盒；缺席 SKIP。
+TEST(FcReplay, ReplayVoxelMatchesLiveChain) {
+    if (getenv("JMW_FC_RT") == nullptr)
+        GTEST_SKIP() << "JMW_FC_RT=1 未设";
+    const fs::path sb = locateSandbox();
+    ASSERT_FALSE(sb.empty()) << "沙盒根未定位（JMW_FC_SANDBOX 或 CWD 向上搜索）";
+
+    const nlohmann::json on = {
+        {"relockEveryFrame", true}, {"gapFill", true}, {"gapFillMaxFrames", 45},
+        {"laserReplay", true}, {"fuseFailDump", 0}};
+    // 真机口径：界面档 0.1mm（低于下限）——实时链落五链默认，重放经同一函数换算
+    const float uiVoxel = 0.1f;
+    const float parity = Scanner::pipeline::ScanPipeline::effectiveVoxelSizeMm(uiVoxel);
+    const RtRecoveryResult same = runRecoveryCase(sb, on, 200, parity);
+    ASSERT_TRUE(same.runOk) << same.runMsg;
+    ASSERT_TRUE(same.replayed) << same.gbaMsg;
+    ASSERT_FALSE(same.live.empty()) << "实时链应有终局全量推送";
+    // 对照：旧 02 口径（低于 0.25 用 0.25）
+    const RtRecoveryResult legacy = runRecoveryCase(sb, on, 200, 0.25f);
+    ASSERT_TRUE(legacy.runOk) << legacy.runMsg;
+    ASSERT_TRUE(legacy.replayed) << legacy.gbaMsg;
+    ASSERT_FALSE(legacy.live.empty()) << "对照组实时链应有终局全量推送";
+    // 重放点数／实时融合云点数（同一趟数据的两次独立运行各算各的）
+    const auto ratioOf = [](const RtRecoveryResult& r) {
+        return static_cast<double>(r.replayPts) / static_cast<double>(r.live.size());
+    };
+    std::cout << "[ReplayVoxel] 界面档 " << uiVoxel << "mm｜同源体素 " << parity << "mm：实时 " << same.live.size()
+              << " 点 重放 " << same.replayPts << " 点（比 " << ratioOf(same) << "）｜旧口径 0.25mm：实时 "
+              << legacy.live.size() << " 点 重放 " << legacy.replayPts << " 点（比 " << ratioOf(legacy) << "）"
+              << std::endl;
+    // 判据同一条：重放点数应与实时融合云相当。同源体素须达标；旧口径（02 自钳 0.25）
+    // 须不达标——否则说明本数据的体素敏感度不足以暴露该分叉，用例对照失效
+    EXPECT_GT(ratioOf(same), 0.6) << "同源体素下重放点数不应明显少于实时融合云";
+    EXPECT_LT(ratioOf(same), 1.5) << "同源体素下重放点数不应明显多于实时融合云（口径又分叉）";
+    EXPECT_GT(ratioOf(legacy), 1.5)
+        << "旧口径 0.25mm 的重放点数应明显多于实时融合云（真机「实时 225 万 → 终版 417 万」的离线对应）——"
+           "若此处达标，说明本数据对体素不敏感，对照失效";
 }
 
 // ============================================================================

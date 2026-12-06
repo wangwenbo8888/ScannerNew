@@ -128,6 +128,8 @@ void GlobalBAParams::validate() const {
     if (defaultPriorSigma <= 0.0) throw std::invalid_argument("defaultPriorSigma must be > 0");
     // 261004 加固：0=不限是合法值（离线批量工具），负数是配置错误
     if (maxSolveSecondsPerPhase < 0.0) throw std::invalid_argument("maxSolveSecondsPerPhase must be >= 0 (0 = unlimited)");
+    // 261206：0=不限是合法值，负数是配置错误
+    if (pgoMaxEdges < 0) throw std::invalid_argument("pgoMaxEdges must be >= 0 (0 = unlimited)");
 }
 
 nlohmann::json GlobalBAParams::toJson() const {
@@ -147,7 +149,10 @@ nlohmann::json GlobalBAParams::toJson() const {
         // 261004 加固：时长上限随参数序列化（离线工具读旧 JSON 缺此键=默认 60s，
         // 行为安全）；cancelRequested 是 std::function 不可序列化，天然只在
         // 进程内装配期注入（07 层接 CancelToken），不经 JSON 传递
-        {"maxSolveSecondsPerPhase", maxSolveSecondsPerPhase}
+        {"maxSolveSecondsPerPhase", maxSolveSecondsPerPhase},
+        // 261206 PGO 预优化口径（读旧 JSON 缺键＝09 缺省原口径，行为不变）
+        {"pgoRequireConvergence", pgoRequireConvergence},
+        {"pgoMaxEdges", pgoMaxEdges}
     };
 }
 
@@ -166,6 +171,8 @@ GlobalBAParams GlobalBAParams::fromJson(const nlohmann::json& j) {
     if (j.contains("useSoftPrior")) p.useSoftPrior = j.at("useSoftPrior").get<bool>();
     if (j.contains("defaultPriorSigma")) p.defaultPriorSigma = j.at("defaultPriorSigma").get<double>();
     if (j.contains("maxSolveSecondsPerPhase")) p.maxSolveSecondsPerPhase = j.at("maxSolveSecondsPerPhase").get<double>();
+    if (j.contains("pgoRequireConvergence")) p.pgoRequireConvergence = j.at("pgoRequireConvergence").get<bool>();
+    if (j.contains("pgoMaxEdges")) p.pgoMaxEdges = j.at("pgoMaxEdges").get<int>();
     p.validate();
     return p;
 }
@@ -395,7 +402,22 @@ GlobalBAResult GlobalBundleAdjustmentCPU::Execute(const GlobalBAInput& input) {
         }
 
         bool pgoOk = true;
-        if (!edges.empty()) {
+        pImpl_->stats.pgoEdges = static_cast<long long>(edges.size());
+        // 261206：边数超上限直接跳过预优化——边数是求解前已知量，边越多单次迭代越慢
+        // （真机 3283 帧 39.7 万边：单迭代 ~35s，60s 时限内必不收敛＝白等 107s）。
+        // 跳过后批量优化自初值做起（下方 (4) 重三角化用初值位姿＝与步骤 3 初值等价）
+        const bool pgoTooManyEdges =
+            pImpl_->params.pgoMaxEdges > 0 &&
+            static_cast<long long>(edges.size()) >
+                static_cast<long long>(pImpl_->params.pgoMaxEdges);
+        if (pgoTooManyEdges && !edges.empty()) {
+            pImpl_->stats.pgoSkipped = true;
+            CALIB_LOG_WARN("[{}] PGO: {} edges > pgoMaxEdges={} —— skip pose-graph preopt "
+                          "(cannot converge within the time limit; GBA starts from init poses)",
+                          GlobalBundleAdjustmentCPU::kLogTag, edges.size(),
+                          pImpl_->params.pgoMaxEdges);
+        } else if (!edges.empty()) {
+            pImpl_->stats.pgoRan = true;
             // (2.5) I3 运行时告警: vee 形式只在 |θ|≲~0.3 rad 内可信(见 pose_graph_residuals.h)。
             //   求解前用各边的初始位姿算旋转残差模(未加权, 单位 rad), 取最大值。
             //   超 0.3 rad 说明该闭环初始旋转漂移过大, vee 近似可能失真, PGO 会欠矫正。
@@ -460,17 +482,34 @@ GlobalBAResult GlobalBundleAdjustmentCPU::Execute(const GlobalBAInput& input) {
             ceres::Solve(opt, &pgoProblem, &sum);
             const bool hardFail = (sum.termination_type == ceres::FAILURE ||
                                    sum.termination_type == ceres::USER_FAILURE);
+            // 261206：未收敛（超时/迭代上限）＝参数块停在中途，位姿图只「弯」了一部分
+            // ——半成品位姿不是预优化想要的「闭环已平滑」的结果（真机趟 3：39.7 万边 3 次
+            // 迭代即超时）。pgoRequireConvergence 时同样回退预优化初值
+            const bool nonConv = (sum.termination_type == ceres::NO_CONVERGENCE);
+            pImpl_->stats.pgoIterations = static_cast<int>(sum.iterations.size());
+            pImpl_->stats.pgoConverged = (sum.termination_type == ceres::CONVERGENCE ||
+                                          sum.termination_type == ceres::USER_SUCCESS);
             CALIB_LOG_INFO("[{}] PGO: {} edges, {} iters, term={}, cost {:.6e}->{:.6e}",
                          GlobalBundleAdjustmentCPU::kLogTag, edges.size(),
                          static_cast<int>(sum.iterations.size()),
                          ceres::TerminationTypeToString(sum.termination_type),
                          sum.initial_cost, sum.final_cost);
 
-            if (hardFail) {
+            if (hardFail || (nonConv && pImpl_->params.pgoRequireConvergence)) {
                 // 回退: 还原初值位姿, 后续按"无 PGO"路径进 GBA
-                CALIB_LOG_WARN("[{}] PGO hard-failed (term={}); revert to pre-PGO init poses",
-                             GlobalBundleAdjustmentCPU::kLogTag,
-                             ceres::TerminationTypeToString(sum.termination_type));
+                pImpl_->stats.pgoReverted = true;
+                if (hardFail) {
+                    CALIB_LOG_WARN("[{}] PGO hard-failed (term={}); revert to pre-PGO init poses",
+                                 GlobalBundleAdjustmentCPU::kLogTag,
+                                 ceres::TerminationTypeToString(sum.termination_type));
+                } else {
+                    CALIB_LOG_WARN("[{}] PGO did not converge (term={}, {} iters) within the time "
+                                  "limit; half-optimized poses discarded, revert to pre-PGO init "
+                                  "poses (pgoRequireConvergence)",
+                                  GlobalBundleAdjustmentCPU::kLogTag,
+                                  ceres::TerminationTypeToString(sum.termination_type),
+                                  static_cast<int>(sum.iterations.size()));
+                }
                 q = qSnap;
                 tt = ttSnap;
                 pgoOk = false;

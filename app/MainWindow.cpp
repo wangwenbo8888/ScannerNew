@@ -256,6 +256,15 @@ MainWindow::MainWindow(AppContext* appCtx, QWidget *parent) : QMainWindow(parent
             const QString text = QString::fromStdString(msg);
             QMetaObject::invokeMethod(this, [this, text]() { showScanHint(text); }, Qt::QueuedConnection);
         });
+        // 261206 续采＝此前的删除定案（人工报「删除后继续扫描、扫描仪没动，那一部分的点扫描
+        // 不出来了」→ 07 在 M 启采时把已删点从融合算子里真正移除，重扫才能长出新点）：定案过
+        // 的删除不再可撤销——回调可能在事件总线线程，queued 切 UI
+        m_appCtx->setOnScanResumed([this](bool deletionsSealed) {
+            QMetaObject::invokeMethod(this, [this, deletionsSealed]() {
+                                           sealEditsAfterResume(deletionsSealed);
+                                       },
+                                      Qt::QueuedConnection);
+        });
         // 261017 后处理完成 → 「三角面 001」计数刷新（用户口径：点云三角化在后
         // 处理——计数随 STL 产物刷新，导入网格仅外部来源）。回调在 postThread_
         // 后台线程 → queued 切 UI
@@ -601,6 +610,9 @@ MainWindow::MainWindow(AppContext* appCtx, QWidget *parent) : QMainWindow(parent
                             // 此处清显示面：3D 场景（含标志点节点）＋左侧标志点会话节点。
                             // 点云 001 标签由 cloudTimer 按 06 仓库计数自动归零
                             if (m_3dView) m_3dView->clearScene();
+                            // 261206 重置＝全部数据丢弃：圈选补删的隐藏点批次与全量点缓存同清
+                            m_lassoHiddenBatches.clear();
+                            m_lassoFullCloud.clear();
                             if (m_markerRootItem) {
                                 while (m_markerRootItem->childCount() > 0)
                                     m_markerRootItem->removeChild(m_markerRootItem->child(0));
@@ -1330,19 +1342,82 @@ void MainWindow::showScanHint(const QString& text) {
 // ——仓库移除这些位置附近的点并记住它们（之后全量/增量推送自动滤除；撤销可放回）。
 // 调用时机：圈选删除确认后（lassoCompleted）、Ctrl+Z 撤销后、关闭会话前（兜底）。
 // ============================================================================
+// 261206 当前有效的「激光已删位置」全集（人工选 A——圈选按区域补删未上屏点）：
+// 三维视图撤销历史里的激光已删位置 ∪ 圈选补删的隐藏点批次。批次按动作号登记，
+// 先按视图撤销账本收敛：动作已撤销（Ctrl+Z）或账本已清空（关闭会话）的批次整批作废
+// ——隐藏点随同一次圈选的显示点一起恢复。仓库同步（syncEditExclusions）与终局遍的
+// 排除集（02 setLaserEditExclusions）都用这个全集，缺一半都会让被删的点回来。
+std::vector<cv::Point3f> MainWindow::editDeletedPositionsUnion() {
+    namespace lr = Scanner::app::lasso_region;
+    std::vector<float> viewFlat;
+    if (m_3dView) {
+        lr::pruneBatches(m_lassoHiddenBatches, m_3dView->aliveDeleteActions());
+        const auto pos = m_3dView->laserDeletedPositions();
+        viewFlat.reserve(pos.size() * 3);
+        for (const auto& p : pos) {
+            viewFlat.push_back(p.x());
+            viewFlat.push_back(p.y());
+            viewFlat.push_back(p.z());
+        }
+    } else {
+        lr::pruneBatches(m_lassoHiddenBatches, {});
+    }
+    const auto merged = lr::unionDeletedPositions(viewFlat, m_lassoHiddenBatches);
+    std::vector<cv::Point3f> out;
+    out.reserve(merged.size() / 3);
+    for (size_t i = 0; i + 2 < merged.size(); i += 3)
+        out.emplace_back(merged[i], merged[i + 1], merged[i + 2]);
+    return out;
+}
+
+// ============================================================================
+// 261206 续采＝此前的删除定案（UI 线程）。人工报「删除后继续扫描、扫描仪没动，那一部分
+// 的点扫描不出来了」：圈选删除只删了视图与仓库里的点，融合算子里的体素还在，重扫被当作
+// 重复点——现 07 在 M 启采时把已删点从融合算子里真正移除（重扫才能长出新点），仓库同时
+// 忘掉已删位置。已删点既然不在融合算子里，撤销也无处可恢复：三维视图的撤销历史与隐藏点
+// 批次随之出账（定案过的删除不再可撤销）；再把当前有效的全集（已空或只剩续采后新删的）
+// 同步一次仓库与实时链——防定案与本次排队之间有撤销/删除插进来带着旧全集。
+// deletionsSealed=false（07 侧链未排空／下载／移除失败，删除还挂着没定案）：撤销历史与
+// 仓库记忆必须原样留着——关闭会话时才有人把这些点交给终版排除，否则被删的点会回来
+// ============================================================================
+void MainWindow::sealEditsAfterResume(bool deletionsSealed) {
+    if (!m_3dView) return;
+    const auto current = editDeletedPositionsUnion();
+    if (current.empty()) return;                           // 没有待定案的删除：无事可做
+    if (!deletionsSealed) {
+        JMW_LOG_WARN("app-MainWindow",
+            "[编辑定案] 续采时 {} 个已删位置未能定案（07 侧链未排空/下载/移除失败）——保留撤销历史与"
+            "仓库记忆；关闭会话时按原口径（对全部帧）排除；下次「暂停→续采」再定案",
+            current.size());
+        return;
+    }
+    JMW_LOG_INFO("app-MainWindow",
+        "[编辑定案] 续采——此前的 {} 个已删位置定案（不可撤销）：三维视图撤销历史与隐藏点批次出账",
+        current.size());
+    m_3dView->forgetDeleteHistory();
+    m_lassoHiddenBatches.clear();
+    m_lassoFullCloud.clear();
+    syncEditDeletionsToWarehouse("续采定案");
+}
+
+// ============================================================================
 void MainWindow::syncEditDeletionsToWarehouse(const char* cause) {
     auto* pcb = m_appCtx ? m_appCtx->pointCloudBuffer() : nullptr;
     if (!m_3dView || !pcb) return;
-    const auto pos = m_3dView->laserDeletedPositions();
-    std::vector<cv::Point3f> cvPos;
-    cvPos.reserve(pos.size());
-    for (const auto& p : pos) cvPos.emplace_back(p.x(), p.y(), p.z());
+    const size_t shownCnt = m_3dView->laserDeletedPositions().size();
+    // 261206：含圈内未上屏的补删批次（显示减负隐藏的点）
+    const auto cvPos = editDeletedPositionsUnion();
+    const size_t hiddenCnt = cvPos.size() > shownCnt ? cvPos.size() - shownCnt : 0;
     const size_t removed = pcb->syncEditExclusions(cvPos, 0.5f);   // 容差同 02 终版云剔除口径
+    // 261206 同一全集同步给实时链：融合算子里的点云不随圈选删除而变——M 停采（链保活）
+    // 后 M 启采续跑期间的推送会把已删点重新画出来；实时推送按已删位置过滤（同容差）
+    if (auto* swLive = m_appCtx ? m_appCtx->scanWorkflow() : nullptr)
+        swLive->setLiveLaserEditExclusions(cvPos, 0.5f);
     if (removed > 0)
         JMW_LOG_WARN("app-MainWindow",
-            "[编辑真删] 来源={}：三维视图已删激光位置 {} 个 → 仓库本次真删 {} 点（仓库余 {} 点）"
-            "——导出口径与显示一致",
-            cause, cvPos.size(), removed, pcb->getTotalPointCount());
+            "[编辑真删] 来源={}：三维视图已删激光位置 {} 个（另含圈内未上屏补删 {} 个）→ "
+            "仓库本次真删 {} 点（仓库余 {} 点）——导出口径与显示一致",
+            cause, shownCnt, hiddenCnt, removed, pcb->getTotalPointCount());
     // 点云计数刷新（仓库计数为准——261205 起显示级删除即改仓库）
     if (m_cloudItem001)
         m_cloudItem001->setText(0, QStringLiteral("点云数据 001 (%1)")
@@ -3087,17 +3162,22 @@ QWidget *MainWindow::createToolBar()
                     //（幂等）——保证关闭会话/全局优化前仓库口径＝显示口径
                     syncEditDeletionsToWarehouse("关闭会话");
                     // 261018 终版云排除集同步（GBA 重放不知道删除——按位置在终版
-                    // 入仓前剔除；撤销账本驱动，每次物理化时刷新当前有效集）
+                    // 入仓前剔除；撤销账本驱动，每次物理化时刷新当前有效集）。
+                    // 261206：取「视图已删 ∪ 圈内未上屏补删」全集——隐藏的噪点同样
+                    // 不得在重放终版里回来
                     if (auto* swEx = m_appCtx ? m_appCtx->scanWorkflow() : nullptr) {
-                        const auto pos = m_3dView->laserDeletedPositions();
-                        std::vector<cv::Point3f> cvPos;
-                        cvPos.reserve(pos.size());
-                        for (const auto& p : pos) cvPos.emplace_back(p.x(), p.y(), p.z());
+                        std::vector<cv::Point3f> cvPos = editDeletedPositionsUnion();
+                        JMW_LOG_WARN("app-MainWindow",
+                            "[编辑物理化] 终局遍激光排除集 {} 个位置（视图已删 {}／圈内未上屏补删）",
+                            cvPos.size(), m_3dView->laserDeletedPositions().size());
                         swEx->setLaserEditExclusions(std::move(cvPos));
                     }
                     // 261205 关闭会话＝激光删除定案：已删位置已在仓库真删（上面 sync），清三维
                     // 视图的撤销历史与待物理化下标——旧下标带进新会话会按编号误隐藏新会话的点
                     m_3dView->forgetDeleteHistory();
+                    // 261206 隐藏点批次随之出账（已在上面的同步与排除集里生效）
+                    m_lassoHiddenBatches.clear();
+                    m_lassoFullCloud.clear();
                     const auto pending = m_3dView->pendingMarkerDeleteIndices();
                     if (!pending.empty()) {
                         auto* sw = m_appCtx ? m_appCtx->scanWorkflow() : nullptr;
@@ -4210,6 +4290,38 @@ QWidget *MainWindow::createBottomToolBar()
         });
     }
 
+    // 261206 圈选按区域补删未上屏点（人工选 A）：显示减负把超过 displayMaxPoints 的点隔一
+    // 隐藏（真机趟 3：融合云 161.7 万只显示一半），圈选只能删到上屏的；关闭会话后视图从
+    // 仓库全额重载，被藏起来的点冒出＝「删除的点又回来」。视图在圈选确认时按同一投影/
+    // 多边形把圈内全量点（含未上屏）判出来通知这里，按动作号成批登记，随
+    // syncEditDeletionsToWarehouse 一起交仓库真删；撤销时同批恢复（editDeletedPositionsUnion）
+    if (m_3dView)
+    {
+        m_3dView->setLassoFullCloudProvider([this]() -> const std::vector<float>* {
+            m_lassoFullCloud.clear();
+            auto* pcb = m_appCtx ? m_appCtx->pointCloudBuffer() : nullptr;
+            if (!pcb) return nullptr;
+            uint64_t version = 0;
+            std::vector<cv::Point3f> pts;
+            std::vector<cv::Vec3b> cols;
+            if (!pcb->getSnapshot(version, pts, cols).success || pts.empty()) return nullptr;
+            m_lassoFullCloud.resize(pts.size() * 3);
+            for (size_t i = 0; i < pts.size(); ++i) {
+                m_lassoFullCloud[3 * i] = pts[i].x;
+                m_lassoFullCloud[3 * i + 1] = pts[i].y;
+                m_lassoFullCloud[3 * i + 2] = pts[i].z;
+            }
+            return &m_lassoFullCloud;
+        });
+        m_3dView->setLassoRegionSink([this](uint64_t actionSeq, const std::vector<uint32_t>& idx) {
+            namespace lr = Scanner::app::lasso_region;
+            lr::registerBatch(m_lassoHiddenBatches, actionSeq, m_lassoFullCloud, idx);
+            JMW_LOG_WARN("app-MainWindow",
+                "[删除补删] 本次圈选圈内全量点 {} 个（含显示减负未上屏的）已登记，动作号 {}"
+                "——随本次删除一并同步进仓库真删", idx.size(), actionSeq);
+        });
+    }
+
     // 删除（索引 11）— lasso-to-delete mode
     if (m_selectionButtons.size() > 11)
     {
@@ -4450,6 +4562,36 @@ void MainWindow::startInfoTimer()
         // 261017 方块点减负：显示几何每点 4 顶点（真四边形），仓库全量（真机
         // 2500 万级）×4 会爆内存/VBO——抽样到 ≤200 万显示（计数/导出仍全量真值）
         constexpr size_t kDispMaxCloud = 2000000;
+        // 261206 会话终版带视线法线（人工「带上法线」——关闭会话后激光点的光照不再消失）：
+        // 仓库会话层全量对齐着法线时，改走扫描中同一条显示路径（方块点＋头灯着色
+        // loadLaserPoints），不再走不带着色的快照路径；抽稀与法线同一套下标
+        {
+            std::vector<float> sessionNrm;
+            if (pcb->snapshotSessionNormals(sessionNrm) &&
+                sessionNrm.size() == points.size() * 3) {
+                const size_t stride = points.size() > kDispMaxCloud
+                                          ? (points.size() + kDispMaxCloud - 1) / kDispMaxCloud : 1;
+                std::vector<osg::Vec3> laser;
+                std::vector<osg::Vec3> laserN;
+                laser.reserve((points.size() + stride - 1) / stride);
+                laserN.reserve(laser.capacity());
+                for (size_t i = 0; i < points.size(); i += stride) {
+                    laser.emplace_back(points[i].x, points[i].y, points[i].z);
+                    laserN.emplace_back(sessionNrm[3 * i], sessionNrm[3 * i + 1],
+                                        sessionNrm[3 * i + 2]);
+                }
+                if (auto* dmV = m_appCtx ? m_appCtx->deviceManager() : nullptr)
+                    m_3dView->setLaserPointWorldSize(
+                        static_cast<float>(dmV->voxelLadderValue()));
+                m_3dView->loadLaserPoints(laser, &laserN);
+                m_laserDispPts = laser.size();
+                JMW_LOG_INFO("app-MainWindow",
+                    "[cloudTimer] 3D 重载 {} 点（仓库计数 {}；带视线法线·头灯着色）",
+                    laser.size(), curCount);
+                lastCount = curCount;
+                return;
+            }
+        }
         if (points.size() > kDispMaxCloud) {
             const size_t stride = (points.size() + kDispMaxCloud - 1) / kDispMaxCloud;
             std::vector<cv::Point3f> sampled;

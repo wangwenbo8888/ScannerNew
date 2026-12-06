@@ -237,6 +237,32 @@ TEST(CloudWarehouse, EditExclusionUndoRestoresPoints) {
     EXPECT_TRUE(hasPoint(snapshotPoints(buf), kB));
 }
 
+// —— 9b. 261206 删除定案（续采时调用——人工报「删除后继续扫描、扫描仪没动，那一部分的
+//     点扫描不出来了」）：已删点此时已从实时融合算子里真正移除，仓库忘掉已删位置记忆与
+//     暂存点且不放回；此后重扫到同一位置的点可正常入仓（全量/增量都一样）；定案后再
+//     同步空集（撤销语义）不得把已删点放回 ——
+TEST(CloudWarehouse, CommitEditExclusionsForgetsWithoutRestore) {
+    PointCloudBuffer buf;
+    buf.pushSessionCloud(xyzOf({kA, kB, kC}));
+    ASSERT_EQ(buf.syncEditExclusions({kB}, kTol), 1u);
+    ASSERT_EQ(buf.getTotalPointCount(), 2);
+    buf.commitEditExclusions();
+    buf.pushSessionCloud(xyzOf({kA, kB, kC, kD}));      // 重扫后的全量推送（kB 位置是新点）
+    EXPECT_EQ(buf.getTotalPointCount(), 4) << "定案后同一位置的点可正常入仓";
+    EXPECT_TRUE(hasPoint(snapshotPoints(buf), kB));
+    buf.appendSessionCloud(xyzOf({kE}));                 // 增量推送
+    EXPECT_EQ(buf.getTotalPointCount(), 5);
+    EXPECT_EQ(buf.syncEditExclusions({}, kTol), 0u) << "定案后同步空集：无点可放回";
+    EXPECT_EQ(buf.getTotalPointCount(), 5);
+    // 暂存点同样出账：再删 kD → 定案 → 同步空集不回来
+    EXPECT_EQ(buf.syncEditExclusions({kD}, kTol), 1u);
+    ASSERT_EQ(buf.getTotalPointCount(), 4);
+    buf.commitEditExclusions();
+    EXPECT_EQ(buf.syncEditExclusions({}, kTol), 0u);
+    EXPECT_EQ(buf.getTotalPointCount(), 4) << "定案过的删除不再可撤销";
+    EXPECT_FALSE(hasPoint(snapshotPoints(buf), kD));
+}
+
 // —— 10. 部分撤销：只放回不再被删的，仍在集合里的继续排除 ——
 TEST(CloudWarehouse, EditExclusionPartialUndoRestoresOnlyReleased) {
     PointCloudBuffer buf;

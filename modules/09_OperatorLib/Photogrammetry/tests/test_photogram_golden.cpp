@@ -1,5 +1,6 @@
 // test_photogram_golden.cpp — 摄影测量精度门（设计文档 docs/plans/2026-11-22-摄影测量功能-design.md §二）
 // G1: 检测输出与沙盘认证 CSV 逐字节一致（190 张全量）
+// 261206: 190 张检测全用例共用一次（detectOnce）——此前 4 处各检测一遍（每遍 37~54s）
 //
 // 认证产物：D:\photogrammet\g\_coded_v2\（summary.json: bit_order=msb，
 //   totals images=190 / detected=149264 / coded=2770 / overexposed=0 / errors=0）
@@ -90,6 +91,29 @@ std::string describeDiff(const std::string& img, const std::string& mine, const 
 
 }  // namespace
 
+// ---------------------------------------------------------------------------
+// 全用例共用的一次 190 张检测（261206）。此前 G1／重建门／G2／稠密 4 处各自整目录
+// 检测一遍（每遍 37~54s，结果逐位相同）——全量回归白花约 3 分钟。
+// rows 一并产出：photogramDetectDirectory 的 rowsOut 只在同一循环内追加写出，不影响
+// coded/uncoded/summary，故带 rows 的这一次与原先各处（带／不带 rows）的结果相同。
+// 惰性求取：各用例先过自己的数据门再来取——数据缺席仍是各自的 SKIP/FAIL 语义。
+struct SharedDetect {
+    std::vector<calib::ImageObservation> coded, uncoded;
+    std::vector<calib::DetectRow> rows;
+    calib::DetectSummary sum;
+};
+
+const SharedDetect& detectOnce() {
+    static const SharedDetect d = [] {
+        SharedDetect r;
+        calib::DetectParams p;
+        r.sum = calib::photogramDetectDirectory(kPhotosDir, p, r.coded, r.uncoded, &r.rows);
+        EXPECT_EQ(r.sum.nCoded, kCertCoded) << "检测 totals 与认证不符（数据/参数漂移）";
+        return r;
+    }();
+    return d;
+}
+
 TEST(DetectionGolden, Full190ByteIdentical) {
     // 1) 数据就位三态门（I-1 修复：部分在场禁 SKIP 静默跳绿）：
     //    -1＝目录在场但列举失败→响亮 FAIL；0＝该侧整体缺席；0<n<190＝部分在场
@@ -134,10 +158,13 @@ TEST(DetectionGolden, Full190ByteIdentical) {
     }
 
     // 2) 全量检测（行序＝detect 输出序，按图分组；图序＝文件名排序）
-    std::vector<calib::ImageObservation> coded, uncoded;
-    std::vector<calib::DetectRow> rows;
-    calib::DetectSummary sum;
-    ASSERT_NO_THROW(sum = calib::photogramDetectDirectory(kPhotosDir, p, coded, uncoded, &rows));
+    // 取全用例共用的那一次检测（detectOnce，261206）——检测调用与改动前 G1 自己那次
+    // 完全相同（默认参数＋带 rows），逐字节比对口径不变
+    const SharedDetect* det = nullptr;
+    ASSERT_NO_THROW(det = &detectOnce());
+    const calib::DetectSummary& sum = det->sum;
+    const std::vector<calib::ImageObservation>& coded = det->coded;
+    const std::vector<calib::DetectRow>& rows = det->rows;
 
     // 3) 认证 totals 门
     EXPECT_EQ(sum.nImages, kCertImages);
@@ -208,16 +235,10 @@ void requirePhotosForReconstruct() {
     ASSERT_EQ(nPng, 190) << "数据集被改动：photos=" << nPng << "/190";
 }
 
-// 190 张检测只在首个重建门用例跑一次（约 37s；三用例共用）
+// 190 张检测：全用例共用一次（detectOnce）——261206 前此处单独检测一遍（与 G1／G2／
+// 稠密共 4 遍）；编码点数与认证不符的检查在 detectOnce 内
 const std::vector<calib::ImageObservation>& detectCodedOnce() {
-    static const std::vector<calib::ImageObservation> coded = [] {
-        calib::DetectParams p;
-        std::vector<calib::ImageObservation> c, u;
-        calib::DetectSummary s = calib::photogramDetectDirectory(kPhotosDir, p, c, u, nullptr);
-        EXPECT_EQ(s.nCoded, kCertCoded) << "检测 totals 与认证不符（数据/参数漂移）";
-        return c;
-    }();
-    return coded;
+    return detectOnce().coded;   // 全用例共用的一次检测（见 detectOnce；261206 前此处单独检测）
 }
 
 // 结果点场内按 pointId 取两点欧氏距离（mm）
@@ -389,9 +410,7 @@ TEST(ReconstructSynthetic, RecoversKnownScene) {
 TEST(ReportGolden, G2_GridStat_CodedPipeline) {
     const std::string photosDir = kDataRoot + "/photos";
     if (countRegularByExt(photosDir, ".png") != 190) GTEST_SKIP() << "数据未整备";
-    calib::DetectParams dp;
-    std::vector<calib::ImageObservation> coded, uncoded;
-    photogramDetectDirectory(photosDir, dp, coded, uncoded);
+    const std::vector<calib::ImageObservation>& coded = detectOnce().coded;   // 共用检测（261206）
     const std::vector<calib::ScaleBarCfg> bars = {{139, 45, 318.0}, {175, 152, 265.0}};
     calib::PhotogramResult r = photogramReconstruct(coded, bars);
     ASSERT_TRUE(r.converged);
@@ -423,16 +442,11 @@ TEST(ReportGolden, G2_GridStat_CodedPipeline) {
 TEST(DenseGolden, G2G3G4_DensePipeline) {
     const std::string photosDir = kDataRoot + "/photos";
     if (countRegularByExt(photosDir, ".png") != 190) GTEST_SKIP() << "数据未整备";
-    // 检测一次（编码+未编码共用）
-    calib::DetectParams dp;
-    std::vector<calib::ImageObservation> coded, uncoded;
-    calib::DetectSummary s;
-    {
-        // 复用 detectCodedOnce 的缓存不适合（需要 uncoded）——直接调（约 37s）
-        s = calib::photogramDetectDirectory(photosDir, dp, coded, uncoded, nullptr);
-        ASSERT_EQ(s.nImages, 190);
-    }
-    calib::PhotogramResult r = calib::photogramReconstructDense(coded, uncoded, kCertBars);
+    // 检测：取全用例共用的那一次（编码＋未编码＋rows 一次产出，见 detectOnce；261206
+    // 前此处单独检测一遍，与 G1／重建门／G2 共 4 遍）
+    const SharedDetect& det = detectOnce();
+    ASSERT_EQ(det.sum.nImages, 190);
+    calib::PhotogramResult r = calib::photogramReconstructDense(det.coded, det.uncoded, kCertBars);
     ASSERT_TRUE(r.converged) << "稠密重建未收敛";
     // B 口径门（261126 标定，5 次独立运行 p90——见 gate_calibration.md；
     // 原单抽签门 0.35/0.03 在分布乐观端，已被 B 口径替代）

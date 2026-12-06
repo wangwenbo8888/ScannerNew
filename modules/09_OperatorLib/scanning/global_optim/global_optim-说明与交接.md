@@ -26,6 +26,7 @@
 
 ## 4. 日志
 
+- 261206｜PGO 预优化口径（真机趟 3：3283 帧、39.7 万边，60s 时限内 3 次迭代 NO_CONVERGENCE——半成品位姿被当作批量优化起点，白等 70s；人工「修改优化」；未提交）：`GlobalBAParams` 新增 `pgoRequireConvergence`（缺省 false＝原口径；true＝未收敛也回退预优化初值，与 FAILURE/USER_FAILURE 同路）与 `pgoMaxEdges`（缺省 0＝不限；>0＝边数超限直接跳过 PGO，批量优化自初值做起）；`GlobalBAStats` 新增 `pgoRan／pgoConverged／pgoReverted／pgoSkipped／pgoIterations／pgoEdges`；toJson/fromJson/validate 同步。09 缺省保持原口径（离线批量工具 unlimited 时限下无差别），生产线由 07 Config 置 true／10 万。公共头改动＝契约指纹变，exe/DLL 已成套重编｜验证：新用例 `PgoTimeLimitedRevertsWhenConvergenceRequired`（时限极小→未收敛：旧口径采用、新口径回退）、`PgoSkippedWhenEdgesExceedLimit`；09 GBA 12/12；全量 ctest 123/123｜另报告：真机该趟批量优化原始解里 28% 的帧跑偏（弱观测帧约束不足，minPointsPerFrame=2——261103 为保晚生 id 的真点从 3 降下来），与 PGO 无关，现由 07 位姿修正多项式建模剔除｜人工触发·AI 实施｜规范 §2.3
 - 261102｜现状改目标达成对照制｜规范 §2.3
 - 261102｜转四段新制：目标待人定稿；问题段自下一步+全局挂账迁入（均〔待定〕）｜规范 §2.3
 - 261102｜现状段按存量参考卡颗粒度扩充（源：docs/存量档案/算子说明文档＋代码实测校准）｜—｜—

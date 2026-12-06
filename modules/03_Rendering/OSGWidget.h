@@ -180,6 +180,24 @@ public:
     void setLassoTargets(int mask) { m_lassoTargets = mask; }
     int lassoTargets() const { return m_lassoTargets; }
 
+    // —— 261206 圈选按区域补删未上屏点（人工选 A）——
+    // 显示减负会把超过 displayMaxPoints 的点隔一隐藏（真机趟 3：融合云 161.7 万只显示
+    // 一半），圈选删除只能命中上了屏的点；关闭会话后视图全额重载，被藏起来的点冒出＝
+    //「删除的点又回来」。圈选确认时视图把圈内的全量点（含未上屏）按同一投影/多边形
+    //（「只删表面一层」时同做深度过滤）求出并通知 app，真删由 app 令仓库执行——视图
+    // 只做几何判定与通知，不发起流程控制。撤销：动作号与撤销账本条目同一 actionId。
+    /// 全量点提供者：圈选删除确认时由视图调用；返回仓库全量点（交错 xyz，世界系 mm）
+    /// 的指针（app 持有、本次圈选期间有效），nullptr＝本次不补删
+    using LassoFullCloudProvider = std::function<const std::vector<float>*()>;
+    /// 补删通知：actionSeq＝本次圈选删除的动作号；cloudIndices＝圈内全量点在提供者
+    /// 所指数组里的下标（已按深度模式过滤）
+    using LassoRegionSink =
+        std::function<void(uint64_t actionSeq, const std::vector<uint32_t>& cloudIndices)>;
+    void setLassoFullCloudProvider(LassoFullCloudProvider p) { m_lassoFullCloudProvider = std::move(p); }
+    void setLassoRegionSink(LassoRegionSink s) { m_lassoRegionSink = std::move(s); }
+    /// 撤销账本里仍在的全部删除动作号（升序去重）——app 据此作废已撤销的隐藏点批次
+    std::vector<uint64_t> aliveDeleteActions() const;
+
     // 圈选深度模式（D3 栏2：贯穿=圈中即选；只取表面=仅视图向最近层
     // minDepth＋容差带内的点——遮挡跨几何生效）；容差单位 mm
     void setLassoFirstLayer(bool on) { m_lassoFirstLayer = on; }
@@ -313,6 +331,8 @@ private:
     QPointF m_lastLassoWidgetPos;                      // 手绘去抖：最近落点屏幕坐标（260920）
     bool m_hasLassoWidgetPos = false;
     int m_lassoTargets = LassoMarkers | LassoClouds;   // 对象类型过滤（setLassoTargets）
+    LassoFullCloudProvider m_lassoFullCloudProvider;    // 261206 圈选按区域补删：全量点提供者（可空＝不补删）
+    LassoRegionSink m_lassoRegionSink;                  // 261206 圈选按区域补删：通知出口（可空）
     bool m_lassoFirstLayer = false;                    // 深度模式（栏2：只取表面）
     double m_lassoFirstLayerTolMm = 1.0;               // 表面层厚度（mm——2026-09-05 裁定：统一 1mm；SelectionService 同款默认）
     osg::ref_ptr<osg::Camera> m_lassoCamera;

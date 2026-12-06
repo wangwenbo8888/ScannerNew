@@ -2618,6 +2618,11 @@ void FiveChainExecutor::epairAggProbe_(std::chrono::steady_clock::time_point now
 
 void FiveChainExecutor::fuseLoop() {
     jmw::census::setStage("fuse");
+    // 261206 定位断档的恢复与补帧配置（config tracking_recovery；缺省全关＝原行为）
+    recovery_ = Scanner::pipeline::fc::fcTrackingRecoveryOf(h_.cfg_.operators);
+    gapBuf_.setMaxFrames(recovery_.gapFill ? recovery_.gapFillMaxFrames : 0);
+    lastRegValid_ = false;
+    lastRegIdx_ = -1;
     // 261103 FC-EPAIR 探针缓冲初始化（配对闸槽数）
     if (epTc_.empty()) {
         epTc_.resize(static_cast<size_t>(pendCap_));
@@ -2742,6 +2747,49 @@ void FiveChainExecutor::fuseLoop() {
                                  j->idx);
                 }
             }
+            // —— 261206 激光重放原料＋断档补帧（config tracking_recovery；全缺省关＝原行为）——
+            const float* eb = (j->eSlot >= 0 && j->eCount > 0)
+                                  ? eBlocks_[static_cast<size_t>(j->eSlot)] : nullptr;
+            const bool regOk = h_.cfg_.fivechain.holdSkip == 0
+                               && (rs == "first" || rs == "flow" || rs == "fuse");
+            if (eb != nullptr && recovery_.laserReplay) {
+                // CycleProductsCompat::laserXyzHost 原设计「fuseLoop 在 E 块释放前拷出」——五链
+                // 此前漏接（恒空 → 关闭会话的激光重放恒不产出）。本线程写、chF_ push 之后
+                // collector 才读（通道定序，无竞争）；collector 侧 obs_.push 照旧消费
+                j->prod.laserXyzHost.assign(eb, eb + 3ull * static_cast<unsigned long long>(j->eCount));
+                laserCachedFrames_.fetch_add(1, std::memory_order_relaxed);
+            }
+            if (recovery_.gapFill) {
+                const auto fid = j->prod.metaValid ? j->prod.metaFrameId
+                                                   : static_cast<uint64_t>(j->idx);
+                if (regOk) {
+                    // 跟踪恢复：缓存里的断档帧按插值位姿补融合，然后本帧照常融合
+                    if (!gapBuf_.broken() && !gapBuf_.frames().empty()) {
+                        if (lastRegValid_) {
+                            fillGapFrames_(j->prod, j->idx);
+                        } else {
+                            gapDropSegs_.fetch_add(1, std::memory_order_relaxed);   // 没有插值起点
+                        }
+                    }
+                    gapBuf_.reset();
+                    lastRegR_ = cv::Matx33d(j->prod.R);
+                    lastRegT_ = cv::Vec3d(j->prod.T[0], j->prod.T[1], j->prod.T[2]);
+                    lastRegIdx_ = j->idx;
+                    lastRegValid_ = true;
+                } else if (eb != nullptr) {
+                    // 断档帧（位姿过期不融合）：有激光点就先进缓存，等跟踪恢复后补。
+                    // 断档长短按距上一次配准成功的帧数判（真机实证：隔 179 帧的断档里只有 2 帧
+                    // 有激光点，按缓存条数算会被当成短断档）
+                    const bool wasBroken = gapBuf_.broken();
+                    if (!wasBroken && !gapBuf_.add(fid, j->idx, eb, j->eCount, lastRegIdx_)) {
+                        gapDropSegs_.fetch_add(1, std::memory_order_relaxed);
+                        JMW_LOG_INFO("07-FiveChain",
+                            "[FC-GAPFILL] 断档超过 {} 帧——本段不补（这段时间的运动未知，"
+                            "插值位姿不可信）：丢弃已缓存并停止缓存，直到跟踪恢复",
+                            recovery_.gapFillMaxFrames);
+                    }
+                }
+            }
             // 【P5】holdSkip 演练：全部帧按 hold 处理（零上传弃 E 路径验证）
             const bool fused = h_.cfg_.fivechain.holdSkip == 0
                                && (rs == "first" || rs == "flow" || rs == "fuse")
@@ -2754,7 +2802,7 @@ void FiveChainExecutor::fuseLoop() {
                 if (fusePending_) {
                     const long long tfp0 = steadyNs();   // 261205 停机计时诊断
                     auto prev = h_.voxelFuseOp_->Finish();
-                    fusePending_ = false;
+                    setFusePending_(false);
                     if (steadyNs() - tfp0 > 200000000LL)
                         JMW_LOG_WARN("07-FiveChain",
                             "[FC-STOP] 循环内 Finish（帧 {} 的滞后读）耗时 {:.0f} ms "
@@ -2806,7 +2854,7 @@ void FiveChainExecutor::fuseLoop() {
                     drainPendingERelease_();
                     std::cout << "[fc:fuse] ExecuteDeferred 失败: " << res.message << std::endl;
                 } else {
-                    fusePending_ = true;
+                    setFusePending_(true);
                     fusePendingSince = std::chrono::steady_clock::now();   // 261205 超时落地计时起点
                     h_.noteFusedEnqueue(j->prod.T);   // 261205 视线法线记账（只记本帧位姿）
                 }
@@ -2886,7 +2934,7 @@ void FiveChainExecutor::fuseLoop() {
             && std::chrono::steady_clock::now() - fusePendingSince >= kFuseFlushWait) {
             const long long tf0 = steadyNs();
             auto res = h_.voxelFuseOp_->Finish();
-            fusePending_ = false;
+            setFusePending_(false);
             if (steadyNs() - tf0 > 200000000LL)
                 JMW_LOG_WARN("07-FiveChain",
                     "[FC-FUSEFLUSH] 超时落地 Finish 耗时 {:.0f} ms（success={} input={} voxel={} msg={}）",
@@ -2902,7 +2950,7 @@ void FiveChainExecutor::fuseLoop() {
     if (fusePending_) {
         const long long tf0 = steadyNs();   // 261205 停机计时诊断
         auto last = h_.voxelFuseOp_->Finish();
-        fusePending_ = false;
+        setFusePending_(false);
         const long long tfMs = (steadyNs() - tf0) / 1000000;
         if (tfMs > 200)
             JMW_LOG_WARN("07-FiveChain",
@@ -2916,7 +2964,100 @@ void FiveChainExecutor::fuseLoop() {
     }
     drainPendingERelease_();
     chF_.close();
+    // 261206 断档补帧／激光重放原料：会话合计留痕（开关全关时不出线）
+    if (recovery_.gapFill || recovery_.laserReplay) {
+        if (!gapBuf_.frames().empty())
+            JMW_LOG_INFO("07-FiveChain",
+                "[FC-GAPFILL] 停机时缓存里还有 {} 帧断档激光帧未补（没有等到跟踪恢复）",
+                gapBuf_.size());
+        gapBuf_.reset();
+        JMW_LOG_WARN("07-FiveChain",
+            "[FC-GAPFILL] 会话合计：断档补帧 {} 帧 {} 点｜断档过长放弃 {} 段｜运动门放弃 {} 段｜激光重放原料 {} 帧",
+            gapFillFrames_.load(std::memory_order_relaxed), gapFillPts_.load(std::memory_order_relaxed),
+            gapDropSegs_.load(std::memory_order_relaxed),
+            gapDropMotionSegs_.load(std::memory_order_relaxed),
+            laserCachedFrames_.load(std::memory_order_relaxed));
+    }
     JMW_LOG_INFO("07-FiveChain", "[FC-STOP] fuse 线程函数返回");   // 261205 停机计时诊断
+}
+
+// ============================================================================
+// 261206 断档补帧（config tracking_recovery.gapFill）——fuse 线程私有。
+// 背景（21:11 真机趟）：定位断档占 58% 的时间，断档期间的激光帧因「位姿过期」整帧丢弃
+//（62% 激光点），跟踪恢复后新的激光片与断前的接不上。补帧＝断档期间有激光点的帧先进
+// 缓存，恢复时按「上一配准成功位姿 → 本次配准成功位姿」的插值位姿补融合；断档超过上限
+// 整段放弃（运动未知）。插值假设这段时间近似匀速——短断档成立，长断档不成立。
+// ============================================================================
+bool FiveChainExecutor::fusePointsNow_(const float* xyz, int n, const cv::Matx33d& R,
+                                       const cv::Vec3d& T) {
+    if (xyz == nullptr || n <= 0) return false;
+    if (fusePending_) {   // 与常规路径同口径：先落地上一在飞帧，再入队本帧（中转区 d_pts_ 复用）
+        auto prev = h_.voxelFuseOp_->Finish();
+        setFusePending_(false);
+        if (prev.success) accountFuseResult_(prev);
+        if (prev.success) h_.noteFusedFinished();
+        drainPendingERelease_();
+    }
+    cv::cuda::GpuMat view = d_pts_(cv::Rect(0, 0, n, 1));
+    // 缓存是普通宿主内存：调用返回即已拷走（源缓冲此后可释放）；下一帧入队前必先 Finish 本帧
+    if (cudaMemcpyAsync(view.ptr(), xyz, sizeof(float) * 3ull * static_cast<unsigned long long>(n),
+                        cudaMemcpyHostToDevice,
+                        cv::cuda::StreamAccessor::getStream(fS_)) != cudaSuccess) {
+        cudaGetLastError();
+        return false;
+    }
+    auto res = h_.voxelFuseOp_->ExecuteDeferred(view, R, T, fS_);
+    if (!res.success) {
+        fS_.waitForCompletion();
+        return false;
+    }
+    setFusePending_(true);
+    h_.noteFusedEnqueue(T.val);   // 261205 视线法线记账（补帧用插值位姿的光心）
+    return true;
+}
+
+void FiveChainExecutor::fillGapFrames_(CycleProducts& cur, int curIdx) {
+    const auto al = gapBuf_.alphas(lastRegIdx_, curIdx);
+    const auto& frames = gapBuf_.frames();
+    if (al.empty() || frames.empty()) return;
+    const cv::Matx33d R1(cur.R);
+    const cv::Vec3d T1(cur.T[0], cur.T[1], cur.T[2]);
+    // 261206 补帧运动门：补帧位姿是「上一配准成功 → 本次配准成功」的直线插值，只在两端
+    // 运动不大时可信（真机趟 3：两端旋转 ≥2° 的断档孤立点 27%~55%、<2° 2.2%；平移
+    // ≥30mm 58%）。超限整段不补——放进去的就是偏离工件表面的噪点（人工删掉的 17.6 万点
+    // 与之同量级）。调用方随后 gapBuf_.reset()
+    const auto mo = Scanner::pipeline::fc::fcGapMotionOf(lastRegR_, lastRegT_, R1, T1);
+    if (!Scanner::pipeline::fc::fcGapFillMotionOk(mo, recovery_)) {
+        long long pts = 0;
+        for (const auto& f : frames) pts += static_cast<long long>(f.xyz.size() / 3);
+        gapDropMotionSegs_.fetch_add(1, std::memory_order_relaxed);
+        JMW_LOG_WARN("07-FiveChain",
+            "[FC-GAPFILL] 断档放弃：两端位姿相对运动过大（旋转 {:.1f}°／平移 {:.1f}mm，"
+            "上限 {:.1f}°／{:.1f}mm）——帧 {}~{} 共 {} 帧 {} 点不补（直线插值不可信）",
+            mo.rotDeg, mo.transMm, recovery_.gapFillMaxRotDeg, recovery_.gapFillMaxTransMm,
+            frames.front().idx, frames.back().idx, frames.size(), pts);
+        return;
+    }
+    long long okFrames = 0, okPts = 0;
+    for (size_t i = 0; i < frames.size() && i < al.size(); ++i) {
+        cv::Matx33d R;
+        cv::Vec3d T;
+        Scanner::pipeline::fc::fcInterpPose(lastRegR_, lastRegT_, R1, T1, al[i], R, T);
+        const int n = static_cast<int>(frames[i].xyz.size() / 3);
+        if (!fusePointsNow_(frames[i].xyz.data(), n, R, T)) break;
+        ++okFrames;
+        okPts += n;
+        // 重放原料：该帧在观测累加器里改用插值位姿并计入重放（关闭会话时全局优化把它当
+        // 不信任帧——位姿由前后信任帧的修正插值得到，插值初值正是这里的补帧位姿）
+        if (recovery_.laserReplay) h_.noteGapFilled(frames[i].frameId, R, T);
+    }
+    gapFillFrames_.fetch_add(okFrames, std::memory_order_relaxed);
+    gapFillPts_.fetch_add(okPts, std::memory_order_relaxed);
+    JMW_LOG_WARN("07-FiveChain",
+        "[FC-GAPFILL] 断档补帧：帧 {}~{} 共 {} 帧 {} 点，按上一配准成功帧 {} → 本次成功帧 {} "
+        "的插值位姿补融合{}",
+        frames.front().idx, frames.back().idx, okFrames, okPts, lastRegIdx_, curIdx,
+        (okFrames < static_cast<long long>(frames.size())) ? "（部分帧融合入队失败，已停）" : "");
 }
 
 // ============================================================================
