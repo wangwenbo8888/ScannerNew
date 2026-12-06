@@ -610,6 +610,11 @@ MainWindow::MainWindow(AppContext* appCtx, QWidget *parent) : QMainWindow(parent
                             // 此处清显示面：3D 场景（含标志点节点）＋左侧标志点会话节点。
                             // 点云 001 标签由 cloudTimer 按 06 仓库计数自动归零
                             if (m_3dView) m_3dView->clearScene();
+                            // 261206 「三角面 001」计数同清：该标题只在后处理完成／导入网格时写入、没有
+                            // 定时刷新（点云 001 由 cloudTimer 自动归零，它没有）——此前重置后旧面数一直挂着
+                            // （人工报「重置后统计里的三角面 001 数据没有清零」）；与「点云数据 001 (0)」同口径
+                            if (m_meshItem001)
+                                m_meshItem001->setText(0, QStringLiteral("三角面 001 (0)"));
                             // 261206 重置＝全部数据丢弃：圈选补删的隐藏点批次与全量点缓存同清
                             m_lassoHiddenBatches.clear();
                             m_lassoFullCloud.clear();
