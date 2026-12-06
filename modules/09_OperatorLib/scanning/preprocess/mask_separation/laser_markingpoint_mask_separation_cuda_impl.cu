@@ -6,6 +6,7 @@
 #include <cstring>
 #include <opencv2/cudaimgproc.hpp>
 #include <stdexcept>
+#include <vector>
 
 using namespace calib;
 
@@ -16,16 +17,37 @@ constexpr int BW = 16;
 constexpr int BH = 16;
 
 // ============================================================
-// Kernel: Fused Gaussian 5x5 + Threshold (Step 1)
-//   kAdaptive=false：阈值取标量参数（原路径，代码不变）
-//   kAdaptive=true ：阈值从设备端 dT 读（261201 自适应；全线程读同一地址→广播）
+// 261206 分块局部阈值：网格参数（按值传参；全部由图像尺寸/步长/分块数即时算出，
+// 不依赖任何随尺寸变化的设备端查找表——separate/separateDev/图捕获三条路径通用）
 // ============================================================
-template <bool kAdaptive>
+struct AtTileGrid {
+    int perX, nX, nSx;
+    int perY, nY, nSy;
+    int stride;
+};
+static AtTileGrid atMakeTileGrid(int width, int height, int stride, int gridX, int gridY) {
+    AtTileGrid g;
+    g.stride = stride;
+    g.nSx = atSampleCount(width, stride);
+    g.nSy = atSampleCount(height, stride);
+    atTileSpan(g.nSx, gridX, g.perX, g.nX);
+    atTileSpan(g.nSy, gridY, g.perY, g.nY);
+    return g;
+}
+
+// ============================================================
+// Kernel: Fused Gaussian 5x5 + Threshold (Step 1)
+//   Mode=0：阈值取标量参数（原路径，代码不变）
+//   Mode=1：阈值从设备端 dT 读（261201 自适应；全线程读同一地址→广播）
+//   Mode=2：阈值逐像素取自分块阈值场 dTq（261206 分块局部阈值；与 CPU 孪生同一 atTileFieldSample）
+// ============================================================
+template <int Mode>   // 0＝标量阈值（原路径） 1＝整帧读 dT[0]（261201 自适应） 2＝分块阈值场（261206）
 __global__ void fusedGaussianThresholdKernel(
     const uint8_t* __restrict__ src, uint8_t* __restrict__ dst,
-    int width, int height, int threshold, const int* __restrict__ dT)
+    int width, int height, int threshold, const int* __restrict__ dT,
+    AtTileGrid grid, const int* __restrict__ dTq)
 {
-    if constexpr (kAdaptive) threshold = dT[0];
+    if constexpr (Mode == 1) threshold = dT[0];
     __shared__ uint8_t smem[BH + 4][BW + 4];
     int tx = threadIdx.x, ty = threadIdx.y;
 
@@ -50,7 +72,13 @@ __global__ void fusedGaussianThresholdKernel(
         #pragma unroll
         for (int dx = -2; dx <= 2; ++dx)
             sum += g[dy+2] * g[dx+2] * smem[ty+2+dy][tx+2+dx];
-    dst[y * width + x] = (sum > threshold * 72900) ? 255 : 0;
+    int T = threshold;
+    if constexpr (Mode == 2) {
+        // 261206 分块：逐像素取阈值（与标定链 CPU 孪生 atTileFieldSample 同一函数 → 逐位同）；钳到 255
+        T = atTileFieldSample(dTq, grid.perX, grid.nX, grid.nSx, grid.perY, grid.nY, grid.nSy, grid.stride, x, y);
+        if (T > 255) T = 255;
+    }
+    dst[y * width + x] = (sum > T * 72900) ? 255 : 0;
 }
 
 // ============================================================
@@ -106,6 +134,65 @@ __global__ void adaptiveThresholdKernel(unsigned int* __restrict__ hist, Adaptiv
         ema[0] = sm;
         dT[0] = atFinalThreshold(sm);
         diag[0] = sP50; diag[1] = sP999; diag[2] = sP85;
+    }
+}
+
+// ①' 分块直方图核（261206）：与 adaptiveHistKernel 同体（子采样定点高斯→块内共享内存直方图→原子累加），只是按块累加。
+//     块界对齐 16 个采样 → 一个线程块的 16 个样本落在同一块内；块号＝块首样本下标 / per。
+//     块数上限 kAtMaxTiles → 计数器按块数上限一次分配、地址固定（图可捕获、飞行中零分配）
+__global__ void adaptiveTilesHistKernel(const uint8_t* __restrict__ src, int width, int height, AtTileGrid g,
+                                         unsigned int* __restrict__ histTiles)
+{
+    __shared__ unsigned int sh[256];
+    const int t = threadIdx.y * AT_BW + threadIdx.x;
+    sh[t] = 0u;
+    __syncthreads();
+    const int x = (blockIdx.x * AT_BW + threadIdx.x) * g.stride + g.stride / 2;
+    const int y = (blockIdx.y * AT_BH + threadIdx.y) * g.stride + g.stride / 2;
+    if (x < width && y < height) atomicAdd(&sh[atFixedBlurGray(src, width, height, width, x, y)], 1u);
+    __syncthreads();
+    if (sh[t]) {
+        const int tx = min((int)blockIdx.x * AT_BW / g.perX, g.nX - 1);
+        const int ty = min((int)blockIdx.y * AT_BH / g.perY, g.nY - 1);
+        atomicAdd(&histTiles[(ty * g.nX + tx) * 256 + t], sh[t]);
+    }
+}
+
+// ②' 分块 T 核（261206）：每块一个线程块（并行），与 adaptiveThresholdKernel 同一前缀和/分位口径 →
+//     atTileThresholdQ（余量按块内对比度缩放）→ 各块 EMA → 1/16 级整数 Tq（二值化核读）；
+//     读后把本块直方图清零（下一帧从 0 起，免 memset 节点）
+__global__ void adaptiveTilesTKernel(unsigned int* __restrict__ histTiles, AdaptiveThresholdParams p, int crefI,
+                                     float* __restrict__ emaTiles, int* __restrict__ Tq, int* __restrict__ diagTiles)
+{
+    __shared__ unsigned int cum[256];
+    __shared__ int sP50, sP85, sP999;
+    const int i = threadIdx.x;
+    unsigned int* hist = histTiles + (size_t)blockIdx.x * 256;
+    if (i == 0) { sP50 = 0; sP85 = 0; sP999 = 0; }   // 初始化在首个同步点之前（N=0 / 无命中 → 保持 0）
+    cum[i] = hist[i];
+    __syncthreads();
+    for (int off = 1; off < 256; off <<= 1) {
+        const unsigned int add = (i >= off) ? cum[i - off] : 0u;
+        __syncthreads();
+        cum[i] += add;
+        __syncthreads();
+    }
+    const unsigned int total = cum[255];
+    const unsigned int prev = i ? cum[i - 1] : 0u;
+    if (atBinIsPercentile(prev, cum[i], total, 1u, 2u)) sP50 = i;         // 恰一线程命中
+    if (atBinIsPercentile(prev, cum[i], total, 17u, 20u)) sP85 = i;
+    if (atBinIsPercentile(prev, cum[i], total, 999u, 1000u)) sP999 = i;
+    hist[i] = 0u;                                                          // 自清零
+    __syncthreads();
+    if (i == 0) {
+        const int tq = atTileThresholdQ(sP50, sP85, sP999, p, crefI);
+        // 原始值＝1/16 级整数折回浮点（精确）→ 与 CPU 孪生同一 atSmooth
+        const float sm = atSmooth((float)tq * (1.f / 16.f), emaTiles[blockIdx.x], p);
+        emaTiles[blockIdx.x] = sm;
+        Tq[blockIdx.x] = atQuantize16(sm);
+        diagTiles[blockIdx.x * 3 + 0] = sP50;
+        diagTiles[blockIdx.x * 3 + 1] = sP999;
+        diagTiles[blockIdx.x * 3 + 2] = sP85;
     }
 }
 
@@ -910,6 +997,10 @@ void LaserMarkingSeparationCUDA::Impl::allocAdaptive() {
     if (e == cudaSuccess) e = cudaMalloc(&d_ema_, sizeof(float));
     if (e == cudaSuccess) e = cudaMalloc(&d_T_, sizeof(int));
     if (e == cudaSuccess) e = cudaMalloc(&d_diag_, 3 * sizeof(int));
+    if (e == cudaSuccess) e = cudaMalloc(&d_histT_, (size_t)kAtMaxTiles * 256 * sizeof(unsigned int));   // 261206 分块状态
+    if (e == cudaSuccess) e = cudaMalloc(&d_emaT_, (size_t)kAtMaxTiles * sizeof(float));
+    if (e == cudaSuccess) e = cudaMalloc(&d_Tq_, (size_t)kAtMaxTiles * sizeof(int));
+    if (e == cudaSuccess) e = cudaMalloc(&d_diagT_, (size_t)kAtMaxTiles * 3 * sizeof(int));
     if (e != cudaSuccess) {
         freeAdaptive();
         throw std::runtime_error(std::string("LaserMarkingSeparationCUDA: adaptive state alloc failed: ")
@@ -923,15 +1014,23 @@ void LaserMarkingSeparationCUDA::Impl::freeAdaptive() {
     if (d_ema_)  { cudaFree(d_ema_);  d_ema_ = nullptr; }
     if (d_T_)    { cudaFree(d_T_);    d_T_ = nullptr; }
     if (d_diag_) { cudaFree(d_diag_); d_diag_ = nullptr; }
+    if (d_histT_) { cudaFree(d_histT_); d_histT_ = nullptr; }
+    if (d_emaT_)  { cudaFree(d_emaT_);  d_emaT_ = nullptr; }
+    if (d_Tq_)    { cudaFree(d_Tq_);    d_Tq_ = nullptr; }
+    if (d_diagT_) { cudaFree(d_diagT_); d_diagT_ = nullptr; }
 }
 void LaserMarkingSeparationCUDA::Impl::resetAdaptiveState(cudaStream_t st) {
     if (!d_hist_) return;
     static const float kFirst = -1.f;   // 静态存储期：异步 H2D 源在拷贝完成前恒有效
     cudaMemsetAsync(d_hist_, 0, 256 * sizeof(unsigned int), st);
     cudaMemcpyAsync(d_ema_, &kFirst, sizeof(float), cudaMemcpyHostToDevice, st);
+    // 261206 分块状态：直方图清零、各块 EMA 置首帧（按块数上限；静态存储期 → 异步 H2D 源在拷贝完成前恒有效）
+    static const std::vector<float> kFirstTiles(kAtMaxTiles, -1.f);
+    cudaMemsetAsync(d_histT_, 0, (size_t)kAtMaxTiles * 256 * sizeof(unsigned int), st);
+    cudaMemcpyAsync(d_emaT_, kFirstTiles.data(), (size_t)kAtMaxTiles * sizeof(float), cudaMemcpyHostToDevice, st);
 }
 bool LaserMarkingSeparationCUDA::Impl::readAdaptiveDiag(AdaptiveThresholdStats& out) const {
-    if (!params_.adaptive.enabled || !d_T_) return false;
+    if (!params_.adaptive.enabled || atIsTiled(params_.adaptive) || !d_T_) return false;
     int T = 0, d[3] = {0, 0, 0};
     float ema = 0.f;
     if (cudaMemcpy(&T, d_T_, sizeof(int), cudaMemcpyDeviceToHost) != cudaSuccess) return false;
@@ -940,6 +1039,20 @@ bool LaserMarkingSeparationCUDA::Impl::readAdaptiveDiag(AdaptiveThresholdStats& 
     out.p50 = d[0]; out.p999 = d[1]; out.p85 = d[2]; out.tSmoothed = ema; out.threshold = T;
     out.tRaw = atThresholdRaw(out.p50, out.p85, out.p999, params_.adaptive);   // 纯函数重算，与核内逐位同
     out.samples = 0;
+    return true;
+}
+bool LaserMarkingSeparationCUDA::Impl::readAdaptiveTilesDiag(std::vector<int>& tileT, int& nX, int& nY) const {
+    if (!params_.adaptive.enabled || !atIsTiled(params_.adaptive) || !d_Tq_ || !warmed_up_) return false;
+    const AtTileGrid g = atMakeTileGrid(warmup_cols_, warmup_rows_, params_.adaptive.stride,
+                                        params_.adaptive.gridX, params_.adaptive.gridY);
+    std::vector<int> tq((size_t)g.nX * g.nY);
+    if (cudaMemcpy(tq.data(), d_Tq_, tq.size() * sizeof(int), cudaMemcpyDeviceToHost) != cudaSuccess) return false;
+    tileT.resize(tq.size());
+    for (size_t i = 0; i < tq.size(); ++i) {
+        const int v = (tq[i] + 8) >> 4;     // 1/16 级 → 整数级（与二值化核同一取整）
+        tileT[i] = v > 255 ? 255 : v;
+    }
+    nX = g.nX; nY = g.nY;
     return true;
 }
 
@@ -986,16 +1099,26 @@ void LaserMarkingSeparationCUDA::Impl::executePipeline(
     // ① Fused Gaussian + Threshold
     //    261201 自适应：先在设备端算本帧 T（子采样直方图核 → 分位/公式/平滑核，+2 个图节点，
     //    零主机回读、零分配），二值化核读设备端 T；关闭时走原标量路径（代码与改前一致）
-    if (params_.adaptive.enabled) {
+    if (params_.adaptive.enabled && atIsTiled(params_.adaptive)) {
+        // 261206 分块：直方图按块累加 → 每块一个线程块算 T → 二值化核逐像素读阈值场
+        //   （仍只 +2 个图节点；零回读零分配；网格参数按值传入，图可捕获）
+        const AtTileGrid grid = atMakeTileGrid(w, h, params_.adaptive.stride, params_.adaptive.gridX, params_.adaptive.gridY);
+        dim3 gH((w + AT_BW * grid.stride - 1) / (AT_BW * grid.stride), (h + AT_BH * grid.stride - 1) / (AT_BH * grid.stride));
+        adaptiveTilesHistKernel<<<gH, dim3(AT_BW, AT_BH), 0, cs>>>(gp(d_inputBuffer), w, h, grid, d_histT_);
+        adaptiveTilesTKernel<<<grid.nX * grid.nY, 256, 0, cs>>>(d_histT_, params_.adaptive, atCrefInt(params_.adaptive),
+                                                                d_emaT_, d_Tq_, d_diagT_);
+        fusedGaussianThresholdKernel<2><<<gridSz(w,h),dim3(BW,BH),0,cs>>>(
+            gp(d_inputBuffer), gp(d_binary), w, h, params_.threshold, nullptr, grid, d_Tq_);
+    } else if (params_.adaptive.enabled) {
         const int s = params_.adaptive.stride;
         dim3 gH((w + AT_BW * s - 1) / (AT_BW * s), (h + AT_BH * s - 1) / (AT_BH * s));
         adaptiveHistKernel<<<gH, dim3(AT_BW, AT_BH), 0, cs>>>(gp(d_inputBuffer), w, h, s, d_hist_);
         adaptiveThresholdKernel<<<1, 256, 0, cs>>>(d_hist_, params_.adaptive, d_ema_, d_T_, d_diag_);
-        fusedGaussianThresholdKernel<true><<<gridSz(w,h),dim3(BW,BH),0,cs>>>(
-            gp(d_inputBuffer), gp(d_binary), w, h, params_.threshold, d_T_);
+        fusedGaussianThresholdKernel<1><<<gridSz(w,h),dim3(BW,BH),0,cs>>>(
+            gp(d_inputBuffer), gp(d_binary), w, h, params_.threshold, d_T_, AtTileGrid{}, nullptr);
     } else {
-        fusedGaussianThresholdKernel<false><<<gridSz(w,h),dim3(BW,BH),0,cs>>>(
-            gp(d_inputBuffer), gp(d_binary), w, h, params_.threshold, nullptr);
+        fusedGaussianThresholdKernel<0><<<gridSz(w,h),dim3(BW,BH),0,cs>>>(
+            gp(d_inputBuffer), gp(d_binary), w, h, params_.threshold, nullptr, AtTileGrid{}, nullptr);
     }
     if (recordEvents) cudaEventRecord(event_step1_done_, cs);
 

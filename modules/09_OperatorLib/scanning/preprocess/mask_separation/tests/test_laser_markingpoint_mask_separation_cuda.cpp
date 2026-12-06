@@ -629,6 +629,9 @@ TEST_F(LaserMarkingSepTest, ProductionConfigBaseAndFineAdaptiveOn) {
     EXPECT_FLOAT_EQ(fcf.lowThreshold, fcb.lowThreshold); // 其余键同基准
     EXPECT_FLOAT_EQ(fcf.halfRatio, fcb.halfRatio);
     EXPECT_EQ(fcf.plateauMinWidth, fcb.plateauMinWidth);
+    EXPECT_EQ(base.adaptive.gridX, 1); EXPECT_EQ(base.adaptive.gridY, 1);   // 261206 分块局部阈值：生产 config 缺省关（打开须人工批准）
+    EXPECT_FLOAT_EQ(base.adaptive.marginCref, 0.f);
+    EXPECT_EQ(fine.adaptive.gridX, 1); EXPECT_FLOAT_EQ(fine.adaptive.marginCref, 0.f);
 }
 
 // 亮而不均匀背景（横向渐变 60→200）：固定 150 把右半边背景当前景，贴着它的激光线被当大块吃掉；自适应（P85 项）救回
@@ -724,5 +727,202 @@ TEST_F(LaserMarkingSepTest, AdaptiveBigGraphReplayKeepsEmaState) {
         if (i == 4) EXPECT_FLOAT_EQ(st.tRaw, 64.f);                     // 跳回暗线 → 直取（|64−180|≥40）
     }
     cudaGraphExecDestroy(exec); cudaGraphDestroy(graph);
+}
+
+// ============================================================
+// 261206 分块局部阈值（设计 docs/plans/2026-12-06-分块局部阈值-design.md §9.1）
+// ============================================================
+namespace {
+// 分块参考二值图：逐像素 定点和 sum > Tfield(x,y)·72900（field＝整数级阈值，行主序）
+cv::Mat refBinaryField(const cv::Mat& gray, const std::vector<int>& field) {
+    cv::Mat b(gray.size(), CV_8UC1);
+    for (int y = 0; y < gray.rows; ++y)
+        for (int x = 0; x < gray.cols; ++x)
+            b.at<uint8_t>(y, x) = refBlurSum(gray, x, y) > (long long)field[(size_t)y * gray.cols + x] * 72900 ? 255 : 0;
+    return b;
+}
+// 只比内部（x≥2、y≥2）：产线第①步核的 smem 装载表达式是无符号运算，最左两列/最上两行把对侧边缘当邻域
+// （261206 附带发现，只报告未修）；参考按文档语义（复制边界），内部两者一致
+int diffInterior(const cv::Mat& a, const cv::Mat& b) {
+    const cv::Rect inner(2, 2, a.cols - 2, a.rows - 2);
+    return cv::countNonZero(a(inner) != b(inner));
+}
+} // namespace
+
+TEST_F(LaserMarkingSepTest, TiledKeysJsonRoundtripAndDefaultOff) {
+    EXPECT_EQ(params_.adaptive.gridX, 1);
+    EXPECT_EQ(params_.adaptive.gridY, 1);
+    EXPECT_FLOAT_EQ(params_.adaptive.marginCref, 0.f);
+    params_.adaptive.gridX = 6; params_.adaptive.gridY = 5; params_.adaptive.marginCref = 150.f;
+    const auto j = params_.toJson();
+    EXPECT_EQ(j.at("adaptiveGridX"), 6);
+    EXPECT_EQ(j.at("adaptiveGridY"), 5);
+    EXPECT_FLOAT_EQ(j.at("adaptiveMarginCref").get<float>(), 150.f);
+    const auto restored = LaserMarkingSeparationParams::fromJson(j);
+    EXPECT_EQ(restored.adaptive.gridX, 6);
+    EXPECT_EQ(restored.adaptive.gridY, 5);
+    EXPECT_FLOAT_EQ(restored.adaptive.marginCref, 150.f);
+    const auto old = LaserMarkingSeparationParams::fromJson(nlohmann::json{{"threshold", 150}});   // 旧 config：三键缺省
+    EXPECT_EQ(old.adaptive.gridX, 1); EXPECT_EQ(old.adaptive.gridY, 1); EXPECT_FLOAT_EQ(old.adaptive.marginCref, 0.f);
+    EXPECT_THROW(LaserMarkingSeparationParams::fromJson(nlohmann::json{{"adaptiveGridX", 0}}), std::invalid_argument);
+    LaserMarkingSeparationCUDA sep(params_);
+    LaserMarkingSeparationParams bad = params_; bad.adaptive.gridX = 17; bad.adaptive.gridY = 17;
+    EXPECT_THROW(sep.SetParams(bad), std::invalid_argument);
+}
+
+// 1×1（缺省）走现役路径：cref 不生效、逐位等于现状；非分块模式没有分块诊断
+TEST_F(LaserMarkingSepTest, GridOneByOneIsLegacyPathAndIgnoresCref) {
+    const cv::Mat g = laserScene(88, 255);
+    LaserMarkingSeparationParams p0; p0.threshold = 150;
+    LaserMarkingSeparationParams p1 = p0; p1.adaptive.marginCref = 150.f;
+    LaserMarkingSeparationCUDA sep0(p0), sep1(p1);
+    cv::cuda::Stream stream;
+    EXPECT_EQ(cv::countNonZero(runSep(sep0, g, stream) != runSep(sep1, g, stream)), 0);
+    std::vector<int> tileT; int nX = 0, nY = 0;
+    EXPECT_FALSE(sep1.ReadAdaptiveTileThresholds(tileT, nX, nY));
+    AdaptiveThresholdStats st;
+    EXPECT_TRUE(sep1.ReadAdaptiveThresholdDiag(st));
+}
+
+TEST_F(LaserMarkingSepTest, TiledForcedTEqualsFixedPath) {
+    const cv::Mat g = laserScene(4, 120);
+    LaserMarkingSeparationParams pf; pf.threshold = 150; pf.adaptive.enabled = false;
+    LaserMarkingSeparationCUDA sepF(pf);
+    cv::cuda::Stream stream;
+    const cv::Mat bf = runSep(sepF, g, stream);
+    LaserMarkingSeparationParams pa; pa.threshold = 150; pa.adaptive.gridX = 3; pa.adaptive.gridY = 2; pa.adaptive.emaAlpha = 1.f;
+    pa.adaptive.tMin = 150.f; pa.adaptive.cap = 150.f; pa.adaptive.margin = 0.f; pa.adaptive.marginHigh = 0.f;
+    LaserMarkingSeparationCUDA sepA(pa);
+    const cv::Mat ba = runSep(sepA, g, stream);   // 261206 勘误：诊断口读「最近一帧」各块阈值——未出帧/未 warmup 返回 false，须先出帧再读
+    std::vector<int> tileT; int nX = 0, nY = 0;
+    EXPECT_TRUE(sepA.ReadAdaptiveTileThresholds(tileT, nX, nY));
+    ASSERT_EQ(tileT.size(), (size_t)(nX * nY));
+    for (int t : tileT) EXPECT_EQ(t, 150);
+    EXPECT_EQ(diffInterior(ba, bf), 0);
+}
+
+// 分块 GPU ≡ CPU 孪生：各块 T 与二值图（内部）逐像素一致；GpuMat 直输路径同值
+TEST_F(LaserMarkingSepTest, TiledGpuMatchesCpuTwin) {
+    struct Case { int w, h; uint8_t bg, lv; int stride, gx, gy; float cref; };
+    const Case cases[] = {
+        {320, 240, 4, 120, 2, 6, 5, 0.f}, {320, 240, 4, 200, 1, 2, 2, 150.f}, {321, 241, 88, 255, 2, 3, 2, 150.f},
+        {100, 60, 30, 180, 4, 4, 3, 150.f}, {64, 64, 0, 90, 2, 8, 8, 150.f}, {240, 320, 120, 255, 2, 16, 16, 0.f},
+    };
+    for (const auto& c : cases) {
+        cv::Mat g(c.h, c.w, CV_8UC1, cv::Scalar(c.bg));
+        cv::rectangle(g, cv::Rect(c.w / 4, 0, 5, c.h), cv::Scalar(c.lv), -1);
+        cv::rectangle(g, cv::Rect(2 * c.w / 4, 0, 5, c.h), cv::Scalar(c.lv), -1);
+        cv::circle(g, cv::Point(c.w / 2, c.h / 2), std::max(3, std::min(17, c.h / 4)), cv::Scalar(c.lv), -1);
+        LaserMarkingSeparationParams p; p.threshold = 150; p.adaptive.enabled = true;
+        p.adaptive.stride = c.stride; p.adaptive.emaAlpha = 1.f;
+        p.adaptive.gridX = c.gx; p.adaptive.gridY = c.gy; p.adaptive.marginCref = c.cref;
+        LaserMarkingSeparationCUDA sep(p);
+        cv::cuda::Stream stream;
+        const cv::Mat bin = runSep(sep, g, stream);
+        std::vector<int> tileT; int nX = 0, nY = 0;
+        ASSERT_TRUE(sep.ReadAdaptiveTileThresholds(tileT, nX, nY)) << "w=" << c.w;
+        std::vector<int> field((size_t)c.w * c.h);
+        AdaptiveThresholdState hs;
+        const auto cpu = computeAdaptiveThresholdFieldHost(g.ptr<uint8_t>(), c.w, c.h, (int)g.step, p.adaptive, hs, field.data());
+        ASSERT_EQ(nX, cpu.nX); ASSERT_EQ(nY, cpu.nY);
+        ASSERT_EQ(tileT.size(), cpu.Tq.size());
+        // 261206 勘误：诊断口返回钳到 255 的生效阈值（同二值化核、同 ReadAdaptiveThresholdDiag）；CPU 孪生 Tq 不钳（P85+35 可超 255）
+        for (size_t t = 0; t < tileT.size(); ++t) EXPECT_EQ(tileT[t], std::min(255, (cpu.Tq[t] + 8) >> 4)) << "w=" << c.w << " tile=" << t;
+        EXPECT_EQ(diffInterior(bin, refBinaryField(g, field)), 0) << "w=" << c.w << " stride=" << c.stride;
+        cv::cuda::GpuMat dGray; dGray.upload(g, stream);
+        auto r = sep.Execute(dGray, stream);
+        stream.waitForCompletion();
+        ASSERT_TRUE(r.success) << r.message;
+        cv::Mat bin2; r.d_step1_binary->download(bin2, stream); stream.waitForCompletion();
+        EXPECT_EQ(diffInterior(bin2, refBinaryField(g, field)), 0) << "GpuMat path w=" << c.w;
+    }
+}
+
+// 行为用例：暗区暗点（峰值 90）＋小面积亮块（背景 150，内含亮线）
+//   全局：暗圆点占 1.4%、暗背景 83.8% → 85% 分位落在圆点灰度 → 背景上沿项 90+35=125 > 90 → 暗点整点丢；
+//         亮块 150 > 125 → 背景漏成前景，把里面的线吃掉
+//   分块 2×2＋cref=150：暗块阈值落到 40.5（圆点处插值后 57）→ 暗点保留；亮块阈值 185~210 > 150 → 不漏，线保住
+//   （预期已用 Python 精确参考＋产线级联仿真核对）
+TEST_F(LaserMarkingSepTest, TiledRescuesDimMarkerAndStopsBrightLeak) {
+    cv::Mat g(256, 256, CV_8UC1, cv::Scalar(4));
+    cv::circle(g, cv::Point(80, 128), 17, cv::Scalar(90), -1);
+    cv::rectangle(g, cv::Rect(200, 10, 40, 236), cv::Scalar(150), -1);
+    cv::rectangle(g, cv::Rect(215, 10, 5, 236), cv::Scalar(255), -1);
+    auto run = [&](const LaserMarkingSeparationParams& p, cv::Mat& bin, cv::Mat& laser, cv::Mat& mark) {
+        LaserMarkingSeparationCUDA sep(p);
+        cv::cuda::Stream stream;
+        auto r = sep.Execute(g, stream);
+        stream.waitForCompletion();
+        ASSERT_TRUE(r.success) << r.message;
+        r.d_step1_binary->download(bin, stream);
+        r.d_laserMask->download(laser, stream);
+        r.d_markingPointMask->download(mark, stream);
+        stream.waitForCompletion();
+    };
+    LaserMarkingSeparationParams pg; pg.adaptive.emaAlpha = 1.f;                 // 全局（缺省 1×1）
+    LaserMarkingSeparationParams pt = pg; pt.adaptive.gridX = 2; pt.adaptive.gridY = 2; pt.adaptive.marginCref = 150.f;
+    cv::Mat binG, laserG, markG, binT, laserT, markT;
+    run(pg, binG, laserG, markG);
+    run(pt, binT, laserT, markT);
+    EXPECT_EQ(binG.at<uint8_t>(128, 80), 0);        // 全局：暗点整点丢
+    EXPECT_EQ(markG.at<uint8_t>(128, 80), 0);
+    EXPECT_GT(binG.at<uint8_t>(100, 220), 0);       // 全局：亮块背景漏成前景
+    EXPECT_EQ(laserG.at<uint8_t>(100, 217), 0);     //           里面的线被大块吃掉
+    EXPECT_GT(markT.at<uint8_t>(128, 80), 0);       // 分块：暗点进标志点掩膜
+    EXPECT_EQ(binT.at<uint8_t>(100, 220), 0);       // 分块：亮块不漏
+    EXPECT_GT(laserT.at<uint8_t>(100, 217), 0);     //        线保住
+}
+
+// warmup 的全零图不得污染各块状态：首帧各块 T 与 CPU 孪生（全新状态）一致
+TEST_F(LaserMarkingSepTest, TiledWarmupDoesNotContaminateFirstFrame) {
+    LaserMarkingSeparationParams p; p.adaptive.gridX = 3; p.adaptive.gridY = 2; p.adaptive.marginCref = 150.f;   // α=0.25
+    LaserMarkingSeparationCUDA sep(p);
+    sep.Warmup(240, 320);
+    cv::cuda::Stream stream;
+    const cv::Mat g = laserScene(4, 120);
+    runSep(sep, g, stream);
+    std::vector<int> tileT; int nX = 0, nY = 0;
+    ASSERT_TRUE(sep.ReadAdaptiveTileThresholds(tileT, nX, nY));
+    std::vector<int> field(g.total());
+    AdaptiveThresholdState hs;
+    const auto cpu = computeAdaptiveThresholdFieldHost(g.ptr<uint8_t>(), g.cols, g.rows, (int)g.step, p.adaptive, hs, field.data());
+    ASSERT_EQ(tileT.size(), cpu.Tq.size());
+    for (size_t t = 0; t < tileT.size(); ++t) EXPECT_EQ(tileT[t], (cpu.Tq[t] + 8) >> 4) << "tile=" << t;
+}
+
+// 07 大图路径：EmitPipelineBody 捕获一次、多帧重放——各块 EMA 在显存里跨帧演进，逐帧与 CPU 孪生一致
+TEST_F(LaserMarkingSepTest, TiledBigGraphReplayKeepsTileEma) {
+    LaserMarkingSeparationParams p; p.threshold = 150; p.adaptive.gridX = 2; p.adaptive.gridY = 2; p.adaptive.marginCref = 150.f;
+    LaserMarkingSeparationCUDA sep(p);
+    sep.Warmup(240, 320);
+    cv::cuda::Stream stream;
+    const cudaStream_t cs = cv::cuda::StreamAccessor::getStream(stream);
+    const std::vector<cv::Mat> frames = {laserScene(4, 120), laserScene(4, 200), laserScene(120, 255), laserScene(4, 120)};
+    std::vector<cv::cuda::GpuMat> d(frames.size());
+    for (size_t i = 0; i < frames.size(); ++i) d[i].upload(frames[i], stream);
+    stream.waitForCompletion();
+    ASSERT_EQ(cudaStreamBeginCapture(cs, cudaStreamCaptureModeThreadLocal), cudaSuccess);
+    sep.EmitPipelineBody(d[0], stream);
+    cudaGraph_t graph = nullptr; cudaGraphExec_t exec = nullptr;
+    ASSERT_EQ(cudaStreamEndCapture(cs, &graph), cudaSuccess);
+    ASSERT_EQ(cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0), cudaSuccess);
+    AdaptiveThresholdState ref;
+    std::vector<int> field;                     // 最后一帧的参考阈值场（循环内赋值；循环后不要再推进 ref）
+    for (size_t i = 0; i < frames.size(); ++i) {
+        if (i > 0) d[i].copyTo(d[0], stream);
+        ASSERT_EQ(cudaGraphLaunch(exec, cs), cudaSuccess);
+        ASSERT_EQ(cudaStreamSynchronize(cs), cudaSuccess);
+        std::vector<int> tileT; int nX = 0, nY = 0;
+        ASSERT_TRUE(sep.ReadAdaptiveTileThresholds(tileT, nX, nY)) << "i=" << i;
+        field.assign(frames[i].total(), 0);
+        const auto cpu = computeAdaptiveThresholdFieldHost(frames[i].ptr<uint8_t>(), frames[i].cols, frames[i].rows,
+                                                           (int)frames[i].step, p.adaptive, ref, field.data());
+        ASSERT_EQ(tileT.size(), cpu.Tq.size()) << "i=" << i;
+        for (size_t t = 0; t < tileT.size(); ++t) EXPECT_EQ(tileT[t], (cpu.Tq[t] + 8) >> 4) << "i=" << i << " tile=" << t;
+    }
+    cv::Mat bin; sep.MakeShell().d_step1_binary->download(bin, stream); stream.waitForCompletion();
+    EXPECT_EQ(diffInterior(bin, refBinaryField(frames.back(), field)), 0);
+    cudaGraphExecDestroy(exec);
+    cudaGraphDestroy(graph);
 }
 #endif // WITH_CUDA_TESTS

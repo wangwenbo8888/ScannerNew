@@ -34,10 +34,17 @@ LaserMarkingSeparationCUDA::LaserMarkingSeparationCUDA(
         CALIB_LOG_INFO("LaserMarkingSeparationCUDA adaptive: k={} margin={} marginHigh(P85)={} cap={} tMin={} emaAlpha={} snapDelta={} stride={}",
                        params.adaptive.k, params.adaptive.margin, params.adaptive.marginHigh, params.adaptive.cap, params.adaptive.tMin,
                        params.adaptive.emaAlpha, params.adaptive.snapDelta, params.adaptive.stride);
+    if (params.adaptive.enabled && atIsTiled(params.adaptive))
+        CALIB_LOG_INFO("LaserMarkingSeparationCUDA adaptive tiles: grid={}x{} marginCref={}",
+                       params.adaptive.gridX, params.adaptive.gridY, params.adaptive.marginCref);
 }
 
 bool LaserMarkingSeparationCUDA::ReadAdaptiveThresholdDiag(AdaptiveThresholdStats& out) const {
     return pImpl_->readAdaptiveDiag(out);
+}
+
+bool LaserMarkingSeparationCUDA::ReadAdaptiveTileThresholds(std::vector<int>& tileT, int& nX, int& nY) const {
+    return pImpl_->readAdaptiveTilesDiag(tileT, nX, nY);
 }
 
 LaserMarkingSeparationCUDA::~LaserMarkingSeparationCUDA() = default;

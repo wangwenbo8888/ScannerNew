@@ -25,6 +25,7 @@
 #include <opencv2/core.hpp>
 #include <nlohmann/json.hpp>
 #include <string>
+#include <vector>
 #include <memory>
 #include "common/calib_types.h"
 #include "common/scanner_api.h"
@@ -238,6 +239,11 @@ public:
     /// 阻塞 D2H——仅测试/诊断用，勿在扫描热路径调用；调用前须保证该帧所在流已完成。
     /// 返回 false＝adaptive 未开启（此时 out 不变）。
     bool ReadAdaptiveThresholdDiag(AdaptiveThresholdStats& out) const;
+
+    /// 【261206 诊断】分块模式（adaptiveGridX·adaptiveGridY > 1）下最近一帧各块的阈值（整数级，行主序 nX×nY；
+    /// nX/nY＝实际块数，可少于请求值）。阻塞 D2H——仅测试/诊断用，勿在扫描热路径调用；调用前须保证该帧所在流已完成。
+    /// 返回 false＝非分块模式（此时参数不变）。分块模式下 ReadAdaptiveThresholdDiag 返回 false。
+    bool ReadAdaptiveTileThresholds(std::vector<int>& tileT, int& nX, int& nY) const;
 
 private:
     struct Impl;

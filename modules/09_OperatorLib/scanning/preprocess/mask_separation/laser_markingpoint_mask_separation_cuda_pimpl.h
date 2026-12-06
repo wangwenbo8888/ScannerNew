@@ -6,6 +6,7 @@
 #include <memory>
 #include <atomic>
 #include <cassert>
+#include <vector>
 
 #include "laser_markingpoint_mask_separation_cuda.h"
 
@@ -75,6 +76,15 @@ struct LaserMarkingSeparationCUDA::Impl {
     void freeAdaptive();
     void resetAdaptiveState(cudaStream_t st);    // 直方图清零＋EMA 置首帧（流内发射；配置期/warmup 后调用）
     bool readAdaptiveDiag(AdaptiveThresholdStats& out) const;   // 阻塞 D2H（诊断）
+
+    // 【261206 分块局部阈值】设备端状态——构造时一次分配（按块数上限 kAtMaxTiles，地址固定 → 图可捕获）：
+    //   d_histT_ 各块 256bin 直方图（T 核读后自清零）  d_emaT_ 各块平滑状态（<0＝首帧）
+    //   d_Tq_ 各块阈值（1/16 级整数，二值化核读）      d_diagT_ 各块分位（诊断）
+    unsigned int* d_histT_ = nullptr;
+    float* d_emaT_ = nullptr;
+    int* d_Tq_ = nullptr;
+    int* d_diagT_ = nullptr;
+    bool readAdaptiveTilesDiag(std::vector<int>& tileT, int& nX, int& nY) const;
 
     LaserMarkingSeparationResult separate(const cv::Mat& grayImage,
                                           cv::cuda::Stream& stream);
