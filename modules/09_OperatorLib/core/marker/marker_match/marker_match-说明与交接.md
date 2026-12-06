@@ -27,3 +27,5 @@
 - 261102｜现状段按存量参考卡颗粒度扩充（源：docs/存量档案/算子说明文档＋代码实测校准）｜—｜—
 - 261102｜目标段升级：颗粒行＋量化锚（规范 §2.3 新规）｜人工触发·AI 代笔｜规范 §2.3
 - 261102｜首次建立本说明（人工触发·AI 代笔，事实经代码实读核实）｜基线＝「现状」段｜—
+
+勘误｜261206｜§1 目标、§2 现状写的「y_tolerance=0.15px」｜0.15px 是算子缺省值（marker_match_cpu.h:36）；扫描五链取算子配置 config/fivechain_operators.json 的 marker_match.y_tolerance＝3.0（07 fivechain/harness.h:341 fromJson），产线按 3.0 生效
