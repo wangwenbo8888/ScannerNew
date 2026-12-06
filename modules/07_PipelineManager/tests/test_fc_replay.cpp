@@ -1441,6 +1441,15 @@ TEST(FcReplay, ConicWorkingPointScan) {
         csvE.open(e);
         csvE << "f,side,idx,ok,u,v,a,b,ang,in,tot,nraw,uc,vc,msg\n";
     }
+    // 261206 可选：逐帧激光计数 JMW_FC_CONIC_LCSV=<路径>（cycle,markersDetected,markersValid,regSource,regMatched,
+    // laserMatched,laserPoints3D——与 All399ReportParity 的 report.csv 同口径）：分块/两尺度阈值对激光 3D 点数的
+    // 影响。只观测：数据在 collect() 返回的产物里现成（laserPoints3D＝E 段质量门后的本帧激光 3D 点）
+    std::ofstream csvL;
+    if (const char* e = getenv("JMW_FC_CONIC_LCSV")) {
+        csvL.open(e);
+        csvL << "cycle,markersDetected,markersValid,regSource,regMatched,laserMatched,laserPoints3D\n";
+    }
+    long laserMatchedSum = 0, laserPts3DSum = 0, laserFused3D = 0, laserDropped3D = 0, laserFramesPts = 0;
     auto ellCsv = [&](int f, const char* side, const std::vector<calib::EllipseFitCPUResult>& es,
                       const calib::ImageMergeCPUResult& mg) {
         if (!csvE.is_open()) return;
@@ -1483,6 +1492,20 @@ TEST(FcReplay, ConicWorkingPointScan) {
                 const char* rs = prod.regSource.c_str();
                 regCnt[std::string_view(rs) == "first" ? 0 : std::string_view(rs) == "flow" ? 1 : std::string_view(rs) == "fuse" ? 2
                           : std::string_view(rs) == "hold" ? 3 : 4] += 1;
+            }
+            {
+                // 261206 激光计数：按配准来源分类——first/flow/fuse＝位姿有效（本帧激光点进融合），
+                // hold/skip＝位姿过期（丢弃）
+                const bool laserFused = prod.regSource == "first" || prod.regSource == "flow" || prod.regSource == "fuse";
+                laserMatchedSum += prod.laserMatched;
+                laserPts3DSum += prod.laserPoints3D;
+                if (laserFused) laserFused3D += prod.laserPoints3D;
+                else laserDropped3D += prod.laserPoints3D;
+                if (prod.laserPoints3D > 0) ++laserFramesPts;
+                if (csvL.is_open())
+                    csvL << c << ',' << prod.markersDetected << ',' << prod.markersValid << ','
+                         << prod.regSource << ',' << prod.regMatched << ',' << prod.laserMatched << ','
+                         << prod.laserPoints3D << '\n';
             }
             if (prod.markersValid >= 4) ++ge4;
             if (prod.markersValid >= 3) ++ge3;
@@ -1553,6 +1576,9 @@ TEST(FcReplay, ConicWorkingPointScan) {
     // 鬼影入图的离线复现口）：lib＝地图点数，gids＝已发号总数，cands＝未转正候选数
     fprintf(stderr, "\n[FC-LIB] frames=%ld lib=%zu gids=%d cands=%zu\n", served,
             h->globalSet_.positions.size(), h->nextGid_, h->candidates_.size());
+    // 261206 激光计数汇总（独立一行，不改 [FC-ROFF]——已有脚本按它解析）
+    fprintf(stderr, "[FC-LAS] frames=%ld laserMatched=%ld laserPoints3D=%ld fused3D=%ld dropped3D=%ld framesPts>0=%ld\n",
+            served, laserMatchedSum, laserPts3DSum, laserFused3D, laserDropped3D, laserFramesPts);
     auto med = [](std::vector<double> v) -> double {
         if (v.empty()) return 0.0;
         std::sort(v.begin(), v.end());
