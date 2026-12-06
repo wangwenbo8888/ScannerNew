@@ -371,3 +371,41 @@ TEST(AdaptiveThreshold, HostP85ConsistentAcrossStrides) {
     }
     EXPECT_GE(T[0], 196); EXPECT_LE(T[0], 198);      // 线占 2.2% 像素 → 背景 85% 分位≈162 → 上沿项 162+35=197（±1）
 }
+
+// ============================================================
+// 261206 分块局部阈值（设计 docs/plans/2026-12-06-分块局部阈值-design.md §3、§4）
+// ============================================================
+TEST(AdaptiveThreshold, TileParamsDefaultOffAndJsonRoundtrip) {
+    AdaptiveThresholdParams p;
+    EXPECT_EQ(p.gridX, 1);
+    EXPECT_EQ(p.gridY, 1);
+    EXPECT_FLOAT_EQ(p.marginCref, 0.f);
+    EXPECT_FALSE(atIsTiled(p));
+    EXPECT_NO_THROW(p.validate());
+    EXPECT_EQ(p.toJson().at("adaptiveGridX"), 1);
+    EXPECT_EQ(p.toJson().at("adaptiveGridY"), 1);
+    EXPECT_FLOAT_EQ(p.toJson().at("adaptiveMarginCref").get<float>(), 0.f);
+    p.gridX = 6; p.gridY = 5; p.marginCref = 150.f;
+    const auto r = AdaptiveThresholdParams::fromJson(p.toJson());
+    EXPECT_EQ(r.gridX, 6);
+    EXPECT_EQ(r.gridY, 5);
+    EXPECT_FLOAT_EQ(r.marginCref, 150.f);
+    EXPECT_TRUE(atIsTiled(r));
+    // 缺键＝默认（关闭）：旧 config 容错
+    const auto d = AdaptiveThresholdParams::fromJson(nlohmann::json{{"adaptiveK", 0.5}});
+    EXPECT_EQ(d.gridX, 1); EXPECT_EQ(d.gridY, 1); EXPECT_FLOAT_EQ(d.marginCref, 0.f);
+}
+
+TEST(AdaptiveThreshold, TileParamsValidateRejectsBadValues) {
+    AdaptiveThresholdParams p;
+    p.gridX = 0;    EXPECT_THROW(p.validate(), std::invalid_argument);
+    p = {}; p.gridY = 65;     EXPECT_THROW(p.validate(), std::invalid_argument);
+    p = {}; p.gridX = 17; p.gridY = 17; EXPECT_THROW(p.validate(), std::invalid_argument);   // 289 > 256
+    p = {}; p.gridX = 16; p.gridY = 16; EXPECT_NO_THROW(p.validate());                      // 256：边界合法
+    p = {}; p.marginCref = -1.f;   EXPECT_NO_THROW(p.validate());                           // ≤0＝不缩放
+    p = {}; p.marginCref = 0.5f;   EXPECT_THROW(p.validate(), std::invalid_argument);        // (0,1) 无意义
+    p = {}; p.marginCref = 1001.f; EXPECT_THROW(p.validate(), std::invalid_argument);
+    p = {}; p.marginCref = std::nanf(""); EXPECT_THROW(p.validate(), std::invalid_argument);
+    EXPECT_THROW(AdaptiveThresholdParams::fromJson(nlohmann::json{{"adaptiveGridX", -3}}), std::invalid_argument);
+    EXPECT_THROW(AdaptiveThresholdParams::fromJson(nlohmann::json{{"adaptiveMarginCref", 0.5}}), std::invalid_argument);
+}

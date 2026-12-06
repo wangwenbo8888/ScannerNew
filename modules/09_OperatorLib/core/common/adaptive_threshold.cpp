@@ -35,6 +35,16 @@ void AdaptiveThresholdParams::validate() const {
     if (tMin > cap)
         throw std::invalid_argument("AdaptiveThresholdParams::tMin must be <= cap, got tMin="
                                     + std::to_string(tMin) + " cap=" + std::to_string(cap));
+    if (gridX < 1 || gridX > 64)
+        throw std::invalid_argument("AdaptiveThresholdParams::gridX must be [1, 64], got " + std::to_string(gridX));
+    if (gridY < 1 || gridY > 64)
+        throw std::invalid_argument("AdaptiveThresholdParams::gridY must be [1, 64], got " + std::to_string(gridY));
+    if (gridX * gridY > 256)
+        throw std::invalid_argument("AdaptiveThresholdParams::gridX*gridY must be <= 256, got "
+                                    + std::to_string(gridX * gridY));
+    if (!(marginCref <= 0.f || (marginCref >= 1.f && marginCref <= 1000.f)))   // NaN 也拦
+        throw std::invalid_argument("AdaptiveThresholdParams::marginCref must be <= 0 (off) or in [1, 1000], got "
+                                    + std::to_string(marginCref));
 }
 
 nlohmann::json AdaptiveThresholdParams::toJson() const {
@@ -47,7 +57,10 @@ nlohmann::json AdaptiveThresholdParams::toJson() const {
         {"adaptiveTMin", tMin},
         {"adaptiveEmaAlpha", emaAlpha},
         {"adaptiveSnapDelta", snapDelta},
-        {"adaptiveStride", stride}
+        {"adaptiveStride", stride},
+        {"adaptiveGridX", gridX},
+        {"adaptiveGridY", gridY},
+        {"adaptiveMarginCref", marginCref}
     };
 }
 
@@ -65,6 +78,9 @@ AdaptiveThresholdParams AdaptiveThresholdParams::fromJson(const nlohmann::json& 
     rd("adaptiveEmaAlpha", p.emaAlpha);
     rd("adaptiveSnapDelta", p.snapDelta);
     rd("adaptiveStride", p.stride);
+    rd("adaptiveGridX", p.gridX);
+    rd("adaptiveGridY", p.gridY);
+    rd("adaptiveMarginCref", p.marginCref);
     p.validate();
     return p;
 }

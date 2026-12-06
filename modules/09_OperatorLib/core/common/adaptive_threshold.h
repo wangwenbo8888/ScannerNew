@@ -33,7 +33,8 @@ namespace calib {
 
 /**
  * @brief 自适应阈值参数（JSON 键与宿主节点平铺：adaptiveThreshold/adaptiveK/adaptiveMargin/adaptiveCap/
- *        adaptiveTMin/adaptiveEmaAlpha/adaptiveSnapDelta/adaptiveStride；缺键＝默认）
+ *        adaptiveTMin/adaptiveEmaAlpha/adaptiveSnapDelta/adaptiveStride/
+ *        adaptiveGridX/adaptiveGridY/adaptiveMarginCref；缺键＝默认）
  */
 struct AdaptiveThresholdParams {
     bool  enabled = true;     ///< 总开关。261202 人工决定：默认开（261201 初版默认关，生产 config 开启需批准——已批准）
@@ -48,10 +49,21 @@ struct AdaptiveThresholdParams {
     float snapDelta = 40.f;   ///< 跳变直取门限（0＝每帧直取）
     int   stride = 2;         ///< 子采样步长 [1,8]
 
+    /// 【261206 分块局部阈值】（设计 docs/plans/2026-12-06-分块局部阈值-design.md）
+    /// gridX·gridY > 1＝阈值按块取分位、块心之间整数双线性插值：每块各算 P50/P85/P99.9 → 现役公式 → 各块时域平滑。
+    int   gridX = 1;          ///< 列向分块数 [1,64]，gridX·gridY ≤ 256；1×1＝整帧一个阈值（261201 现状，逐位不变）
+    int   gridY = 1;          ///< 行向分块数
+    float marginCref = 0.f;   ///< 背景余量随块内对比度缩放的基准：每块余量乘 w=min(1,max(0,(P99.9−P50)/本值))；
+                              ///< ≤0＝不缩放；>0 时取值 [1,1000]（内部四舍五入成整数参与运算）。
+                              ///< 独立开关——1×1 下缺省关闭才等于现状。
+
     void validate() const;
     nlohmann::json toJson() const;
     static AdaptiveThresholdParams fromJson(const nlohmann::json& j);
 };
+
+/// 分块是否启用（gridX·gridY > 1）
+inline bool atIsTiled(const AdaptiveThresholdParams& p) { return p.gridX > 1 || p.gridY > 1; }
 
 /// 一帧的自适应阈值统计（诊断/对拍；GPU 侧由分离算子 ReadAdaptiveThresholdDiag 回读）
 struct AdaptiveThresholdStats {
