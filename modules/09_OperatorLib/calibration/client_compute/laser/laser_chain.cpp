@@ -64,7 +64,7 @@ void applyScanOperatorJson(LaserChainConfig& cfg) {
             cfg.sepLaserEdgeDilateSize = p.laserEdgeDilateSize;
             cfg.sepMarkingEdgeDilateSize = p.markingEdgeDilateSize; cfg.sepKernelShape = p.kernelShape;
             // 261201 自适应阈值参数与扫描链同源（adaptive* 键缺省＝设计初值）；开关由标定链自己的
-            // sepAdaptive 决定（默认开，不跟随扫描链的 adaptiveThreshold——扫描链生产 config 开启须人工批准）；
+            // sepAdaptive 决定（默认开，不跟随扫描链的 adaptiveThreshold——后者 261202 起亦默认开、已批准）；
             // 标定链恒 α=1 无状态
             cfg.sepAdaptiveParams = p.adaptive;
             cfg.sepAdaptiveParams.enabled = cfg.sepAdaptive;

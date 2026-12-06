@@ -4,9 +4,13 @@
 //   （PNG，0/255），供离线评估脚本按原型测试同一口径统计指标（评估脚本不入库；指标与结论见 docs/plans/2026-12-06-分块与两尺度阈值-实验记录.md）。
 //   每幅图用一个全新算子实例（首帧、无时域状态）——与原型探索脚本（逐帧独立、无 EMA）同口径。
 //
-//   用法：exp_threshold_dump <list.txt> <outDir> [--time N] [key=value ...]
-//     list.txt 每行：<图像路径> <标签>（标签用于输出文件名；# 开头为注释）
-//     --time N   每幅图额外重复 N 次，报告算子耗时的中位数（ms，含上传与下载之外——只计 Execute＋流同步）
+//   用法：exp_threshold_dump <list.txt> <outDir> [--time N] [--steps] [key=value ...]
+//     list.txt 每行：<图像路径> <标签>（标签用于输出文件名；# 开头为注释；路径不能含空格——按第一个空格切分）
+//     --time N   每幅图额外重复 N 次，报告算子耗时的中位数（ms）：设备输入路径（先上传一次），CUDA 事件只夹
+//                「D2D 入驻＋全部分步核」，不含上传/下载。与 --steps 同给时走事件逐核的诊断路径，数字与单独 --time 不可比
+//     --steps   逐步骤耗时（事件计时路径，走 JMW_SEPTIME 诊断模式，不用图），每个 STEPS 行输出到标准输出
+//     key=value  LaserMarkingSeparationParams 的 JSON 键（与 config/fivechain_operators.json 的 mask_separation 节点平铺键同名）
+//     输出目录 <outDir> 不存在则创建；任一 PNG 写失败时以非 0 退出（不会只剩计数行）
 //     key=value  LaserMarkingSeparationParams 的 JSON 键（与 config/fivechain_operators.json 的 mask_separation 节点平铺键同名）
 #include <opencv2/core.hpp>
 #include <opencv2/imgcodecs.hpp>
@@ -15,6 +19,7 @@
 #include <nlohmann/json.hpp>
 #include <algorithm>
 #include <cstdlib>
+#include <filesystem>
 #include <fstream>
 #include <iostream>
 #include <string>
@@ -32,14 +37,23 @@ nlohmann::json parseValue(const std::string& v) {
     return v;
 }
 
+bool save(const std::string& path, const cv::Mat& m) {              // 写失败要报出来（此前 imwrite 返回值未检查，静默无产物）
+    if (cv::imwrite(path, m)) return true;
+    std::cerr << "cannot write " << path << "\n";
+    return false;
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
     if (argc < 3) {
-        std::cerr << "usage: exp_threshold_dump <list.txt> <outDir> [--time N] [key=value ...]\n";
+        std::cerr << "usage: exp_threshold_dump <list.txt> <outDir> [--time N] [--steps] [key=value ...]\n";
         return 2;
     }
     const std::string listPath = argv[1], outDir = argv[2];
+    std::error_code ec;
+    std::filesystem::create_directories(outDir, ec);              // 输出目录不存在则创建（此前写失败是静默的）
+    if (ec) { std::cerr << "cannot create output dir " << outDir << ": " << ec.message() << "\n"; return 2; }
     int repeat = 0;
     bool steps = false;
     nlohmann::json j = nlohmann::json::object();
@@ -83,18 +97,15 @@ int main(int argc, char** argv) {
             r.d_step1_binary->download(bin, stream);
             stream.waitForCompletion();
             const std::string base = outDir + "/" + it.tag;
-            cv::imwrite(base + "_laser.png", laser);
-            cv::imwrite(base + "_mark.png", mark);
-            cv::imwrite(base + "_laserraw.png", laserRaw);
-            cv::imwrite(base + "_step1.png", bin);
+            if (!save(base + "_laser.png", laser) || !save(base + "_mark.png", mark) || !save(base + "_laserraw.png", laserRaw)
+                || !save(base + "_step1.png", bin)) return 1;
             // 261206 追问（第④步单独抽样实验的输入/对照）：③ 幸存支（第④步的输入）与 ④ 标记点原始掩膜（第④步的输出，膨胀前）
             if (r.d_survivorMask) {
                 cv::Mat surv, markRaw;
                 r.d_survivorMask->download(surv, stream);
                 r.d_markingRaw->download(markRaw, stream);
                 stream.waitForCompletion();
-                cv::imwrite(base + "_survivor.png", surv);
-                cv::imwrite(base + "_markraw.png", markRaw);
+                if (!save(base + "_survivor.png", surv) || !save(base + "_markraw.png", markRaw)) return 1;
             }
             if (steps) {
                 const calib::MaskSeparationTimings& t = r.timings;

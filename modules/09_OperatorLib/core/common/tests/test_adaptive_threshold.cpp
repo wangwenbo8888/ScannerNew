@@ -643,7 +643,7 @@ TEST(AdaptiveThreshold, PeakCellParamsValidateRejectsBadValues) {
     p = {}; p.peakProminence = 256; EXPECT_THROW(p.validate(), std::invalid_argument);
     p = {}; p.peakShadow = -1;  EXPECT_THROW(p.validate(), std::invalid_argument);
     p = {}; p.peakShadow = 256; EXPECT_THROW(p.validate(), std::invalid_argument);
-    p = {}; p.peakCell = 16; EXPECT_NO_THROW(p.validate());                    // 两道门取 0＝无条件降（合法）
+    p = {}; p.peakCell = 16; EXPECT_NO_THROW(p.validate());                    // 两尺度缺省参数合法（两道门取 0 也合法：只要不低于背景中位且无更亮邻块就降）
     EXPECT_THROW(AdaptiveThresholdParams::fromJson(nlohmann::json{{"adaptivePeakCell", 24}}), std::invalid_argument);
     EXPECT_THROW(AdaptiveThresholdParams::fromJson(nlohmann::json{{"adaptivePeakPermille", 0}}), std::invalid_argument);
 }
@@ -949,4 +949,61 @@ TEST(AdaptiveThreshold, HostFieldTileStateResetsWhenGridChanges) {
         const float sm1 = atSmooth(tb.Tq[i] / 16.f, -1.f, p);
         EXPECT_FLOAT_EQ(st.emaTiles[i], atSmooth(tb2.Tq[i] / 16.f, sm1, p)) << "tile=" << i;
     }
+}
+
+// 直方图线程块的「就地峰值」判定（261206 代码审查发现）：只有「本线程块有样本落在图内、且它就是整个小块」才成立。
+//   此前核内判定只看块号：整块落在图外的线程块（块首样本下标 ≥ 样本数）被钳到末行/末列小块，也算 solo，
+//   对全零直方图算出峰值 0 写 pk——与真正负责该小块的线程块写同一地址（竞态，结果随机）。
+//   触发尺寸：某轴像素数 n mod (16·stride) ∈ [1, stride/2]（stride 2 即宽或高 ≡ 1 mod 32，如 321）。
+TEST(AdaptiveThreshold, HistBlockIsSoloRequiresBlockInsideImage) {
+    // w=321、stride=2 → 样本数 160；直方图线程块 11 个，x=10 那个整块在图外；小块边长 16 → 10 块（末块恰一个线程块）
+    ASSERT_EQ(atSampleCount(321, 2), 160);
+    const int nSy = atSampleCount(241, 2);                 // 120
+    ASSERT_EQ(nSy, 120);
+    const int cell = 16, ncX = atCellCount(160, cell), ncY = atCellCount(nSy, cell);
+    ASSERT_EQ(ncX, 10);
+    ASSERT_EQ(ncY, 7);                                      // 末行小块吸收余数：24 个样本，跨 2 个线程块
+    EXPECT_TRUE (atHistBlockIsSolo(0, 0, 160, nSy, cell, ncX, ncY, 1));            // 非末行/末列的小块恒成立
+    EXPECT_TRUE (atHistBlockIsSolo(9 * 16, 3 * 16, 160, nSy, cell, ncX, ncY, 1));  // 末列：样本数恰为 16 的倍数 → 一个线程块
+    EXPECT_FALSE(atHistBlockIsSolo(10 * 16, 0, 160, nSy, cell, ncX, ncY, 1));     // 整块在图外（x=10）：不得就地写
+    EXPECT_FALSE(atHistBlockIsSolo(0, 6 * 16, 160, nSy, cell, ncX, ncY, 1));      // 末行小块跨 2 个线程块（样本 96..119）→ 都不 solo
+    EXPECT_FALSE(atHistBlockIsSolo(0, 7 * 16, 160, nSy, cell, ncX, ncY, 1));      //   （这一块有样本在图内，但不是整个小块）
+    // y 方向图外块：h=321 → 样本数 160、线程块 11 个
+    ASSERT_EQ(atCellCount(160, cell), 10);
+    EXPECT_TRUE (atHistBlockIsSolo(0, 9 * 16, nSy, 160, cell, ncY, 10, 1));
+    EXPECT_FALSE(atHistBlockIsSolo(0, 10 * 16, nSy, 160, cell, ncY, 10, 1));     // y=10 整块在图外
+    // 末列小块跨两个线程块（样本数 161：末块 17 个样本）→ 两块都不 solo，走全局小块直方图＋峰值核
+    const int ncX161 = atCellCount(161, cell);
+    ASSERT_EQ(ncX161, 10);
+    EXPECT_FALSE(atHistBlockIsSolo(9 * 16, 0, 161, nSy, cell, ncX161, ncY, 1));
+    EXPECT_FALSE(atHistBlockIsSolo(10 * 16, 0, 161, nSy, cell, ncX161, ncY, 1));
+    EXPECT_FALSE(atHistBlockIsSolo(9 * 16, 0, 160, nSy, cell, ncX, ncY, 0));      // soloPeak=0（非就地模式）恒 false
+    EXPECT_FALSE(atHistBlockIsSolo(0, 0, 160, nSy, 0, ncX, ncY, 1));              // cell=0（单尺度）恒 false，不做除法
+}
+
+// 整帧 1×1 的 CPU 孪生：换图像尺寸后平滑状态回首帧（与 GPU 侧尺寸变化分支一致；261206 代码审查发现的不对称）
+//   尺寸 A（256×256，背景 10）连出两帧后换尺寸 B（260×260，背景 30）：原始阈值 70→90，差 20 < 跳变门限 40 →
+//   沿用旧状态会平滑成 75；正确行为是直取 90（与全新状态逐位同）。同一尺寸内继续出帧照常平滑。
+TEST(AdaptiveThreshold, HostGlobalStateResetsWhenSizeChanges) {
+    AdaptiveThresholdParams p;                                          // 整帧一个阈值（缺省 k/余量）
+    AdaptiveThresholdState st;
+    cv::Mat a(256, 256, CV_8UC1, cv::Scalar(10));
+    cv::rectangle(a, cv::Rect(30, 0, 6, 256), cv::Scalar(120), -1);     // T = max(0.45·120, 10+60) = 70
+    cv::Mat b(260, 260, CV_8UC1, cv::Scalar(30));
+    cv::rectangle(b, cv::Rect(30, 0, 6, 260), cv::Scalar(120), -1);     // T = max(54, 30+60) = 90
+    const auto a1 = computeAdaptiveThresholdHost(a.ptr<uint8_t>(), 256, 256, (int)a.step, p, st);
+    const auto a2 = computeAdaptiveThresholdHost(a.ptr<uint8_t>(), 256, 256, (int)a.step, p, st);
+    EXPECT_FLOAT_EQ(a1.tSmoothed, 70.f);
+    EXPECT_FLOAT_EQ(a2.tSmoothed, 70.f);
+    const auto s1 = computeAdaptiveThresholdHost(b.ptr<uint8_t>(), 260, 260, (int)b.step, p, st);
+    AdaptiveThresholdState fresh;
+    const auto f1 = computeAdaptiveThresholdHost(b.ptr<uint8_t>(), 260, 260, (int)b.step, p, fresh);
+    EXPECT_FLOAT_EQ(f1.tSmoothed, 90.f);                                // 区分力：全新状态直取 90
+    EXPECT_FLOAT_EQ(s1.tSmoothed, f1.tSmoothed);                        // 换尺寸 → 回首帧（不是 0.75·70+0.25·90=75）
+    EXPECT_FLOAT_EQ(st.ema, fresh.ema);
+    // 同一尺寸内继续出帧：照常平滑（线更亮的一帧 T=0.45·255=114.75，与 90 相差不到门限 → 平滑）
+    cv::Mat b2(260, 260, CV_8UC1, cv::Scalar(30));
+    cv::rectangle(b2, cv::Rect(30, 0, 6, 260), cv::Scalar(255), -1);
+    const auto s2 = computeAdaptiveThresholdHost(b2.ptr<uint8_t>(), 260, 260, (int)b2.step, p, st);
+    EXPECT_FLOAT_EQ(s2.tSmoothed, atSmooth(0.45f * 255.f, 90.f, p));
 }

@@ -124,6 +124,11 @@ AdaptiveThresholdStats computeAdaptiveThresholdHost(const uint8_t* src, int widt
     unsigned hist[256] = {0};
     const int s = p.stride;
     unsigned n = 0;
+    // 图变了 → 整帧平滑状态回首帧（与 GPU 侧尺寸变化分支一致；261206 代码审查发现的不对称）
+    if (state.globW != width || state.globH != height) {
+        state.ema = -1.f;
+        state.globW = width; state.globH = height;
+    }
     // 采样点集合与 GPU 核严格相同：x = s/2 + i·s（< width），y 同
     for (int y = s / 2; y < height; y += s) {
         for (int x = s / 2; x < width; x += s) {

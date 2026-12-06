@@ -35,7 +35,8 @@ namespace calib {
 /**
  * @brief 自适应阈值参数（JSON 键与宿主节点平铺：adaptiveThreshold/adaptiveK/adaptiveMargin/adaptiveCap/
  *        adaptiveTMin/adaptiveEmaAlpha/adaptiveSnapDelta/adaptiveStride/
- *        adaptiveGridX/adaptiveGridY/adaptiveMarginCref；缺键＝默认）
+ *        adaptiveGridX/adaptiveGridY/adaptiveMarginCref/
+ *        adaptivePeakCell/adaptivePeakPermille/adaptivePeakProminence/adaptivePeakShadow；缺键＝默认）
  */
 struct AdaptiveThresholdParams {
     bool  enabled = true;     ///< 总开关。261202 人工决定：默认开（261201 初版默认关，生产 config 开启需批准——已批准）
@@ -62,7 +63,9 @@ struct AdaptiveThresholdParams {
     /// 借鉴 Python 参考（14×14 局部窗）/原厂找贴片（逐行局部对比）/原厂找激光（唯一性闸）：
     /// 目标和「自己紧邻的 surroundings」比，不和几百像素外最亮的东西比（分块设计 §8 局限 1、2 的成因）。
     /// 缺省 peakCell=0＝关闭（单尺度，与定稿 C 逐位相同）。
-    int   peakCell = 0;        ///< 小块边长（采样数，16 的倍数；像素＝本值×子采样步长）。0＝关
+    int   peakCell = 0;        ///< 小块边长（采样数，16 的倍数；像素＝本值×子采样步长）。0＝关。
+                               ///< 小块状态容量按最小合法边长 16 个采样计（与 peakCell 取值无关），上限 16384 块，超出时出帧失败
+                               ///< （success=false；如 2448×2048、步长 1 → 153×128=19584）——大图须加大子采样步长
     int   peakPermille = 990;  ///< 小块峰值分位（千分比：990＝P99，999＝P99.9）
     int   peakProminence = 40; ///< 显著门：小块峰值须比大块背景中位（插值到小块块心）高出本值（灰度级）才降阈值
     int   peakShadow = 60;     ///< 阴影门：8 邻域最大峰值比本块峰值高出超过本值时不降阈值（挡亮线两侧的光晕）
@@ -90,11 +93,13 @@ struct AdaptiveThresholdStats {
 };
 
 /// CPU 孪生的跨帧状态（每个调用序列一份；ema<0＝首帧）。
+/// ema＝整帧（1×1 接口）的平滑状态；globW/H＝它对应的图宽/高——图变了回首帧（与 GPU 侧尺寸变化分支一致，261206）。
 /// emaTiles＝各块 EMA（分块接口用）；tileW/H/Stride＝这份状态对应的图宽/高/子采样步长——
 ///   图或步长变了（块网格跟着变，哪怕块数不变）各块状态回到首帧：新网格的同一下标盖的是别的区域，不能沿用别处平滑来的阈值。
 /// emaCells＝各小块 EMA（两尺度接口用）；cellSide＝对应的小块边长；网格或边长变化时重新初始化
 struct AdaptiveThresholdState {
     float ema = -1.f;
+    int globW = 0, globH = 0;      ///< ema 对应的图宽/高（261206：与本次请求不一致时回首帧）
     std::vector<float> emaTiles;   ///< 各块平滑状态（<0＝首帧）
     int tileNX = 0, tileNY = 0;    ///< emaTiles 对应的网格；与本次请求不一致时重新初始化
     int tileW = 0, tileH = 0, tileStride = 0;   ///< emaTiles 对应的图宽/高/子采样步长（261206：不一致时重新初始化）
@@ -271,8 +276,24 @@ AT_HD int atCellCount(int nSamples, int cell) {
     return n;
 }
 
+/// 直方图线程块能否「就地」算出它所在小块的峰值（两尺度；块内一致）。三个条件缺一不可：
+///   ① 就地模式（soloPeak≠0——小块边长恰为一个线程块的边长 16 个采样）；
+///   ② 本线程块有样本落在图内（块首样本下标 < 样本数）——整块在图外的线程块（网格按 ceil 取整，末尾会有）若不排除，
+///      会被下面的钳位归到末行/末列小块，对全零直方图算出峰值 0 就地写出，与真正负责该小块的线程块写同一地址（竞态）；
+///      触发尺寸＝某轴像素数 n mod (16·stride) ∈ [1, stride/2]（stride 2 即 n ≡ 1 mod 32）。261206 代码审查发现；
+///   ③ 该小块只含这一个线程块：非末行/末列恒成立；末行/末列须样本数恰为 16 的倍数（否则末块吸收余数、跨 2 个及以上线程块）。
+/// cell=0（单尺度）恒 false、不做除法。
+AT_HD bool atHistBlockIsSolo(int bx, int by, int nSx, int nSy, int cell, int ncX, int ncY, int soloPeak) {
+    if (soloPeak == 0 || cell <= 0 || bx >= nSx || by >= nSy) return false;
+    const int qx = bx / cell, qy = by / cell;
+    const int cx = qx < ncX - 1 ? qx : ncX - 1;
+    const int cy = qy < ncY - 1 ? qy : ncY - 1;
+    return (cx < ncX - 1 || cx * kAtTileAlign + kAtTileAlign >= nSx)
+        && (cy < ncY - 1 || cy * kAtTileAlign + kAtTileAlign >= nSy);
+}
+
 /// 降阈值门：显著（pk − p50c ≥ peakProminence）且不在更亮邻块的阴影里（pk ≥ nbMax − peakShadow；nbMax＝8 邻域最大峰值，
-/// 图边外没有的邻块不参与）。两道门取 0＝无条件降。
+/// 图边外没有的邻块不参与）。两道门取 0 ＝ 只要不低于背景中位、且没有更亮的邻块就降（并非无条件降）。
 AT_HD bool atCellLowers(int pk, int p50c, int nbMax, const AdaptiveThresholdParams& p) {
     return pk - p50c >= p.peakProminence && pk >= nbMax - p.peakShadow;
 }

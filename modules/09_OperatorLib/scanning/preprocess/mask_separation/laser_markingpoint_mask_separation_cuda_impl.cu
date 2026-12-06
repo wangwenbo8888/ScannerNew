@@ -158,7 +158,7 @@ __global__ void adaptiveThresholdKernel(unsigned int* __restrict__ hist, Adaptiv
 //   的 bin；N=0 → 0。只用 0 号 warp：每线程管 8 个 bin（读 8 个计数求和）→ warp 内 shfl 包含前缀和（5 步）→ 命中线程在自己
 //   的 8 个 bin 里顺序找到首个越线者 → warp 内寄存器归约把命中的 bin 号带给 0 号线程（不经共享内存、不需要任何同步）。
 //   全体线程调用（rank ≥ 32 立即返回 0）；返回值只对 rank 0 有意义。全程整数加法、与顺序前缀和逐位同
-//   （原实现：256 线程 Hillis–Steele 16 步 32 次同步 → 本版 0 次同步；261206 核级计时见 docs/plans/2026-12-06-分块与两尺度阈值-实验记录.md）
+//   （原实现：256 线程 Hillis–Steele 前缀和 8 步、每步 2 次块同步共 16 次（整核 18 次）→ 本版 0 次同步；261206 核级计时见 docs/plans/2026-12-06-分块与两尺度阈值-实验记录.md）
 __device__ inline int atPeakOfBins(const unsigned int* __restrict__ sh, int rank, int permille) {
     int hitBin = 256;                                         // 无命中/非 0 号 warp
     if (rank < 32) {
@@ -219,10 +219,9 @@ __global__ void adaptiveTilesHistKernel(const uint8_t* __restrict__ src, int wid
     if (cell > 0) {                                             // 单尺度（cell=0）不读小块相关量（避免除零）
         cx = min(bx / cell, ncX - 1);
         cy = min(by / cell, ncY - 1);
-        // 本线程块是否恰好是整个小块（块内一致）：非末行/末列的小块恒为一个线程块；末行/末列的小块吸收了余数，
-        // 只有样本数恰为 16 的倍数时才是一个线程块（否则跨 2 个及以上线程块）
-        solo = soloPeak != 0 && (cx < ncX - 1 || cx * kAtTileAlign + kAtTileAlign >= g.nSx)
-                          && (cy < ncY - 1 || cy * kAtTileAlign + kAtTileAlign >= g.nSy);
+        // 本线程块是否恰好是整个小块（块内一致）且本身有样本在图内——判定见 atHistBlockIsSolo
+        // （261206 代码审查：此前不查「在图内」，整块落在图外的线程块会被钳到末行/末列小块并就地写出峰值 0，与真块竞态）
+        solo = atHistBlockIsSolo(bx, by, g.nSx, g.nSy, cell, ncX, ncY, soloPeak);
     }
     if (sh[t]) {
         const int tx = min(bx / g.perX, g.nX - 1);
@@ -361,8 +360,8 @@ __global__ void binaryMorphKernel(
 
     for (int j = ty; j < SH; j += BH)
         for (int i = tx; i < SW; i += BW) {
-            int gx = blockIdx.x*BW + i - KHALF;
-            int gy = blockIdx.y*BH + j - KHALF;
+            int gx = (int)blockIdx.x*BW + i - KHALF;   // (int)：blockIdx 是无符号，先转再减（越界为负由下一行判掉）——同第①步核的回绕教训
+            int gy = (int)blockIdx.y*BH + j - KHALF;
             smem[j][i] = (gx >= 0 && gx < width && gy >= 0 && gy < height)
                          ? src[gy*width + gx] : (IS_ERODE ? 255 : 0);
         }
@@ -416,7 +415,7 @@ __global__ void fusedDilateSubtractKernel(
 
     for (int j = ty; j < SH; j += BH)
         for (int i = tx; i < SW; i += BW) {
-            int gx = blockIdx.x*BW+i-KHALF, gy = blockIdx.y*BH+j-KHALF;
+            int gx = (int)blockIdx.x*BW+i-KHALF, gy = (int)blockIdx.y*BH+j-KHALF;   // (int)：先转有符号再减（同第①步核的回绕教训）
             smem[j][i] = (gx>=0 && gx<width && gy>=0 && gy<height)
                          ? src[gy*width+gx] : 0;
         }
@@ -623,8 +622,8 @@ __global__ void blockMorphKernel(
         for (int idx = tid; idx < SW * SH; idx += TW * TH) {
             const int j = idx / SW, i = idx % SW;
             if (j >= R && j < SH - R && i >= R && i < SW - R) continue;   // 内域已载
-            const int gx = blockIdx.x * TW + i - R;
-            const int gy = blockIdx.y * TH + j - R;
+            const int gx = (int)blockIdx.x * TW + i - R;
+            const int gy = (int)blockIdx.y * TH + j - R;
             tile[j][i] = (gx >= 0 && gx < width && gy >= 0 && gy < height)
                              ? src[(size_t)gy * width + gx]
                              : (IS_ERODE ? 255 : 0);
@@ -634,8 +633,8 @@ __global__ void blockMorphKernel(
     // 1) 载入 tile（界外：erode=255 / dilate=0）
     for (int j = ty; j < SH; j += TH)
         for (int i = tx; i < SW; i += TW) {
-            const int gx = blockIdx.x * TW + i - R;
-            const int gy = blockIdx.y * TH + j - R;
+            const int gx = (int)blockIdx.x * TW + i - R;
+            const int gy = (int)blockIdx.y * TH + j - R;
             tile[j][i] = (gx >= 0 && gx < width && gy >= 0 && gy < height)
                              ? src[(size_t)gy * width + gx]
                              : (IS_ERODE ? 255 : 0);
@@ -783,8 +782,10 @@ __global__ void blockDilateSubKernel(
         if (anySrcFg == 0) {
             const int x = x0 + tx, y = y0 + ty;
             if (x < width && y < height) {
-                // 双输出①：survivor 全 0。判空（261206）：产线第④步传 dst_dilated=nullptr，原码在这里无条件写空指针——
-                //   本机多数情况静默、地址偏 1 即报非法访存（未定义行为；compute-sanitizer 单帧报约 16.7 万次非法写）
+                // 双输出①：survivor 全 0。判空（261206）：这条分支只在 skipBlank=true 时走到，而本函数在 dst_dilated 为空时
+                //   在这里是非法写（未定义行为）。现役调用点都不满足「skipBlank=true＋空指针」——第④步（markerKillSize 37/39）
+                //   传的是空指针但走 skipBlank=false，第③步 skipBlank 可开但传的是非空缓冲；测试程序按「半径 19、skipBlank=true、
+                //   空指针」构造才复现：本机多数情况静默、地址偏 1 即报非法访存，compute-sanitizer 单帧报约 16.7 万次非法写
                 if (dst_dilated) dst_dilated[(size_t)y * width + x] = 0;
                 dst[(size_t)y * width + x] =
                     (anySub255 && subtrahend[(size_t)y * width + x] == 255)
@@ -892,9 +893,11 @@ static void launchBlockDilateSubDispatch(const uint8_t* s, const uint8_t* sub,
     dim3 g((w + 63) / 64, (h + 15) / 16);
     // 【方案一·P2】K3（kh=7）膨胀源空白跳过：默认开；JMW_SEPSKIP_K3=0 单独关
     // （隔离对照臂），JMW_SEPSKIP=0 全局关。侦察口径：temp3a 块+halo7 空白率
-    // 97.4%（blank_rates.csv）。kh=20（step4）不启用——已有 anySub255 停写跳过
+    // 97.4%（blank_rates.csv）。kh=19/20（step4：markerKillSize 37/39 的还原核）不启用——已有 anySub255 停写跳过
     // （dst_dilated==nullptr 场景）覆盖其空白。static 读 env：图捕获参数一致
     // （改 env 须重启进程）。
+    // ⚠ 改 markerKillSize / laserKillSize 时必须同步下面的 case（块核按半径模板实例化）——同 launchBlockMorphDispatch 的提示：
+    //   还原膨胀核尺寸＝kill 尺寸＋2，半径＝(killSize＋1)/2；对不上 case 时回落逐像素核（结果相同、慢约 50 倍）
     static const bool k3SkipOn = [] {
         const char* k3 = getenv("JMW_SEPSKIP_K3");
         if (k3 != nullptr && k3[0] == '0') return false;
@@ -1193,7 +1196,9 @@ void LaserMarkingSeparationCUDA::Impl::resetAdaptiveState(cudaStream_t st) {
     if (d_histC_ && cellCap_ > 0) resetAdaptiveCells(st);
 }
 bool LaserMarkingSeparationCUDA::Impl::readAdaptiveDiag(AdaptiveThresholdStats& out) const {
-    if (!params_.adaptive.enabled || atIsTiled(params_.adaptive) || !d_T_) return false;
+    if (!params_.adaptive.enabled || atIsTiled(params_.adaptive) || atIsTwoScale(params_.adaptive) || !d_T_) return false;
+    // ↑ 两尺度（含大块 1×1）也走分块路径：adaptiveThresholdKernel 不再发射，d_T_/d_diag_/d_ema_ 不更新——
+    //   261206 代码审查：此前只排除分块，两尺度 1×1 下会返回 true 并回读未初始化显存。两尺度请用 ReadAdaptiveCellThresholds / ReadAdaptiveTileThresholds
     int T = 0, d[3] = {0, 0, 0};
     float ema = 0.f;
     if (cudaMemcpy(&T, d_T_, sizeof(int), cudaMemcpyDeviceToHost) != cudaSuccess) return false;
@@ -1324,8 +1329,9 @@ void LaserMarkingSeparationCUDA::Impl::executePipeline(
     auto cs = cv::cuda::StreamAccessor::getStream(stream);
     int w = d_inputBuffer.cols, h = d_inputBuffer.rows;
     const bool circle = (params_.kernelShape == 1);  // kernelShape：0＝方形核，1＝圆盘核
-    // 还原核（膨胀）尺寸＝杀除核＋2，即半径比腐蚀多 1px：按 kill 尺寸腐蚀后，用大一号的核膨胀回来——
-    // 【尺寸平衡】腐蚀 −r、膨胀 ＋(r+1)：幸存结构比原形每边多 1px；细于 kill 尺寸的结构腐蚀后不剩，膨胀不回来（即被杀掉）
+    // 还原核（膨胀）尺寸＝杀除核＋2：半径比腐蚀多 1px——第②步去噪腐蚀已让结构每边缩 1px，这里按 kill 尺寸腐蚀后用大一号的核
+    //   膨胀回来，幸存结构恰好补平第②步的 −1px/边（相对本步输入每边多 1px），kill 尺寸的语义＝真实宽度（见公共头 @file 说明）；
+    //   细于 kill 尺寸的结构腐蚀后不剩、膨胀不回来（即被杀掉）
     const int laserRestore  = params_.laserKillSize + 2;
     const int markerRestore = params_.markerKillSize + 2;
 
@@ -1338,7 +1344,7 @@ void LaserMarkingSeparationCUDA::Impl::executePipeline(
     const bool twoScale = params_.adaptive.enabled && atIsTwoScale(params_.adaptive);
     if (params_.adaptive.enabled && (atIsTiled(params_.adaptive) || twoScale)) {
         // 261206 分块：直方图按块累加 → 每块一个线程块算 T → 二值化核逐像素读阈值场
-        //   （仍只 +2 个图节点；零回读零分配；网格参数按值传入，图可捕获）
+        //   （+2 个图节点，两尺度再 +2~3 个：小块峰值核＋小块 T 核；零回读零分配；网格参数按值传入，图可捕获）
         const AtTileGrid grid = atMakeTileGrid(w, h, params_.adaptive.stride, params_.adaptive.gridX, params_.adaptive.gridY);
         dim3 gH((w + AT_BW * grid.stride - 1) / (AT_BW * grid.stride), (h + AT_BH * grid.stride - 1) / (AT_BH * grid.stride));
         // 【261206 实验·两尺度】小块状态就绪（warmup/首帧/尺寸变化时在配置路径分配）→ 直方图同一趟按小块累加 →
@@ -1368,6 +1374,12 @@ void LaserMarkingSeparationCUDA::Impl::executePipeline(
             fieldGrid = cg;
             fieldTq = d_Tqc_;
         } else {
+            if (twoScale) {   // 未就绪而退回单尺度场：与标定链（按两尺度算）不再同源——只告警一次（261206 代码审查）
+                static std::atomic<bool> sTwoScaleFallbackWarned{false};
+                if (!sTwoScaleFallbackWarned.exchange(true))
+                    fprintf(stderr, "[LaserMarkingSeparationCUDA] WARN: two-scale requested but cell state not ready "
+                                    "(no Warmup for this size?) -- falling back to the single-scale threshold field\n");
+            }
             adaptiveTilesHistKernel<<<gH, dim3(AT_BW, AT_BH), 0, cs>>>(gp(d_inputBuffer), w, h, grid, d_histT_, 0, 0, 0, nullptr, 0, 0, nullptr);
             adaptiveTilesTKernel<<<grid.nX * grid.nY, 256, 0, cs>>>(d_histT_, params_.adaptive, atCrefInt(params_.adaptive),
                                                                     d_emaT_, d_Tq_, d_diagT_, d_p50T_, d_p85T_);
@@ -1480,7 +1492,9 @@ void LaserMarkingSeparationCUDA::Impl::setParams(const LaserMarkingSeparationPar
 #ifndef NDEBUG
     assert(!inProcess_.load());
 #endif
-    params_ = p; params_.validate(); warmed_up_ = false;
+    // 先校验再落盘（261206 代码审查：此前先赋值后校验，非法参数抛出后实例带着非法参数、旧图未失效）
+    LaserMarkingSeparationParams checked = p; checked.validate();
+    params_ = checked; warmed_up_ = false;
     // 参数变化 → 捕获的图失效，下次 separate 重新捕获
     if (graphExec_) { cudaGraphExecDestroy(graphExec_); graphExec_ = nullptr; }
     if (graph_) { cudaGraphDestroy(graph_); graph_ = nullptr; }

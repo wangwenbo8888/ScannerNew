@@ -1000,17 +1000,22 @@ TEST_F(LaserMarkingSepTest, TwoScaleOffHasNoCells) {
     EXPECT_TRUE(sep.ReadAdaptiveTileThresholds(tileT, nX, nY));
 }
 
-// 两尺度 GPU ≡ CPU 孪生：各小块 T 与二值图（内部）逐像素一致；GpuMat 直输路径同值；warmup 不污染首帧
+// 两尺度 GPU ≡ CPU 孪生：各小块 T 与二值图（全图）逐像素一致；GpuMat 直输路径同值；每例先 Warmup 再出帧（首帧、无时域状态：α=1）
+//   261206 代码审查后补两例：{321,241}＝直方图线程块 11×8、x=10 整块在图外（小块边长 16 时曾被钳到末列小块、就地写出峰值 0，
+//   与真块竞态——见 adaptive_threshold.h 的 atHistBlockIsSolo）；{322,242}＝末行/末列小块各多 1 个样本、跨两个线程块
+//   （峰值核「先末列含角块、再末行不含角块」的块号映射）。右缘的亮条让末列小块确有降阈值动作，错与对才比得出来。
 TEST_F(LaserMarkingSepTest, TwoScaleGpuMatchesCpuTwin) {
     struct Case { int w, h; uint8_t bg, lv; int stride, gx, gy, cell, pm; };
     const Case cases[] = {
         {320, 240, 4, 120, 2, 6, 5, 16, 990}, {320, 240, 4, 200, 2, 1, 1, 16, 999}, {321, 241, 88, 255, 2, 3, 2, 32, 990},
         {100, 60, 30, 180, 4, 4, 3, 16, 950}, {64, 64, 0, 90, 1, 2, 2, 16, 999}, {240, 320, 120, 255, 3, 2, 2, 48, 990},
+        {321, 241, 20, 255, 2, 1, 1, 16, 990}, {322, 242, 20, 255, 2, 2, 2, 16, 990},
     };
     for (const auto& c : cases) {
         cv::Mat g(c.h, c.w, CV_8UC1, cv::Scalar(c.bg));
         cv::rectangle(g, cv::Rect(c.w / 4, 0, 5, c.h), cv::Scalar(c.lv), -1);
         cv::rectangle(g, cv::Rect(2 * c.w / 4, 0, 5, c.h), cv::Scalar(c.lv), -1);
+        cv::rectangle(g, cv::Rect(c.w - 21, 0, 5, c.h), cv::Scalar(c.lv), -1);          // 右缘亮条：末列小块有降阈值动作
         cv::circle(g, cv::Point(c.w / 2, c.h / 2), std::max(3, std::min(17, c.h / 4)), cv::Scalar(c.lv), -1);
         LaserMarkingSeparationParams p; p.threshold = 150; p.adaptive.enabled = true;
         p.adaptive.stride = c.stride; p.adaptive.emaAlpha = 1.f;
@@ -1022,6 +1027,8 @@ TEST_F(LaserMarkingSepTest, TwoScaleGpuMatchesCpuTwin) {
         const cv::Mat bin = runSep(sep, g, stream);
         std::vector<int> cellT; int nX = 0, nY = 0;
         ASSERT_TRUE(sep.ReadAdaptiveCellThresholds(cellT, nX, nY)) << "w=" << c.w;
+        AdaptiveThresholdStats diag;
+        EXPECT_FALSE(sep.ReadAdaptiveThresholdDiag(diag)) << "w=" << c.w;              // 两尺度下大块 1×1 也走分块路径：整帧诊断口须返回 false
         std::vector<int> field((size_t)c.w * c.h);
         AdaptiveThresholdState hs;
         const auto cpu = computeAdaptiveThresholdFieldHost(g.ptr<uint8_t>(), c.w, c.h, (int)g.step, p.adaptive, hs, field.data());

@@ -89,7 +89,8 @@ struct LaserMarkingSeparationCUDA::Impl {
     bool readAdaptiveTilesDiag(std::vector<int>& tileT, int& nX, int& nY) const;
 
     // 【261206 实验·两尺度】小块状态——按当前图像尺寸所需的小块数分配（容量只增不减）；尺寸/步长/小块边长变了 →
-    //   小块状态回首帧。只在配置路径分配（warmup / SetParams / 首帧与尺寸变化——都在图捕获之前），飞行中零分配零回读：
+    //   小块状态回首帧。只在配置路径分配或重置（warmup / 首帧与尺寸变化时按需分配，SetParams 只重置不分配——都在图捕获之前），
+    //   飞行中零分配零回读：
     //   d_histC_ 各小块 256bin 直方图（小块峰值核读后自清零）  d_pk_ 各小块峰值  d_useC_ 各小块是否降阈值（诊断）
     //   d_emaC_ 各小块平滑状态（<0＝首帧）  d_Tqc_ 各小块阈值（1/16 级整数，二值化核读）
     unsigned int* d_histC_ = nullptr;

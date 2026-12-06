@@ -1,6 +1,6 @@
 /**
  * @file laser_markingpoint_mask_separation_cuda.h
- * @brief 激光线与标记点掩膜分离算子 - 公开头文件（�?C++，不�?CUDA 类型�? *
+ * @brief 激光线与标记点掩膜分离算子 - 公开头文件（纯 C++，不暴露 CUDA 类型）
  * 功能：同帧掩膜分离——激光线（细，真实宽 4-7px）与标记点（宽，真实 ~35px）
  * 按宽度域分离，两路二值掩膜输出。
  *
@@ -180,15 +180,19 @@ struct LaserMarkingSeparationResult {
 };
 
 /**
- * @brief 激光线与标记点掩膜分离算子（CUDA 实现�? *
- * 使用 pImpl 模式隔离 CUDA 类型�? * 线程安全约束�?MaskExtractCUDA：非线程安全，不得并发调用�? */
+ * @brief 激光线与标记点掩膜分离算子（CUDA 实现）
+ * 使用 pImpl 模式隔离 CUDA 类型
+ * 线程安全约束同 MaskExtractCUDA：非线程安全，不得并发调用
+ */
 // ===== 算子规范 §4 状态模型 =====
-// 状态类别: 无状态（固定阈值路径）／实例内有界状态（仅 adaptive.enabled=true 时：设备端 1 个 float
-//           EMA 状态，按流内顺序演进，L/R、细线/宽带各一实例互不干扰）
+// 状态类别: 无状态（固定阈值路径）／实例内有界状态（仅 adaptive.enabled=true 时：设备端整帧 1 个 float EMA；
+//           分块/两尺度时另有各块、各小块 EMA（按块数上限一次分配，地址固定），按流内顺序演进，
+//           L/R、细线/宽带各一实例互不干扰）
 // 说明: Impl 仅持有每调用重置的 GPU 暂存缓冲；SetParams 缓存形态学核大小/阈值等只读配置，无跨调用累积。
-//       例外：自适应阈值的 EMA 状态与 256bin 直方图在构造时一次分配（地址固定，图可捕获），直方图由
-//       T 核读后自清零。
-// 重置接口: Warmup()/SetParams() 把 EMA 状态置回首帧（warmup 用全零图跑管线后必须重置，否则首帧被污染）
+//       例外：自适应阈值的 EMA 状态与直方图（整帧 256bin；分块/两尺度另有各块、各小块 256bin）在配置路径一次分配
+//       （地址固定，图可捕获），直方图由对应的 T 核读后自清零。
+// 重置接口: Warmup()/SetParams() 把 EMA 状态置回首帧（warmup 用全零图跑管线后必须重置，否则首帧被污染）；
+//       图像尺寸变化时同样回首帧（261206：块/小块网格随图变，同一下标盖的是别的区域）
 // 并发策略: 每实例非线程安全（§1.4），多实例并行各自独占
 // ==============================
 class SCANNER_API LaserMarkingSeparationCUDA {
@@ -202,9 +206,9 @@ public:
     LaserMarkingSeparationCUDA& operator=(const LaserMarkingSeparationCUDA&) = delete;
 
     /**
-    * @brief 分离激光线和标记点掩膜（主接口�? 
-    * @param grayImage Host 端灰度图像（CV_8UC1�? 
-    * @param stream CUDA �? 
+    * @brief 分离激光线和标记点掩膜（主接口）
+    * @param grayImage Host 端灰度图像（CV_8UC1）
+    * @param stream CUDA 流
     * @return LaserMarkingSeparationResult
      */
     LaserMarkingSeparationResult Execute(const cv::Mat& grayImage,
@@ -237,7 +241,7 @@ public:
 
     /// 【261201 诊断】最近一帧的自适应阈值统计（P50/P99.9/样本数/公式值/平滑值/生效阈值）。
     /// 阻塞 D2H——仅测试/诊断用，勿在扫描热路径调用；调用前须保证该帧所在流已完成。
-    /// 返回 false＝adaptive 未开启（此时 out 不变）。
+    /// 返回 false＝adaptive 未开启，或处于分块／两尺度模式（此时 out 不变；这两种模式整帧统计量不再计算，分别用下面两个诊断口）。
     bool ReadAdaptiveThresholdDiag(AdaptiveThresholdStats& out) const;
 
     /// 【261206 诊断】分块模式（adaptiveGridX·adaptiveGridY > 1）下最近一帧各块的阈值（整数级，行主序 nX×nY；
@@ -247,7 +251,7 @@ public:
 
     /// 【261206 实验·诊断】两尺度模式（adaptive.peakCell > 0）下最近一帧各小块的阈值（整数级，行主序 nX×nY；nX/nY＝小块数）。
     /// 阻塞 D2H——仅测试/诊断用，勿在扫描热路径调用；调用前须保证该帧所在流已完成。
-    /// 返回 false＝非两尺度模式（此时参数不变）。
+    /// 返回 false＝非两尺度模式（此时参数不变）。两尺度模式（含大块 1×1）下 ReadAdaptiveThresholdDiag 返回 false。
     bool ReadAdaptiveCellThresholds(std::vector<int>& cellT, int& nX, int& nY) const;
 
 private:
