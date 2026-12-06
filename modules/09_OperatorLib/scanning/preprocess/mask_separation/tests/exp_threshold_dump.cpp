@@ -41,14 +41,17 @@ int main(int argc, char** argv) {
     }
     const std::string listPath = argv[1], outDir = argv[2];
     int repeat = 0;
+    bool steps = false;
     nlohmann::json j = nlohmann::json::object();
     for (int i = 3; i < argc; ++i) {
         const std::string a = argv[i];
         if (a == "--time" && i + 1 < argc) { repeat = std::atoi(argv[++i]); continue; }
+        if (a == "--steps") { steps = true; continue; }          // 逐算子步骤计时（走事件计时路径：JMW_SEPTIME 诊断模式，不用图）
         const size_t eq = a.find('=');
         if (eq == std::string::npos) { std::cerr << "bad arg: " << a << "\n"; return 2; }
         j[a.substr(0, eq)] = parseValue(a.substr(eq + 1));
     }
+    if (steps) _putenv_s("JMW_SEPTIME", "1");                   // 须在构造算子之前：算子按该环境变量选诊断路径
     std::ifstream in(listPath);
     if (!in) { std::cerr << "cannot open " << listPath << "\n"; return 2; }
     struct Item { std::string path, tag; };
@@ -84,6 +87,14 @@ int main(int argc, char** argv) {
             cv::imwrite(base + "_mark.png", mark);
             cv::imwrite(base + "_laserraw.png", laserRaw);
             cv::imwrite(base + "_step1.png", bin);
+            if (steps) {
+                const calib::MaskSeparationTimings& t = r.timings;
+                std::cout << "STEPS " << it.tag
+                          << " s1=" << t.step1_gaussian_threshold_ms << " s2=" << t.step2_noise_erode_ms
+                          << " s3=" << t.step3_laser_extract_ms << " s4=" << t.step4_marking_extract_ms
+                          << " s5=" << t.step5_edge_dilate_ms << " total=" << t.total_pipeline_ms
+                          << " upload=" << t.upload_ms << "\n";
+            }
             double ms = 0.0;
             if (repeat > 0) {
                 // 计时：设备输入路径（无 H2D），CUDA 事件只量一次出帧的管线 GPU 时间（D2D 入驻＋全部分步核）；取中位数
