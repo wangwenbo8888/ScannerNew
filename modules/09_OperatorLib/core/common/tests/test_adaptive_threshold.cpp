@@ -918,3 +918,35 @@ TEST(AdaptiveThreshold, HostFieldTwoScaleCellEmaEvolvesPerCell) {
     EXPECT_EQ(t2.cuse[0], 1);
     EXPECT_EQ(t2.craw[0], t1.craw[0]);
 }
+
+// 换图像尺寸/参数使块网格变化（哪怕块数不变）→ 各块平滑状态回首帧：不能按下标沿用上一网格的状态
+//   （新网格的同一下标盖的是别的区域，头几帧的阈值会是别处平滑过来的）。
+//   两尺度的小块状态本来就按「尺寸/步长/边长变了回首帧」处理；大块状态此前不重置（既有挂账，261206 人工指令修复）
+TEST(AdaptiveThreshold, HostFieldTileStateResetsWhenGridChanges) {
+    AdaptiveThresholdParams p; p.gridX = 2; p.gridY = 2; p.marginCref = 150.f;          // α=0.25、跳变门限 40
+    AdaptiveThresholdState st;
+    std::vector<int> field((size_t)260 * 260, 0);                                         // 逐像素阈值缓冲（按最大的图分配）
+    cv::Mat a = makeFrame(256, 256, 10, {{30, 0, 6, 256}}, 120);                        // 网格 A：2×2，块跨度 64 个采样
+    computeAdaptiveThresholdFieldHost(a.ptr<uint8_t>(), 256, 256, (int)a.step, p, st, field.data());
+    computeAdaptiveThresholdFieldHost(a.ptr<uint8_t>(), 256, 256, (int)a.step, p, st, field.data());
+    ASSERT_EQ(st.emaTiles.size(), 4u);
+    // 网格 B：图 260×260（块数仍是 2×2，块跨度不同）、背景更亮 → 同一下标的块原始阈值从 54 变 66（差 12 < 跳变门限，
+    // 沿用旧状态会走平滑得到 57）
+    cv::Mat b = makeFrame(260, 260, 30, {{30, 0, 6, 260}}, 120);
+    const auto tb = computeAdaptiveThresholdFieldHost(b.ptr<uint8_t>(), 260, 260, (int)b.step, p, st, field.data());
+    AdaptiveThresholdState fresh;
+    const auto tbf = computeAdaptiveThresholdFieldHost(b.ptr<uint8_t>(), 260, 260, (int)b.step, p, fresh, field.data());
+    ASSERT_EQ(tb.nX, 2); ASSERT_EQ(tb.nY, 2);
+    const int crefI = atCrefInt(p);
+    for (int i = 0; i < tb.nX * tb.nY; ++i) {
+        const int rawB = atTileThresholdQ(tb.p50[i], tb.p85[i], tb.p999[i], p, crefI);
+        EXPECT_EQ(tb.Tq[i], rawB) << "tile=" << i;                             // 网格变了 → 本帧直取
+        EXPECT_EQ(tb.Tq[i], tbf.Tq[i]) << "tile=" << i;                        // 与全新状态逐位同
+    }
+    // 同一网格内连续帧：状态照常演进（不被误重置）
+    const auto tb2 = computeAdaptiveThresholdFieldHost(b.ptr<uint8_t>(), 260, 260, (int)b.step, p, st, field.data());
+    for (int i = 0; i < tb.nX * tb.nY; ++i) {
+        const float sm1 = atSmooth(tb.Tq[i] / 16.f, -1.f, p);
+        EXPECT_FLOAT_EQ(st.emaTiles[i], atSmooth(tb2.Tq[i] / 16.f, sm1, p)) << "tile=" << i;
+    }
+}

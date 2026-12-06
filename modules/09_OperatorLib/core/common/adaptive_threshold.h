@@ -89,14 +89,18 @@ struct AdaptiveThresholdStats {
     int threshold = 0;        ///< 本帧生效阈值 = floor(tSmoothed+0.5)
 };
 
-/// CPU 孪生的跨帧状态（每个调用序列一份；ema<0＝首帧）。emaTiles＝各块 EMA（分块接口用）；
-/// emaCells＝各小块 EMA（两尺度接口用；网格变化时重新初始化）
+/// CPU 孪生的跨帧状态（每个调用序列一份；ema<0＝首帧）。
+/// emaTiles＝各块 EMA（分块接口用）；tileW/H/Stride＝这份状态对应的图宽/高/子采样步长——
+///   图或步长变了（块网格跟着变，哪怕块数不变）各块状态回到首帧：新网格的同一下标盖的是别的区域，不能沿用别处平滑来的阈值。
+/// emaCells＝各小块 EMA（两尺度接口用）；cellSide＝对应的小块边长；网格或边长变化时重新初始化
 struct AdaptiveThresholdState {
     float ema = -1.f;
     std::vector<float> emaTiles;   ///< 各块平滑状态（<0＝首帧）
     int tileNX = 0, tileNY = 0;    ///< emaTiles 对应的网格；与本次请求不一致时重新初始化
+    int tileW = 0, tileH = 0, tileStride = 0;   ///< emaTiles 对应的图宽/高/子采样步长（261206：不一致时重新初始化）
     std::vector<float> emaCells;   ///< 各小块平滑状态（<0＝首帧）
     int cellNX = 0, cellNY = 0;    ///< emaCells 对应的网格；与本次请求不一致时重新初始化
+    int cellSide = 0;              ///< emaCells 对应的小块边长（采样数）
 };
 
 // ---------------------------------------------------------------------------

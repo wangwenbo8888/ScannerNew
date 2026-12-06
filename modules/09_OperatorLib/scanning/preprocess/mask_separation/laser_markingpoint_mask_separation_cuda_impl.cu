@@ -1552,6 +1552,9 @@ LaserMarkingSeparationResult LaserMarkingSeparationCUDA::Impl::separate(
             if (graph_) { cudaGraphDestroy(graph_); graph_ = nullptr; }
         if (graphExecDev_) { cudaGraphExecDestroy(graphExecDev_); graphExecDev_ = nullptr; }
         if (graphDev_) { cudaGraphDestroy(graphDev_); graphDev_ = nullptr; }
+            // 261206：尺寸变了 → 自适应阈值的平滑状态回首帧（块/小块网格随图变，同一下标盖的是别的区域；
+            //   与 CPU 孪生一致）。此前只重建图像缓冲、不重置状态（既有挂账）
+            resetAdaptiveState(cv::cuda::StreamAccessor::getStream(stream));
         }
         auto cs = cv::cuda::StreamAccessor::getStream(stream);
         ensureAdaptiveCells(r, c, cs);   // 261206 实验·两尺度：首帧/尺寸变化/参数变化后的小块状态（图捕获之前；单尺度立即返回）
@@ -1675,6 +1678,8 @@ LaserMarkingSeparationResult LaserMarkingSeparationCUDA::Impl::separateDev(
         if (graphExecDev_) { cudaGraphExecDestroy(graphExecDev_); graphExecDev_ = nullptr; }
         if (graphDev_) { cudaGraphDestroy(graphDev_); graphDev_ = nullptr; }
             ++paramsEpoch_;   // 【N-6】尺寸重建——内部缓冲全体重分配（指针变化）
+            // 261206：尺寸变了 → 自适应阈值的平滑状态回首帧（同 separate()；块/小块网格随图变）
+            resetAdaptiveState(cv::cuda::StreamAccessor::getStream(stream));
         }
         auto cs = cv::cuda::StreamAccessor::getStream(stream);
         ensureAdaptiveCells(r, c, cs);   // 261206 实验·两尺度：首帧/尺寸变化/参数变化后的小块状态（图捕获之前；单尺度立即返回）

@@ -1106,4 +1106,32 @@ TEST_F(LaserMarkingSepTest, TwoScaleSizeChangeResetsCellState) {
     EXPECT_EQ(cellF[3 * 10 + 8], 40);                              // 区分力：全新实例在该小块确实降到下限
     EXPECT_GE(cellF[0], 67);                                       //             纯背景小块取大块阈值（线峰项 0.45·150=67.5）
 }
+
+// 换图像尺寸后块网格变了（块数不变、跨度不同）→ 各大块平滑状态回首帧，与全新实例逐位同（同 HostFieldTileStateResetsWhenGridChanges）
+//   尺寸 A（256×256，背景 10）连出两帧后换尺寸 B（260×260，背景 30）：左列块原始阈值 54→66，差 12 < 跳变门限 40 →
+//   沿用旧状态会平滑成 57；正确行为是直取 66
+TEST_F(LaserMarkingSepTest, TiledSizeChangeResetsTileState) {
+    LaserMarkingSeparationParams p; p.threshold = 150; p.adaptive.gridX = 2; p.adaptive.gridY = 2; p.adaptive.marginCref = 150.f;
+    cv::Mat a(256, 256, CV_8UC1, cv::Scalar(10));
+    cv::rectangle(a, cv::Rect(30, 0, 6, 256), cv::Scalar(120), -1);
+    cv::Mat b(260, 260, CV_8UC1, cv::Scalar(30));
+    cv::rectangle(b, cv::Rect(30, 0, 6, 260), cv::Scalar(120), -1);
+    LaserMarkingSeparationCUDA sep(p);
+    cv::cuda::Stream stream;
+    runSep(sep, a, stream);
+    runSep(sep, a, stream);
+    runSep(sep, b, stream);
+    std::vector<int> tileT; int nX = 0, nY = 0;
+    ASSERT_TRUE(sep.ReadAdaptiveTileThresholds(tileT, nX, nY));
+    LaserMarkingSeparationCUDA fresh(p);
+    fresh.Warmup(260, 260);
+    runSep(fresh, b, stream);
+    std::vector<int> tileF; int fX = 0, fY = 0;
+    ASSERT_TRUE(fresh.ReadAdaptiveTileThresholds(tileF, fX, fY));
+    ASSERT_EQ(nX, 2); ASSERT_EQ(nY, 2);
+    ASSERT_EQ(tileT.size(), 4u);
+    for (size_t i = 0; i < tileT.size(); ++i) EXPECT_EQ(tileT[i], tileF[i]) << "tile=" << i;
+    EXPECT_EQ(tileF[0], 66);                                       // 区分力：全新实例左列块直取 66
+    EXPECT_EQ(tileF[2], 66);
+}
 #endif // WITH_CUDA_TESTS

@@ -166,9 +166,14 @@ AdaptiveThresholdTiles computeAdaptiveThresholdFieldHost(const uint8_t* src, int
     const int n = nX * nY;
     if (n > kAtMaxTiles)
         throw std::invalid_argument("computeAdaptiveThresholdFieldHost: tile count exceeds " + std::to_string(kAtMaxTiles));
-    if (state.tileNX != nX || state.tileNY != nY || (int)state.emaTiles.size() != n) {
+    // 各块状态：网格变了（块数、块跨度——即图宽/高或子采样步长变了）回到首帧；同一网格内连续帧照常演进
+    const bool gridChanged = state.tileNX != nX || state.tileNY != nY || (int)state.emaTiles.size() != n
+                          || state.tileW != width || state.tileH != height || state.tileStride != s;
+    if (gridChanged) {
         state.emaTiles.assign((size_t)n, -1.f);
         state.tileNX = nX; state.tileNY = nY;
+        state.tileW = width; state.tileH = height; state.tileStride = s;
+        state.cellNX = 0; state.cellNY = 0;        // 大网格变了 → 小块状态随之作废（下面按需重新初始化）
     }
     // 两尺度（261206 实验）：小块网格——峰值的来源；背景分位（P50/P85）与基准阈值 Tq 仍用上面的大块
     const bool two = atIsTwoScale(p);
@@ -209,9 +214,10 @@ AdaptiveThresholdTiles computeAdaptiveThresholdFieldHost(const uint8_t* src, int
         out.cNX = cNX; out.cNY = cNY;
         out.cpk.assign(nc, 0); out.cp50.assign(nc, 0); out.cp85.assign(nc, 0); out.ctc.assign(nc, 0);
         out.cuse.assign(nc, 0); out.craw.assign(nc, 0); out.cq.assign(nc, 0);
-        if (state.cellNX != cNX || state.cellNY != cNY || state.emaCells.size() != nc) {   // 网格变了 → 状态回首帧
+        if (state.cellNX != cNX || state.cellNY != cNY || state.emaCells.size() != nc || state.cellSide != cell) {
+            // 网格变了（块数/边长/图尺寸——图变了时上面已把 cellNX 置 0）→ 状态回首帧
             state.emaCells.assign(nc, -1.f);
-            state.cellNX = cNX; state.cellNY = cNY;
+            state.cellNX = cNX; state.cellNY = cNY; state.cellSide = cell;
         }
         for (int ty = 0; ty < cNY; ++ty)
             for (int tx = 0; tx < cNX; ++tx) {
