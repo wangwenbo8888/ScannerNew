@@ -151,14 +151,55 @@ __global__ void adaptiveThresholdKernel(unsigned int* __restrict__ hist, Adaptiv
     }
 }
 
+// 【261206 实验·两尺度】块内峰值：sh[256]＝本块/本小块的直方图（共享内存，调用方保证已同步就绪）→ 首个 cum ≥ ceil(N·num/den)
+//   的 bin；N=0 → 0。只用 0 号 warp：每线程管 8 个 bin（读 8 个计数求和）→ warp 内 shfl 包含前缀和（5 步）→ 命中线程在自己
+//   的 8 个 bin 里顺序找到首个越线者 → warp 内寄存器归约把命中的 bin 号带给 0 号线程（不经共享内存、不需要任何同步）。
+//   全体线程调用（rank ≥ 32 立即返回 0）；返回值只对 rank 0 有意义。全程整数加法、与顺序前缀和逐位同
+//   （原实现：256 线程 Hillis–Steele 16 步 32 次同步 → 本版 0 次同步；261206 核级计时见 lt_ts_report.md §4.4）
+__device__ inline int atPeakOfBins(const unsigned int* __restrict__ sh, int rank, int permille) {
+    int hitBin = 256;                                         // 无命中/非 0 号 warp
+    if (rank < 32) {
+        const int lane = rank;
+        unsigned int v[8], local = 0u;
+        #pragma unroll
+        for (int k = 0; k < 8; ++k) { v[k] = sh[lane * 8 + k]; local += v[k]; }
+        unsigned int x = local;                               // warp 内包含前缀和（Kogge–Stone）
+        #pragma unroll
+        for (int off = 1; off < 32; off <<= 1) {
+            const unsigned int add = __shfl_up_sync(0xffffffffu, x, off);
+            if (lane >= off) x += add;
+        }
+        const unsigned int total = __shfl_sync(0xffffffffu, x, 31);
+        if (total != 0u) {                                    // N=0 → 无命中 → 0
+            const unsigned int target = atCeilRatio(total, (unsigned)permille, 1000u);   // ≥1
+            const unsigned int before = x - local;            // 本 lane 之前 8·lane 个 bin 的累加
+            if (x >= target && before < target) {             // 命中在本 lane 的 8 个 bin 之内（恰一 lane）
+                unsigned int c = before;
+                #pragma unroll
+                for (int k = 0; k < 8; ++k) {
+                    c += v[k];
+                    if (c >= target) { hitBin = lane * 8 + k; break; }   // 首个 cum ≥ target 的 bin
+                }
+            }
+        }
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1)                // warp 内取最小的命中 bin 号（无命中保持 256）
+            hitBin = min(hitBin, __shfl_xor_sync(0xffffffffu, hitBin, off));
+    }
+    return hitBin < 256 ? hitBin : 0;
+}
+
 // ①' 分块直方图核（261206）：与 adaptiveHistKernel 同体（子采样定点高斯→块内共享内存直方图→原子累加），只是按块累加。
 //     块界对齐 16 个采样 → 一个线程块的 16 个样本落在同一块内；块号＝块首样本下标 / per。
 //     块数上限 kAtMaxTiles → 计数器按块数上限一次分配、地址固定（图可捕获、飞行中零分配）
 //     【261206 实验·两尺度】cell > 0 时同一趟再按小块累加一份（小块边长是 16 的倍数 → 一个线程块不跨小块；
-//     cell=0 时该分支对所有线程一致不执行——单尺度路径的原子操作与耗时不变）
+//     cell=0 时这些分支对所有线程一致不执行——单尺度路径的原子操作与结果不变）
+//     【就地峰值】soloPeak≠0（小块边长恰为 16 个采样）且本线程块就是整个小块（末块吸收余数时末行/末列的小块会跨 2 个
+//     线程块，不在此列）→ 峰值直接由块内直方图算出写入 pk，不再写全局小块直方图；跨多块的小块仍走全局直方图＋峰值核
 __global__ void adaptiveTilesHistKernel(const uint8_t* __restrict__ src, int width, int height, AtTileGrid g,
                                         unsigned int* __restrict__ histTiles,
-                                        int cell, int ncX, int ncY, unsigned int* __restrict__ histCells)
+                                        int cell, int ncX, int ncY, unsigned int* __restrict__ histCells,
+                                        int soloPeak, int permille, int* __restrict__ pk)
 {
     __shared__ unsigned int sh[256];
     const int t = threadIdx.y * AT_BW + threadIdx.x;
@@ -167,18 +208,28 @@ __global__ void adaptiveTilesHistKernel(const uint8_t* __restrict__ src, int wid
     const int x = (blockIdx.x * AT_BW + threadIdx.x) * g.stride + g.stride / 2;
     const int y = (blockIdx.y * AT_BH + threadIdx.y) * g.stride + g.stride / 2;
     if (x < width && y < height) atomicAdd(&sh[atFixedBlurGray(src, width, height, width, x, y)], 1u);
-    __syncthreads();
+    __syncthreads();                                          // 此后 sh[] 只读——就地峰值不再需要块同步
+    const int bx = (int)blockIdx.x * AT_BW;                     // 本线程块的块首样本下标
+    const int by = (int)blockIdx.y * AT_BH;
+    int cx = 0, cy = 0;
+    bool solo = false;
+    if (cell > 0) {                                             // 单尺度（cell=0）不读小块相关量（避免除零）
+        cx = min(bx / cell, ncX - 1);
+        cy = min(by / cell, ncY - 1);
+        // 本线程块是否恰好是整个小块（块内一致）：非末行/末列的小块恒为一个线程块；末行/末列的小块吸收了余数，
+        // 只有样本数恰为 16 的倍数时才是一个线程块（否则跨 2 个及以上线程块）
+        solo = soloPeak != 0 && (cx < ncX - 1 || cx * kAtTileAlign + kAtTileAlign >= g.nSx)
+                          && (cy < ncY - 1 || cy * kAtTileAlign + kAtTileAlign >= g.nSy);
+    }
     if (sh[t]) {
-        const int bx = (int)blockIdx.x * AT_BW;                 // 本线程块的块首样本下标
-        const int by = (int)blockIdx.y * AT_BH;
         const int tx = min(bx / g.perX, g.nX - 1);
         const int ty = min(by / g.perY, g.nY - 1);
         atomicAdd(&histTiles[(ty * g.nX + tx) * 256 + t], sh[t]);
-        if (cell > 0) {
-            const int cx = min(bx / cell, ncX - 1);
-            const int cy = min(by / cell, ncY - 1);
-            atomicAdd(&histCells[(cy * ncX + cx) * 256 + t], sh[t]);
-        }
+        if (cell > 0 && !solo) atomicAdd(&histCells[(cy * ncX + cx) * 256 + t], sh[t]);
+    }
+    if (solo) {
+        const int peak = atPeakOfBins(sh, t, permille);       // 全体线程调用（只用 0 号 warp 干活，不经共享内存、无同步）
+        if (t == 0) pk[cy * ncX + cx] = peak;
     }
 }
 
@@ -227,30 +278,34 @@ __global__ void adaptiveTilesTKernel(unsigned int* __restrict__ histTiles, Adapt
 // ============================================================
 // 【261206 实验·两尺度】小块两核（须在分块直方图核、分块 T 核之后发射——同流即有序）
 // ============================================================
-// ②"a 小块峰值核：每小块一个线程块，同一前缀和/分位口径 → 峰值（peakPermille 千分比）→ 写 pk；
-//     读后把本小块直方图清零
-__global__ void adaptiveCellsPeakKernel(unsigned int* __restrict__ histCells, int permille,
-                                        int* __restrict__ pk)
+// ②"a 小块峰值核：处理「跨多个直方图线程块」的小块（直方图核已把它们的计数累加进全局小块直方图）——
+//     小块边长 > 16 个采样时是全部小块；边长 = 16 时只有末行/末列（末块吸收余数 > 16 个采样时才有）——
+//     其余小块的峰值由直方图核就地算出（见 adaptiveTilesHistKernel 的 soloPeak）。
+//     每小块一个线程块：读小块直方图 → atPeakOfBins（与顺序前缀和逐位同）→ 写 pk；读后把本小块直方图清零。
+//     线程块号 → 小块号的映射与发射处一致：multiX/multiY 同时为 0＝逐块处理全部小块；否则先末列（含角上那块，共 ncY 块）、
+//     再末行（不含角上那块）
+__global__ void adaptiveCellsPeakKernel(unsigned int* __restrict__ histCells, int permille, int* __restrict__ pk,
+                                        int ncX, int ncY, int multiX, int multiY)
 {
-    __shared__ unsigned int cum[256];
-    __shared__ int sPk;
+    __shared__ unsigned int sh[256];
     const int i = threadIdx.x;
-    unsigned int* hist = histCells + (size_t)blockIdx.x * 256;
-    if (i == 0) sPk = 0;
-    cum[i] = hist[i];
-    __syncthreads();
-    for (int off = 1; off < 256; off <<= 1) {
-        const unsigned int add = (i >= off) ? cum[i - off] : 0u;
-        __syncthreads();
-        cum[i] += add;
-        __syncthreads();
+    int tx = 0, ty = 0;                       // 本线程块负责的小块
+    if (multiX == 0 && multiY == 0) {         // 全部小块（小块边长 > 16 个采样）
+        tx = blockIdx.x % ncX;
+        ty = blockIdx.x / ncX;
+    } else if (multiX != 0 && (int)blockIdx.x < ncY) {
+        tx = ncX - 1;                         // 末列（含角上那块）
+        ty = (int)blockIdx.x;
+    } else {
+        tx = (int)blockIdx.x - (multiX != 0 ? ncY : 0);   // 末行（不含角上那块）
+        ty = ncY - 1;
     }
-    const unsigned int total = cum[255];
-    const unsigned int prev = i ? cum[i - 1] : 0u;
-    if (atBinIsPercentile(prev, cum[i], total, (unsigned)permille, 1000u)) sPk = i;
-    hist[i] = 0u;
-    __syncthreads();
-    if (i == 0) pk[blockIdx.x] = sPk;
+    unsigned int* hist = histCells + ((size_t)ty * ncX + tx) * 256;
+    sh[i] = hist[i];
+    hist[i] = 0u;                             // 自清零（下一帧从 0 起）
+    __syncthreads();                          // sh[] 就绪
+    const int peak = atPeakOfBins(sh, i, permille);
+    if (i == 0) pk[(size_t)ty * ncX + tx] = peak;
 }
 
 // ②"b 小块 T 核：每小块一个线程——8 邻域最大峰值（图边外没有的邻块不参与）→ 降阈值门 atCellLowers →
@@ -1284,16 +1339,26 @@ void LaserMarkingSeparationCUDA::Impl::executePipeline(
         if (twoScale && cellsReady(h, w)) {
             const AtTileGrid cg = atMakeCellGrid(w, h, grid.stride, params_.adaptive.peakCell);
             const int nc = cg.nX * cg.nY;
-            adaptiveTilesHistKernel<<<gH, dim3(AT_BW, AT_BH), 0, cs>>>(gp(d_inputBuffer), w, h, grid, d_histT_, cg.perX, cg.nX, cg.nY, d_histC_);
+            // 小块峰值：小块边长恰为 16 个采样（＝一个直方图线程块）时，峰值由直方图核就地算（soloPeak），不写全局小块直方图；
+            // 只有跨多个线程块的小块（末行/末列——末块吸收的余数超过 16 个采样时才有）仍累加全局直方图并由峰值核处理。
+            // 小块边长 > 16 时全部小块都跨多块 → 峰值核处理全部小块（multiX=multiY=0）
+            const bool soloPeak = cg.perX == kAtTileAlign && cg.perY == kAtTileAlign;
+            const int multiX = (soloPeak && cg.nX * kAtTileAlign < cg.nSx) ? 1 : 0;   // 末列小块跨多个线程块
+            const int multiY = (soloPeak && cg.nY * kAtTileAlign < cg.nSy) ? 1 : 0;   // 末行小块跨多个线程块
+            const int nPk = soloPeak ? ((multiX ? cg.nY : 0) + (multiY ? cg.nX : 0) - ((multiX && multiY) ? 1 : 0)) : nc;
+            adaptiveTilesHistKernel<<<gH, dim3(AT_BW, AT_BH), 0, cs>>>(gp(d_inputBuffer), w, h, grid, d_histT_, cg.perX, cg.nX, cg.nY, d_histC_,
+                                                                      soloPeak ? 1 : 0, params_.adaptive.peakPermille, d_pk_);
             adaptiveTilesTKernel<<<grid.nX * grid.nY, 256, 0, cs>>>(d_histT_, params_.adaptive, atCrefInt(params_.adaptive),
                                                                     d_emaT_, d_Tq_, d_diagT_, d_p50T_, d_p85T_);
-            adaptiveCellsPeakKernel<<<nc, 256, 0, cs>>>(d_histC_, params_.adaptive.peakPermille, d_pk_);
+            if (nPk > 0)
+                adaptiveCellsPeakKernel<<<nPk, 256, 0, cs>>>(d_histC_, params_.adaptive.peakPermille, d_pk_, cg.nX, cg.nY,
+                                                             soloPeak ? multiX : 0, soloPeak ? multiY : 0);
             adaptiveCellsTKernel<<<(nc + 255) / 256, 256, 0, cs>>>(d_pk_, d_p50T_, d_p85T_, d_Tq_, grid, cg.perX, cg.nX, cg.nY,
                                                                     params_.adaptive, atCrefInt(params_.adaptive), d_emaC_, d_Tqc_, d_useC_);
             fieldGrid = cg;
             fieldTq = d_Tqc_;
         } else {
-            adaptiveTilesHistKernel<<<gH, dim3(AT_BW, AT_BH), 0, cs>>>(gp(d_inputBuffer), w, h, grid, d_histT_, 0, 0, 0, nullptr);
+            adaptiveTilesHistKernel<<<gH, dim3(AT_BW, AT_BH), 0, cs>>>(gp(d_inputBuffer), w, h, grid, d_histT_, 0, 0, 0, nullptr, 0, 0, nullptr);
             adaptiveTilesTKernel<<<grid.nX * grid.nY, 256, 0, cs>>>(d_histT_, params_.adaptive, atCrefInt(params_.adaptive),
                                                                     d_emaT_, d_Tq_, d_diagT_, d_p50T_, d_p85T_);
         }

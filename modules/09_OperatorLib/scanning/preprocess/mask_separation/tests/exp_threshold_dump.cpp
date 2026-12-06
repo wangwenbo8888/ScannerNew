@@ -87,6 +87,15 @@ int main(int argc, char** argv) {
             cv::imwrite(base + "_mark.png", mark);
             cv::imwrite(base + "_laserraw.png", laserRaw);
             cv::imwrite(base + "_step1.png", bin);
+            // 261206 追问（第④步单独抽样实验的输入/对照）：③ 幸存支（第④步的输入）与 ④ 标记点原始掩膜（第④步的输出，膨胀前）
+            if (r.d_survivorMask) {
+                cv::Mat surv, markRaw;
+                r.d_survivorMask->download(surv, stream);
+                r.d_markingRaw->download(markRaw, stream);
+                stream.waitForCompletion();
+                cv::imwrite(base + "_survivor.png", surv);
+                cv::imwrite(base + "_markraw.png", markRaw);
+            }
             if (steps) {
                 const calib::MaskSeparationTimings& t = r.timings;
                 std::cout << "STEPS " << it.tag
