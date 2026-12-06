@@ -31,7 +31,8 @@
       "_c_dumpAllSteps": "携带分步中间掩膜",
       "dumpAllSteps": false,
       "_c_adaptiveThreshold": "【261202 人工批准·默认开】自适应二值化阈值：每帧每侧在 GPU 上按「定点高斯 2×2 子采样直方图 → P50/P85/P99.9 → T=max(min(k·P99.9,cap), max(P50+余量, P85+上沿余量)) → 时域平滑」算阈值，亮背景不丢线、暗线不被固定值切掉；true 时 threshold 仅作回退。默认 k=0.45 余量=60 上沿余量=35 上限=200 下限=40 α=0.25 跳变=40 子采样=2，可用键 adaptiveK/adaptiveMargin/adaptiveMarginHigh/adaptiveCap/adaptiveTMin/adaptiveEmaAlpha/adaptiveSnapDelta/adaptiveStride 覆盖；与标定链 CPU 孪生同源（同帧 T 逐位同）。设计 docs/plans/2026-12-01-激光分离阈值自适应-design.md",
-      "adaptiveThreshold": true
+      "adaptiveThreshold": true,
+      "_c_adaptiveGrid": "【261206 批准·缺省关】分块局部阈值：adaptiveGridX/adaptiveGridY 把采样网格等分成块（块界对齐 16 个采样），每块各算 P50/P85/P99.9 套上面同一公式、各块时域平滑，像素阈值取相邻块心双线性插值（全整数，GPU 与标定链 CPU 孪生逐位同）。adaptiveMarginCref>0 时每块背景余量再乘 w=min(1,(P99.9−P50)/该值)（亮块 w=1 同现役公式，暗块阈值可落到下限）。缺省 1×1／0＝整帧一个阈值＝现状逐位不变。定稿生产取值 6×5＋150，离线回放验证后人工批准才打开。设计 docs/plans/2026-12-06-分块局部阈值-design.md"
     },
     "mask_separation_fine": {
       "_": "D 精细组（tubeIdx 3）分离参数。261202 精细参数标定（标定 D 帧 3 会话×25 站×左右=150 张，fine_eval 探针）：行模式下自适应阈值（D 帧→115）最优——flat 点 7.7k/图、7.1 线、行覆盖 94%、与 Steger 参照偏差 0.027 px；固定 60/80/150 分别 5.5k/7.1k/7.1k 点、6.2~7.2 线。与基准组同规则（删节即继承基准组）",

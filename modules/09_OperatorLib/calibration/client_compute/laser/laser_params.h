@@ -194,6 +194,8 @@ struct LaserChainConfig {
     // 站间亮度差是真实差异不是噪声，跨站平滑会拖尾）。
     bool sepAdaptive = true;
     AdaptiveThresholdParams sepAdaptiveParams;   // enabled 字段无意义（开关＝sepAdaptive）；emaAlpha 强制 1
+    // 261206 分块局部阈值：gridX/gridY/marginCref 随 sepAdaptiveParams 从扫描链配置同源读入（B5 同参）；
+    // gridX·gridY>1 时 extractScan 走 computeAdaptiveThresholdFieldHost（逐像素阈值，与扫描链分块核同一取值函数）
     int sepLaserKillSizeSide[2] = {-1, -1};   // 诊断：按侧覆盖 laserKillSize（<0＝用 sepLaserKillSize；0＝左 1＝右）
     float stegerSigmaScan = 4.0f, stegerLowThresholdScan = 0.5f, stegerMaxLineWidth = 16.0f;
     int stegerDedupMode = 1;

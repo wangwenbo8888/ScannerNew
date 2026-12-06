@@ -88,9 +88,10 @@ void applyScanOperatorJson(LaserChainConfig& cfg) {
                     cfg.sepMarkerKillSize, cfg.sepLaserEdgeDilateSize, cfg.sepMarkingEdgeDilateSize, cfg.sepKernelShape,
                     cfg.stegerSigmaScan, cfg.stegerLowThresholdScan, cfg.stegerMaxLineWidth, cfg.stegerDedupMode);
         if (cfg.sepAdaptive)
-            std::printf("[laser] 自适应阈值（标定链 CPU 孪生，与扫描链 GPU 例程同源）：k=%.2f 背景余量=%.0f 上沿余量(P85)=%.0f 上限=%.0f 下限=%.0f 子采样=%d α=1（无状态）；定值对照臂 --sep-adaptive 0\n",
+            std::printf("[laser] 自适应阈值（标定链 CPU 孪生，与扫描链 GPU 例程同源）：k=%.2f 背景余量=%.0f 上沿余量(P85)=%.0f 上限=%.0f 下限=%.0f 子采样=%d α=1（无状态）；分块 网格=%dx%d cref=%.0f（1x1/0＝整帧一个阈值）；定值对照臂 --sep-adaptive 0\n",
                         cfg.sepAdaptiveParams.k, cfg.sepAdaptiveParams.margin, cfg.sepAdaptiveParams.marginHigh, cfg.sepAdaptiveParams.cap,
-                        cfg.sepAdaptiveParams.tMin, cfg.sepAdaptiveParams.stride);
+                        cfg.sepAdaptiveParams.tMin, cfg.sepAdaptiveParams.stride,
+                        cfg.sepAdaptiveParams.gridX, cfg.sepAdaptiveParams.gridY, cfg.sepAdaptiveParams.marginCref);
     } catch (const std::exception&) {
         std::printf("[laser] 扫描链算子配置 %s 解析异常，沿用链内快照值\n", cfg.scanOperatorsJson.c_str());
     }
@@ -351,20 +352,41 @@ struct LaserFrontend::Impl {
             sp.d_laserMask->download(hMask, stream);
             stream.waitForCompletion();
         } else {
-            int thr;
+            cv::Mat thr8u;   // 261206 分块：逐像素阈值（CV_8U 整数级）；空＝整帧一个 T
+            int thr = 0;
             if (cfg.sepAdaptive) {
                 // 261201 自适应：CPU 孪生（common/adaptive_threshold.h，与扫描链 GPU 例程同源，同帧 T 逐位同）——
                 // 每帧每侧各算各的；α 恒 1 无状态（不随 sepAdaptiveParams.emaAlpha）
                 AdaptiveThresholdParams pa = cfg.sepAdaptiveParams; pa.emaAlpha = 1.f;
                 AdaptiveThresholdState st;
-                const auto s = computeAdaptiveThresholdHost(gray.ptr<uint8_t>(), gray.cols, gray.rows, (int)gray.step, pa, st);
-                thr = s.threshold;
-                if (atLog_) std::printf("[laser] 自适应阈值 side=%d P50=%d P99.9=%d T=%d（定值对照 L%d/R%d）\n",
-                                        side, s.p50, s.p999, s.threshold, cfg.sepThresholdSide[0], cfg.sepThresholdSide[1]);
+                if (atIsTiled(pa)) {
+                    // 261206 分块局部阈值：与扫描链分块二值化核同一取值函数（逐位同）
+                    std::vector<int> field((size_t)gray.rows * gray.cols);
+                    const auto t = computeAdaptiveThresholdFieldHost(gray.ptr<uint8_t>(), gray.cols, gray.rows, (int)gray.step,
+                                                                     pa, st, field.data());
+                    thr8u.create(gray.rows, gray.cols, CV_8U);
+                    for (size_t i = 0; i < field.size(); ++i) thr8u.data[i] = (uint8_t)(field[i] > 255 ? 255 : field[i]);
+                    if (atLog_) {
+                        int tLo = 0, tHi = 0;
+                        for (size_t i = 0; i < t.Tq.size(); ++i) {
+                            if (i == 0 || t.Tq[i] < tLo) tLo = t.Tq[i];
+                            if (i == 0 || t.Tq[i] > tHi) tHi = t.Tq[i];
+                        }
+                        std::printf("[laser] 分块自适应阈值 side=%d 网格 %dx%d cref=%.0f T=%d..%d（定值对照 L%d/R%d）\n",
+                                    side, t.nX, t.nY, pa.marginCref, (tLo + 8) >> 4, (tHi + 8) >> 4,
+                                    cfg.sepThresholdSide[0], cfg.sepThresholdSide[1]);
+                    }
+                } else {
+                    const auto s = computeAdaptiveThresholdHost(gray.ptr<uint8_t>(), gray.cols, gray.rows, (int)gray.step, pa, st);
+                    thr = s.threshold;
+                    if (atLog_) std::printf("[laser] 自适应阈值 side=%d P50=%d P99.9=%d T=%d（定值对照 L%d/R%d）\n",
+                                            side, s.p50, s.p999, s.threshold, cfg.sepThresholdSide[0], cfg.sepThresholdSide[1]);
+                }
             } else {
                 thr = cfg.sepThresholdSide[side] > 0 ? cfg.sepThresholdSide[side] : cfg.sepThreshold;
             }
-            hMask = (gray >= thr);                   // CV_8U 0/255（按侧定值：右图偏暗，见 LaserChainConfig 注；自适应时按帧）
+            // CV_8U 0/255（按侧定值：右图偏暗，见 LaserChainConfig 注；自适应时按帧；分块时逐像素）
+            hMask = thr8u.empty() ? (gray >= thr) : (gray >= thr8u);
         }
         if (!exclude.empty() && exclude.size() == hMask.size()) hMask.setTo(0, exclude > 0);   // ② 圆点盘扣除
         cv::cuda::GpuMat dGray, dMask;
