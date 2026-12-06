@@ -28,5 +28,6 @@
 - 261102｜现状段按存量参考卡颗粒度扩充（源：docs/存量档案/算子说明文档＋代码实测校准）｜—｜—
 - 261102｜目标段升级：颗粒行＋量化锚（规范 §2.3 新规）｜人工触发·AI 代笔｜规范 §2.3
 - 261102｜首次建立本说明（人工触发·AI 代笔，事实经代码实读核实）｜基线＝「现状」段｜—
+- 261206｜文末加勘误行：「标定/姿态/扫描三链共用」不准——扫描五链走 GPU 行程编码＋CPU 连通域，不经本算子；面积门取配置 200/30000（做阈值验证时核对文档发现；按规范附·勘误，不改正文）
 
 勘误｜261206｜§1、§2 写的「标定/姿态/扫描三链共用（前段）」｜扫描五链不经本算子：走 GPU 行程编码＋CPU 连通域 runCclCpuFromRuns（07 fivechain/FiveChainAdapter.cpp:584、ccl_cpu.h），面积门取算子配置 ccl 节（config/fivechain_operators.json：minArea=200、maxArea=30000；无节点时缺省 800，harness.h:559）。本算子（全 GPU、缺省 minArea=100）现由标定链（calibcompute/LaserChain.cpp:87、client_compute/camera/dot_detector.cpp:38）与姿态链（posture/PosturePipeline.cpp:424）使用
