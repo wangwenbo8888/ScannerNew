@@ -27,3 +27,8 @@ factory_calib/
 
 # 261120：fc 打包件不入库（1.6GB 超 GitHub 单文件限；fc 仓自带 .git 独立管理）
 factory_calib.zip
+
+# 261206 运行时产物（相对工作目录）：诊断帧／重定位失败转储 diagnostics/、会话产物 artifacts/
+# ——主程序的工作目录是 bin；测试以仓库根为工作目录时会落在仓库根上，都不入库
+/diagnostics/
+/artifacts/
