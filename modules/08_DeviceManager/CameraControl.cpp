@@ -307,21 +307,34 @@ private:
             uint64_t idx = pulse;
             const uint64_t periodL =
                 m_owner->m_sideTsPeriod[0].load(std::memory_order_relaxed);
-            if (m_owner->m_tvTsMode) {
-                // 261207 按相机时间戳数脉冲（JMW_FC_TVMODE=ts）：时间轴不怕物理丢帧——
-                // 交付计数丢一帧即错一拍（261206 真机一趟里相位翻 0~12 次）
-                idx = m_owner->m_tvClock.feed(leftBuf.timestamp, periodL).index;
-            }
-            frame.tvLeftSkew = (idx % 2) == 0;     // 偶=T 左斜（锚=首脉冲 T；锚点由 07 自纠偏兜底）
-            // 261207 T/V 管号诊断（只记录、不改行为；JMW_FC_TVDIAG=1 开）：交付帧的两种序号与时间戳
+            // 261207 T/V 管号诊断（只记录、不改行为；JMW_FC_TVDIAG=1 开）：每个交付帧记两种序号
+            //（交付计数 pulse／时间轴 idx）、时间轴的步进 inc、重新锚定 ra（0 无 1 首帧 2 时间戳
+            // 倒退 3 长间隔）、距上帧 dt、左右设备时间戳、外部周期估计 periodL 与时钟实际采用的
+            // 周期 puse（二者不同＝外部估计被成串丢帧带偏、时钟自估接管）、判法与贴上的管号——
+            // 凭这一行即可离线复算整条时间轴。诊断开着时缺省模式下也走一遍时间轴
+            //（m_tvClock 只在此处触碰，不参与缺省判法）。
             static const bool sTvDiag = [] {
                 const char* e = getenv("JMW_FC_TVDIAG");
                 return e != nullptr && e[0] == '1';
             }();
+            TvPulseClock::Step tsStep{};
+            if (m_owner->m_tvTsMode || sTvDiag)
+                tsStep = m_owner->m_tvClock.feed(leftBuf.timestamp, periodL);
+            if (m_owner->m_tvTsMode) {
+                // 261207 按相机时间戳数脉冲（JMW_FC_TVMODE=ts）：时间轴不怕物理丢帧——
+                // 交付计数丢一帧即错一拍（261206 真机一趟里相位翻 0~12 次）
+                idx = tsStep.index;
+            }
+            frame.tvLeftSkew = (idx % 2) == 0;     // 偶=T 左斜（锚=首脉冲 T；锚点由 07 自纠偏兜底）
             if (sTvDiag)
                 JMW_LOG_INFO("08-CameraControl",
-                             "[T/V诊断] fidL={} pulse={} idx={} tsL={} periodL={}",
-                             leftBuf.frameId, pulse, idx, leftBuf.timestamp, periodL);
+                             "[T/V诊断] dl fidL={} fidR={} pulse={} idx={} inc={} ra={} dt={} tsL={} tsR={} "
+                             "periodL={} puse={} mode={} lab={}",
+                             leftBuf.frameId, rightBuf.frameId, pulse, idx, tsStep.increment,
+                             static_cast<int>(tsStep.why), tsStep.dtNs,
+                             leftBuf.timestamp, rightBuf.timestamp, periodL, tsStep.periodNs,
+                             m_owner->m_tvTsMode ? "ts" : "cnt",
+                             frame.tvLeftSkew ? "T" : "V");
         }
         frame.leftGray  = leftBuf.image.clone();
         frame.rightGray = rightBuf.image.clone();

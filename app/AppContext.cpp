@@ -1019,7 +1019,7 @@ Scanner::Result AppContext::armScanSession(Scanner::ScanMode mode) {
             }();
             if (sTvDiag)
                 JMW_LOG_INFO("app-AppContext",
-                             "[T/V诊断] fidL={} fidR={} pulseEven={} tsL={} tsR={}",
+                             "[T/V诊断] push fidL={} fidR={} pulseEven={} tsL={} tsR={}",
                              frame.frameIdLeft, frame.frameIdRight,
                              frame.tvLeftSkew ? 1 : 0, frame.timestampLeft,
                              frame.timestampRight);

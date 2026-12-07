@@ -12,6 +12,8 @@
 #include "EnhancedFrame.h"
 #include "fc_executor.h"
 #include "fc_session_resume.h"   // 261206 会话内续采：会话帧号／已删位置索引／配置
+#include "fc_tv_image.h"         // 261207 T/V 管号诊断：激光线主方向角（图像判管号的独立估计）
+#include "fc_tv_img_worker.h"    // 261207 同上：后台算方向角的工作器（不占链线程）
 
 #include <cuda_runtime.h>
 #include <opencv2/core/cuda_stream_accessor.hpp>
@@ -2529,6 +2531,19 @@ int deriveTubeIdx(const Scanner::data::EnhancedFrame& f) {
     return static_cast<int>(f.frameId % 4);   // 0=T 1=V 2=C 3=D（四管 N 路取模）
 }
 
+/// 261207 T/V 管号诊断（只记录、不改行为；JMW_FC_TVDIAG=1 开）：在后台线程里对入链帧
+/// 左图裁剪区算激光线主方向角并记日志——T/V 两管的线方向近似镜像（T≈−60°、V≈+46°），
+/// 是不依赖温表／时间戳／交付计数的第三个独立估计。
+void logTvImageOrientation(int idx, uint64_t fid, const cv::Mat& roi) {
+    const auto t0 = std::chrono::steady_clock::now();
+    const scr::fc::TvImageOrientation o = scr::fc::tvLineOrientation(roi);   // 全限定：本文件的 fc:: 指向 Scanner::pipeline::fc
+    const double ms = std::chrono::duration<double, std::milli>(
+                          std::chrono::steady_clock::now() - t0).count();
+    JMW_LOG_INFO("07-FiveChain",
+                 "[T/V诊断] img idx={} fid={} theta={:.1f} coh={:.3f} npx={} ms={:.1f}",
+                 idx, fid, o.thetaDeg, o.coherence, o.brightPx, ms);
+}
+
 } // namespace
 
 // ---------------------------------------------------------------------------
@@ -2539,7 +2554,13 @@ struct FiveChainAdapter::RtBridge {
 
     explicit RtBridge(Scanner::data::SlotRing<Scanner::data::EnhancedFrame>& r,
                       size_t dropThreshold)
-        : grab(r, dropThreshold) {}
+        : imgWorker(&logTvImageOrientation, &scr::fc::setTvImgThreadProps),
+          grab(r, dropThreshold) {}
+    ~RtBridge() { imgWorker.stop(); }   // 先停诊断线程，再拆成员（261207）
+
+    // 261207 T/V 管号诊断：后台算入链帧左图的激光线主方向角（只记录；JMW_FC_TVDIAG=1
+    // 时 readFrame 提交）。忙时丢旧留新，永不占链线程。
+    scr::fc::TvImageWorker imgWorker;
 
     sched::GrabLatestSource<Scanner::data::EnhancedFrame> grab;
     std::atomic<bool> stopped{false};
@@ -2611,6 +2632,18 @@ struct FiveChainAdapter::RtBridge {
         } catch (...) { /* 诊断件失败静默 */ }
     }
 
+    /// 算法几何在原图上的裁剪区（cropToAlgo 同一公式——诊断在原帧上取同一块区域）
+    cv::Rect algoRoi(const cv::Mat& src, bool left) const {
+        if (algoW_ <= 0 || algoH_ <= 0 || src.cols < algoW_ || src.rows < algoH_)
+            return cv::Rect(0, 0, src.cols, src.rows);   // 不裁剪／尺寸不符＝整幅（cropToAlgo 此时直通或报空）
+        int x0 = (src.cols - algoW_) / 2, y0 = (src.rows - algoH_) / 2;
+        const int fx = left ? cropXL_ : cropXR_;
+        const int fy = left ? cropYL_ : cropYR_;
+        if (fx >= 0) x0 = fx;
+        if (fy >= 0) y0 = fy;
+        return cv::Rect(x0, y0, algoW_, algoH_);
+    }
+
     /// 居中裁剪到算法几何（与标定表几何一致——K/P/Q/激光表全 1688×1400）。
     /// 尺寸已符/裁剪关闭＝直通（浅拷）；不符＝居中 ROI 深拷（子矩阵连续性保算子安全）
     void cropToAlgo(const cv::Mat& src, cv::Mat& dst, bool left) {
@@ -2623,12 +2656,7 @@ struct FiveChainAdapter::RtBridge {
             dst = cv::Mat();       // 采集小于算法几何＝配置错——交上层零帧告警
             return;
         }
-        int x0 = (src.cols - algoW_) / 2, y0 = (src.rows - algoH_) / 2;
-        const int fx = left ? cropXL_ : cropXR_;
-        const int fy = left ? cropYL_ : cropYR_;
-        if (fx >= 0) x0 = fx;
-        if (fy >= 0) y0 = fy;
-        dst = src(cv::Rect(x0, y0, algoW_, algoH_)).clone();
+        dst = src(algoRoi(src, left)).clone();
     }
 
     void wire() {
@@ -2666,15 +2694,17 @@ struct FiveChainAdapter::RtBridge {
         src.readFrame = [this](int idx, bool left, cv::Mat& out, std::string& err) -> bool {
             if (left) {
                 std::shared_ptr<const Scanner::data::EnhancedFrame> f;
+                size_t skippedLast = 0;   // 本次取帧链跳过的帧数（261207 诊断 served 行）
                 for (;;) {
                     if (stopped.load(std::memory_order_acquire)) {
                         err = "rt bridge stopped";
                         return false;            // 墓碑：排水终止
                     }
-                    size_t sk = 0;
-                    f = grab.grabLatest(counter, sk);
+                    size_t skippedNow = 0;
+                    f = grab.grabLatest(counter, skippedNow);
                     if (f) {
-                        skippedTotal.fetch_add(sk, std::memory_order_relaxed);
+                        skippedTotal.fetch_add(skippedNow, std::memory_order_relaxed);
+                        skippedLast = skippedNow;
                         // 261206 暂停（链保活）：取到的帧丢弃不入链——续采之前的帧一律不要
                         if (paused.load(std::memory_order_acquire)) {
                             f.reset();
@@ -2693,14 +2723,16 @@ struct FiveChainAdapter::RtBridge {
                 s.keep = cur;
                 s.tubeIdx = deriveTubeIdx(*cur);
                 // 261206 T/V 管号诊断（只记录、不改行为；JMW_FC_TVDIAG=1 开）：每个入链帧的
-                // fc 帧序号／左相机帧号／原始管号——与 ch2 的匹配诊断行按 idx 对齐
+                // fc 帧序号／左相机帧号／原始管号——与 ch2 的匹配诊断行按 idx 对齐。
+                // 261207 补：sk＝本次取帧链跳过的帧数、nsk＝累计（链过载丢帧的逐帧口径）
                 static const bool tvDiag = [] {
                     const char* e = getenv("JMW_FC_TVDIAG");
                     return e != nullptr && e[0] == '1';
                 }();
                 if (tvDiag)
-                    JMW_LOG_INFO("07-FiveChain", "[T/V诊断] served idx={} fid={} raw={}",
-                                 idx, cur->frameId, s.tubeIdx);
+                    JMW_LOG_INFO("07-FiveChain", "[T/V诊断] served idx={} fid={} raw={} sk={} nsk={}",
+                                 idx, cur->frameId, s.tubeIdx, skippedLast,
+                                 skippedTotal.load(std::memory_order_relaxed));
                 // 261007 per-tube 路由诊断：帧计数＋管切换实时日志
                 {
                     const int ti = (s.tubeIdx >= 0 && s.tubeIdx < 4) ? s.tubeIdx : 0;
@@ -2730,6 +2762,11 @@ struct FiveChainAdapter::RtBridge {
                 }
                 if (!(cropL_.data == cur->grayL.data))
                     cropFrames_.fetch_add(1, std::memory_order_relaxed);
+                // 261207 T/V 管号诊断：左图裁剪区交后台线程算激光线主方向角（第三个独立
+                // 估计；只记录）。零拷贝——只传视图＋帧宿主；后台忙则丢旧留新，绝不拖链线程。
+                if (tvDiag && !cropL_.empty() && cur->grayL.type() == CV_8UC1)
+                    imgWorker.push(idx, cur->frameId, cur,
+                                   cur->grayL(algoRoi(cur->grayL, /*left=*/true)));
             }
             if (!cur) { err = "rt bridge: R before L"; return false; }
             out = left ? cropL_ : cropR_;      // 裁剪后视图（宿主＝桥成员，在飞安全）

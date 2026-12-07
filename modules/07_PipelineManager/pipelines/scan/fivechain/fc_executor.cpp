@@ -34,6 +34,25 @@
 namespace scr {
 namespace fc {
 
+// 261207 T/V 管号诊断：当前表匹配数在 1..此值的「小匹配帧」、以及「有匹配却没出点」的帧，各做一次换表对照（仅记录）。
+// 依据：管号贴错时错表通常配 0 对，偶尔配出极少量（沙盒约 30 对、真机 10~42 点）。
+constexpr int kTvDiagSmallMatch = 200;
+
+// 261207 T/V 管号诊断工作器的线程入口（声明见 fc_tv_img_worker.h）：低优先级让路算子链
+// ＋线程名。SetThreadDescription 自 Win10 1607 起才有——动态取，取不到就只设优先级。
+void setTvImgThreadProps() noexcept {
+#ifdef _WIN32
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+    using FnSetThreadDescription = HRESULT(WINAPI*)(HANDLE, PCWSTR);
+    const HMODULE k32 = GetModuleHandleW(L"kernel32.dll");
+    if (k32) {
+        const auto fn = reinterpret_cast<FnSetThreadDescription>(
+            reinterpret_cast<void*>(GetProcAddress(k32, "SetThreadDescription")));
+        if (fn) fn(GetCurrentThread(), L"fc_tvimg");
+    }
+#endif
+}
+
 // ============================================================================
 // 【P4】绑核＋优先级（默认开；JMW_AFFINITY=0 关——A/B 复证用）
 // ============================================================================
@@ -2445,6 +2464,7 @@ void FiveChainExecutor::applyLaserQualityGates_(FcJob* j, int slot,
 
 void FiveChainExecutor::ch2FullGpu_(FcJob* j) {
     calib::LaserMatchScanResultV3 mr;
+    int tvEffUsed = -1;   // 261207 诊断：本帧匹配时实际用的管号（本帧若触发相位翻转，tubeFor 事后已是新值）
     if (!j->readFail && j->front.success) {
         const int s = j->idx % iRingSlots_;
         const int nl = j->prod.interpL.interpCount;
@@ -2459,6 +2479,7 @@ void FiveChainExecutor::ch2FullGpu_(FcJob* j) {
                              cv::Rect(0, 0, nr, 1));
         const int tubeIdx = tvPhase_.tubeFor(
             h_.src_->cycles[static_cast<size_t>(j->idx)].tubeIdx);   // 261206 相位自纠偏后的生效管号
+        tvEffUsed = tubeIdx;
         // 等 1b 的 D2D 拷贝完成（跨流事件）——之后 cS_ 流才可读环槽
         cudaStreamWaitEvent(cv::cuda::StreamAccessor::getStream(cS_),
                             evIRing_[static_cast<size_t>(s)], 0);
@@ -2505,8 +2526,9 @@ void FiveChainExecutor::ch2FullGpu_(FcJob* j) {
             }();
             if (tvDiag)
                 JMW_LOG_INFO("07-FiveChain",
-                             "[T/V诊断] match idx={} eff={} cur={} oth={} st={}",
-                             j->idx, tubeIdx, curCount, othCount, tvPhase_.flip());
+                             "[T/V诊断] match idx={} raw={} eff={} cur={} oth={} st={}",
+                             j->idx, h_.src_->cycles[static_cast<size_t>(j->idx)].tubeIdx, tubeIdx,
+                              curCount, othCount, tvPhase_.flip());
         } else {
             tvPhase_.note(0, 0);                     // 缺表：无信息
             mr.success = false;
@@ -2617,6 +2639,77 @@ void FiveChainExecutor::ch2FullGpu_(FcJob* j) {
             j->prod.rowResidMedPx = 0.0;
             j->prod.dispMedPx = medianOf(hDisp_);
         }
+    }
+    // 261207 T/V 管号诊断②（只记录、不改行为；JMW_FC_TVDIAG=1 开）：逐帧激光重建结果 rec 行
+    //（匹配数、左右目提取的激光点数、三维点数、没出点的原因 why、门后点的深度分布）＋
+    //「小匹配帧」的换表对照 oth2——管号贴错时错表通常配 0 对，偶尔配出极少量（真机
+    // 10~42 点、沙盒约 30 对）：那正是「垂直于表面的几行噪点」。自纠偏只在当前表为 0 时
+    // 才换表试，这类帧现有逻辑当成「管号对」直接用掉；此处仅诊断补一次对照。
+    // ⚠ 必须放在重建与视差统计之后——匹配结果是算子内部缓冲的视图，再一次 Execute 会
+    // 覆写；环槽在本函数末尾才放行，此时视图仍有效。why 由函数末尾仍在的量推出
+    //（0 出点 1 读图失败 2 前段失败 3 缺温表 4 匹配算子失败 5 匹配 0 对 6 重建无产出
+    // 7 质量门全拦）。
+    static const bool tvDiagRec = [] {
+        const char* e = getenv("JMW_FC_TVDIAG");
+        return e != nullptr && e[0] == '1';
+    }();
+    if (tvDiagRec) {
+        const int rawTube = h_.src_->cycles[static_cast<size_t>(j->idx)].tubeIdx;
+        // eff＝本帧匹配时实际用的管号。本帧若触发了自纠偏翻转，tubeFor 事后已是新值——
+        // 那种帧本帧的点出自「另一张表」，按匹配时的管号记，真值才推得对
+        const int eff = tvEffUsed;
+        const bool flippedHere = eff >= 0 && tvPhase_.tubeFor(rawTube) != eff;
+        const bool runnable = !j->readFail && j->front.success;
+        const bool hasTable = eff >= 0 && static_cast<bool>(h_.tableFor(eff));
+        const int m = j->prod.laserMatched;
+        const int p = j->prod.laserPoints3D;
+        // 换表对照的标量先取自本帧实际用的那次结果（oth2 的 Execute 会覆写内部状态）
+        const int tl = mr.totalLeftPoints, tr = mr.totalRightPoints;
+        const int seg = mr.trackTotal, dg = mr.dispGateDropped;
+        int oth2 = -1;
+        // 对照条件：小匹配帧，或「有匹配却没出点」的帧——错表不只会配出极少量（噪点行），
+        // 也会配出大量过不了质量门的垃圾匹配（回放实证 98 帧：匹配上千、三维点 0）。
+        // 不做对照就分不清「管号错」和「管号对但被门拦」，真值无从谈起。
+        if (runnable && hasTable && tvRetryOn_ && !flippedHere && (eff == 0 || eff == 1)
+            && m > 0 && (m <= kTvDiagSmallMatch || p <= 0)) {
+            const int s = j->idx % iRingSlots_;
+            const int nl = j->prod.interpL.interpCount;
+            const int nr = j->prod.interpR.interpCount;
+            cv::cuda::GpuMat vPL(iRingPtsL_[static_cast<size_t>(s)], cv::Rect(0, 0, nl, 1));
+            cv::cuda::GpuMat vIL(iRingIdsL_[static_cast<size_t>(s)], cv::Rect(0, 0, nl, 1));
+            cv::cuda::GpuMat vPR(iRingPtsR_[static_cast<size_t>(s)], cv::Rect(0, 0, nr, 1));
+            cv::cuda::GpuMat vIR(iRingIdsR_[static_cast<size_t>(s)], cv::Rect(0, 0, nr, 1));
+            matchFull_->SetTempTable(h_.tableFor(eff ^ 1));
+            matchFull_->SetCurrentTemperature(
+                fcLaserTableTemp_(j->prod.temperature, h_.cfg_.runtime.nominalTemperature));
+            oth2 = matchFull_->Execute(vPL, vIL, vPR, vIR, cS_).matchedCount;
+        }
+        int why = 0;
+        if (p <= 0) {
+            if (j->readFail) why = 1;
+            else if (!j->front.success) why = 2;
+            else if (!hasTable) why = 3;
+            else if (!mr.success) why = 4;
+            else if (m <= 0) why = 5;
+            else if (j->eSlot < 0) why = 6;
+            else why = 7;
+        }
+        float zMed = 0.f, zMin = 0.f, zMax = 0.f;   // E 块＝连续 xyz（门后口径）
+        if (p > 0 && j->eSlot >= 0 && j->eCount > 0) {
+            const float* eb = eBlocks_[static_cast<size_t>(j->eSlot)];
+            tvZScratch_.clear();
+            for (int q = 0; q < j->eCount; ++q) tvZScratch_.push_back(eb[3 * q + 2]);
+            const size_t n = tvZScratch_.size();
+            std::nth_element(tvZScratch_.begin(), tvZScratch_.begin() + static_cast<long>(n / 2),
+                             tvZScratch_.end());
+            zMed = tvZScratch_[n / 2];
+            zMin = *std::min_element(tvZScratch_.begin(), tvZScratch_.end());
+            zMax = *std::max_element(tvZScratch_.begin(), tvZScratch_.end());
+        }
+        JMW_LOG_INFO("07-FiveChain",
+                     "[T/V诊断] rec idx={} eff={} m={} tl={} tr={} seg={} dg={} p={} why={} oth2={} "
+                     "zmed={:.1f} zmin={:.1f} zmax={:.1f}",
+                     j->idx, eff, m, tl, tr, seg, dg, p, why, oth2, zMed, zMin, zMax);
     }
     // 环槽放行（匹配已消费环槽数据——此后 1b 可覆写该槽）
     iRingDone_.store(j->idx);
