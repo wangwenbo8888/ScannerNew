@@ -1011,6 +1011,18 @@ Scanner::Result AppContext::armScanSession(Scanner::ScanMode mode) {
             // 261109 帧温改用帧自带打点（08 转发时同步记录 tempC/tempTs）；
             // -1=未收到温度帧→25℃ 缺省档（260831 口径不变）
             const double tempC = (frame.tempC >= 0.0) ? frame.tempC : 25.0;
+            // 261206 T/V 管号诊断（只记录、不改行为；JMW_FC_TVDIAG=1 开）：逐帧记相机帧号、
+            // 设备时间戳与交付计数奇偶（tvLeftSkew＝偶脉冲＝T）——验证「按时间戳数脉冲」能否定管号
+            static const bool sTvDiag = [] {
+                const char* e = getenv("JMW_FC_TVDIAG");
+                return e != nullptr && e[0] == '1';
+            }();
+            if (sTvDiag)
+                JMW_LOG_INFO("app-AppContext",
+                             "[T/V诊断] fidL={} fidR={} pulseEven={} tsL={} tsR={}",
+                             frame.frameIdLeft, frame.frameIdRight,
+                             frame.tvLeftSkew ? 1 : 0, frame.timestampLeft,
+                             frame.timestampRight);
             scanWf_->pushSessionFrame(frame.leftGray, frame.rightGray, tempC, frame.frameId,
                                       frame.tvKnown, frame.tvLeftSkew, dm->captureMode());
         } else if (scanWf_) {

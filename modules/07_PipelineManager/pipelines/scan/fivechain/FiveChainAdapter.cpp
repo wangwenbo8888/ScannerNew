@@ -2692,6 +2692,15 @@ struct FiveChainAdapter::RtBridge {
                 Slot& s = ring[static_cast<size_t>(idx) % kRing];
                 s.keep = cur;
                 s.tubeIdx = deriveTubeIdx(*cur);
+                // 261206 T/V 管号诊断（只记录、不改行为；JMW_FC_TVDIAG=1 开）：每个入链帧的
+                // fc 帧序号／左相机帧号／原始管号——与 ch2 的匹配诊断行按 idx 对齐
+                static const bool tvDiag = [] {
+                    const char* e = getenv("JMW_FC_TVDIAG");
+                    return e != nullptr && e[0] == '1';
+                }();
+                if (tvDiag)
+                    JMW_LOG_INFO("07-FiveChain", "[T/V诊断] served idx={} fid={} raw={}",
+                                 idx, cur->frameId, s.tubeIdx);
                 // 261007 per-tube 路由诊断：帧计数＋管切换实时日志
                 {
                     const int ti = (s.tubeIdx >= 0 && s.tubeIdx < 4) ? s.tubeIdx : 0;

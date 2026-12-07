@@ -2473,6 +2473,8 @@ void FiveChainExecutor::ch2FullGpu_(FcJob* j) {
             matchFull_->SetCurrentTemperature(
                 fcLaserTableTemp_(j->prod.temperature, h_.cfg_.runtime.nominalTemperature));
             mr = matchFull_->Execute(vPL, vIL, vPR, vIR, cS_);
+            const int curCount = mr.matchedCount;   // 261206 诊断：当前表（第一遍）的匹配数
+            int othCount = -1;                      // 261206 诊断：另一张表重试的匹配数（未重试＝-1）
             // 261206 T/V 相位自纠偏（fc_tv_phase.h）：当前表匹配为 0 → 另一张表同帧重试
             //（整体版前后段同在此线程；环槽视图在本帧被 ch2 消费前有效）。两表都零＝激光
             // 不可见，无信息；「当前 0、另一张 >0」连续 3 帧即翻转相位，翻转那一帧起用
@@ -2484,6 +2486,7 @@ void FiveChainExecutor::ch2FullGpu_(FcJob* j) {
                     fcLaserTableTemp_(j->prod.temperature, h_.cfg_.runtime.nominalTemperature));
                 calib::LaserMatchScanResultV3 mr2 =
                     matchFull_->Execute(vPL, vIL, vPR, vIR, cS_);
+                othCount = mr2.matchedCount;
                 if (tvPhase_.note(mr.matchedCount, mr2.matchedCount)) {
                     JMW_LOG_WARN("07-FiveChain",
                                  "[FC-TVPHASE] T/V 管号相位自纠偏：翻转（帧 {}；当前表匹配 {}、"
@@ -2494,6 +2497,16 @@ void FiveChainExecutor::ch2FullGpu_(FcJob* j) {
             } else {
                 tvPhase_.note(mr.matchedCount, 0);   // 有匹配＝相位对的证据（连胜清零）
             }
+            // 261206 T/V 管号诊断（只记录、不改行为；JMW_FC_TVDIAG=1 开）：本帧实际用的管号 eff、
+            // 当前表／另一张表的匹配数、处理后的相位 st——cur>0＝管号对；cur==0 且 oth>0＝真管号是另一根
+            static const bool tvDiag = [] {
+                const char* e = getenv("JMW_FC_TVDIAG");
+                return e != nullptr && e[0] == '1';
+            }();
+            if (tvDiag)
+                JMW_LOG_INFO("07-FiveChain",
+                             "[T/V诊断] match idx={} eff={} cur={} oth={} st={}",
+                             j->idx, tubeIdx, curCount, othCount, tvPhase_.flip());
         } else {
             tvPhase_.note(0, 0);                     // 缺表：无信息
             mr.success = false;
