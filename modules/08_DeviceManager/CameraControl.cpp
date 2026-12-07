@@ -300,10 +300,28 @@ private:
         //    丢组（stale 侧等待真伙伴）不丢脉冲；物理丢帧会滑相——与原法同险，
         //    不劣化。
         {
+            // 交付脉冲计数（缺省口径；ts 模式下照常累加——诊断对照与回退用）
             const uint64_t pulse =
                 m_owner->m_tvPulseCount.fetch_add(1, std::memory_order_relaxed);
             frame.tvKnown = true;
-            frame.tvLeftSkew = (pulse % 2) == 0;   // 偶脉冲=T 左斜（锚=首脉冲 T）
+            uint64_t idx = pulse;
+            const uint64_t periodL =
+                m_owner->m_sideTsPeriod[0].load(std::memory_order_relaxed);
+            if (m_owner->m_tvTsMode) {
+                // 261207 按相机时间戳数脉冲（JMW_FC_TVMODE=ts）：时间轴不怕物理丢帧——
+                // 交付计数丢一帧即错一拍（261206 真机一趟里相位翻 0~12 次）
+                idx = m_owner->m_tvClock.feed(leftBuf.timestamp, periodL).index;
+            }
+            frame.tvLeftSkew = (idx % 2) == 0;     // 偶=T 左斜（锚=首脉冲 T；锚点由 07 自纠偏兜底）
+            // 261207 T/V 管号诊断（只记录、不改行为；JMW_FC_TVDIAG=1 开）：交付帧的两种序号与时间戳
+            static const bool sTvDiag = [] {
+                const char* e = getenv("JMW_FC_TVDIAG");
+                return e != nullptr && e[0] == '1';
+            }();
+            if (sTvDiag)
+                JMW_LOG_INFO("08-CameraControl",
+                             "[T/V诊断] fidL={} pulse={} idx={} tsL={} periodL={}",
+                             leftBuf.frameId, pulse, idx, leftBuf.timestamp, periodL);
         }
         frame.leftGray  = leftBuf.image.clone();
         frame.rightGray = rightBuf.image.clone();
@@ -349,7 +367,15 @@ private:
 // 构造 / 析构
 // ============================================================================
 CameraControl::CameraControl(const StereoPairConfig& config)
-    : m_config(config) {}
+    : m_config(config) {
+    // 261207 管号判法：缺省＝交付脉冲计数（旧行为）；JMW_FC_TVMODE=ts ＝按相机时间戳数脉冲
+    //（TvPulseClock.h）——时间轴不怕物理丢帧，锚点由 07 自纠偏兜底
+    const char* e = getenv("JMW_FC_TVMODE");
+    m_tvTsMode = (e != nullptr && std::strcmp(e, "ts") == 0);
+    if (m_tvTsMode)
+        JMW_LOG_INFO("08-CameraControl",
+                     "[T/V] 管号判法=按相机时间戳数脉冲（JMW_FC_TVMODE=ts）；缺省为交付脉冲计数");
+}
 
 CameraControl::~CameraControl() {
     if (m_isOpen) close();
