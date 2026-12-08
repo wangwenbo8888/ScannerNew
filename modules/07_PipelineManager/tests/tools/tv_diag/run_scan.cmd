@@ -82,7 +82,8 @@ echo.
 set "T0=%TIME%"
 LeadScannerK2.exe
 set "RC=%ERRORLEVEL%"
-set "STAMP=%DATE:~0,4%%DATE:~5,2%%DATE:~8,2%_%TIME:~0,2%%TIME:~3,2%%TIME:~6,2%"
+rem date in a locale-tolerant way: "2026/12/08 <weekday>" or "2026-12-08" -> yyyymmdd (the first three number groups)
+for /f "tokens=1-3 delims=/-. " %%A in ("%DATE%") do set "STAMP=%%A%%B%%C_%TIME:~0,2%%TIME:~3,2%%TIME:~6,2%"
 set "STAMP=%STAMP: =0%"
 set "F=%OUT%\exit_%STAMP%.txt"
 rem (each redirection goes FIRST on purpose: a digit right before ">" would be read as a handle number)
