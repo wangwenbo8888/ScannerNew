@@ -290,7 +290,9 @@ private:
         frame.timestamp = 0;
         frame.timestampLeft = leftBuf.timestamp;    // 设备原始时间戳（方案B 可观测性）
         frame.timestampRight = rightBuf.timestamp;
-        // —— T/V 激光组判定（261030 改交付脉冲计数法）：每个成功配对交付帧＝
+        // —— T/V 激光组判定。261208 起缺省＝按相机时间戳数脉冲（m_tvTsMode，见构造函数）；下面这段
+        //    交付计数法的说明保留作历史与回退口径（JMW_FC_TVMODE=cnt）。
+        //    （261030 改交付脉冲计数法）：每个成功配对交付帧＝
         //    一个激光脉冲，脉冲序＝交付计数（偶=T 左斜，锚=首交付脉冲 T）。
         //    【原时间戳奇偶法根因失效】：相机 ts 每 tick 4.166ms 而实际交付帧
         //    间隔 16.67ms（=4 tick）——idx=(ts−t₀)/周期 每帧恒 +4 → 奇偶恒定
@@ -300,7 +302,7 @@ private:
         //    丢组（stale 侧等待真伙伴）不丢脉冲；物理丢帧会滑相——与原法同险，
         //    不劣化。
         {
-            // 交付脉冲计数（缺省口径；ts 模式下照常累加——诊断对照与回退用）
+            // 交付脉冲计数（回退判法 JMW_FC_TVMODE=cnt 所用；时间戳模式下照常累加——诊断对照用）
             const uint64_t pulse =
                 m_owner->m_tvPulseCount.fetch_add(1, std::memory_order_relaxed);
             frame.tvKnown = true;
@@ -311,8 +313,8 @@ private:
             //（交付计数 pulse／时间轴 idx）、时间轴的步进 inc、重新锚定 ra（0 无 1 首帧 2 时间戳
             // 倒退 3 长间隔）、距上帧 dt、左右设备时间戳、外部周期估计 periodL 与时钟实际采用的
             // 周期 puse（二者不同＝外部估计被成串丢帧带偏、时钟自估接管）、判法与贴上的管号——
-            // 凭这一行即可离线复算整条时间轴。诊断开着时缺省模式下也走一遍时间轴
-            //（m_tvClock 只在此处触碰，不参与缺省判法）。
+            // 凭这一行即可离线复算整条时间轴。诊断开着时回退判法下也走一遍时间轴（对照用；
+            // 回退判法下 m_tvClock 只在此处触碰，不参与判管号）。
             static const bool sTvDiag = [] {
                 const char* e = getenv("JMW_FC_TVDIAG");
                 return e != nullptr && e[0] == '1';
@@ -321,7 +323,7 @@ private:
             if (m_owner->m_tvTsMode || sTvDiag)
                 tsStep = m_owner->m_tvClock.feed(leftBuf.timestamp, periodL);
             if (m_owner->m_tvTsMode) {
-                // 261207 按相机时间戳数脉冲（JMW_FC_TVMODE=ts）：时间轴不怕物理丢帧——
+                // 按相机时间戳数脉冲（缺省；261207 实现、261208 设为缺省）：时间轴不怕物理丢帧——
                 // 交付计数丢一帧即错一拍（261206 真机一趟里相位翻 0~12 次）
                 idx = tsStep.index;
             }
@@ -381,13 +383,14 @@ private:
 // ============================================================================
 CameraControl::CameraControl(const StereoPairConfig& config)
     : m_config(config) {
-    // 261207 管号判法：缺省＝交付脉冲计数（旧行为）；JMW_FC_TVMODE=ts ＝按相机时间戳数脉冲
-    //（TvPulseClock.h）——时间轴不怕物理丢帧，锚点由 07 自纠偏兜底
-    const char* e = getenv("JMW_FC_TVMODE");
-    m_tvTsMode = (e != nullptr && std::strcmp(e, "ts") == 0);
-    if (m_tvTsMode)
-        JMW_LOG_INFO("08-CameraControl",
-                     "[T/V] 管号判法=按相机时间戳数脉冲（JMW_FC_TVMODE=ts）；缺省为交付脉冲计数");
+    // 261208 管号判法（人工裁定）：缺省＝按相机时间戳数脉冲（TvPulseClock.h；真机 7 趟／9 次⑤重置
+    // 验证：自纠偏 0 翻转、处理帧管号全部正确）；JMW_FC_TVMODE=cnt 回到交付脉冲计数（261030~261208
+    // 的缺省，留作回退口）。锚点（重新开始触发后首脉冲是哪根管）无设备侧来源——整体版臂由 07 自纠偏兜底。
+    m_tvTsMode = tvTimestampModeFromEnv(getenv("JMW_FC_TVMODE"));
+    JMW_LOG_INFO("08-CameraControl", "[T/V] 管号判法={}（{}）",
+                 m_tvTsMode ? "按相机时间戳数脉冲" : "交付脉冲计数",
+                 m_tvTsMode ? "缺省；JMW_FC_TVMODE=cnt 可回到交付脉冲计数"
+                            : "JMW_FC_TVMODE=cnt 显式回退——缺省已是按相机时间戳数脉冲");
 }
 
 CameraControl::~CameraControl() {

@@ -115,6 +115,17 @@ TEST(TvPulseClock, ExplicitResetReanchors) {
     EXPECT_EQ(c.index(), 0u);
 }
 
+TEST(TvPulseClock, TimestampModeIsTheDefaultAndCountingIsTheOptOut) {
+    // 261208 人工裁定（真机 7 趟验证通过）：按相机时间戳数脉冲＝缺省判法；
+    // JMW_FC_TVMODE=cnt 是回到「交付脉冲计数」的回退口；未设／为空／认不出的值一律按缺省
+    using Scanner::device::tvTimestampModeFromEnv;
+    EXPECT_TRUE(tvTimestampModeFromEnv(nullptr));
+    EXPECT_TRUE(tvTimestampModeFromEnv("ts"));
+    EXPECT_TRUE(tvTimestampModeFromEnv(""));
+    EXPECT_TRUE(tvTimestampModeFromEnv("whatever"));
+    EXPECT_FALSE(tvTimestampModeFromEnv("cnt"));
+}
+
 TEST(TvPulseClock, StepReportsWhyAndDelta) {
     // 诊断可观测性（261207）：每步给出「为什么重新锚定」与「距上一帧的时间差」——
     // 真机排障时日志要能离线逐步复算时间轴

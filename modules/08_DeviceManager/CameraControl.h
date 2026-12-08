@@ -11,7 +11,7 @@
 #endif
 #include "IScannerCamera.h"
 #include "GalaxyIncludes.h"
-#include "TvPulseClock.h"   // 261207 按相机时间戳数脉冲（JMW_FC_TVMODE=ts；纯逻辑）
+#include "TvPulseClock.h"   // 按相机时间戳数脉冲（261207 实现、261208 起缺省判法；纯逻辑）
 
 #include <mutex>
 #include <atomic>
@@ -149,9 +149,10 @@ private:
     // 交付帧周期 16.67ms（4 tick）→idx 每帧恒+4 奇偶不翻转）。每个成功配对
     // 交付帧＝一脉冲，偶=T 左斜（锚=首交付脉冲）——与 ts 语义解耦
     std::atomic<uint64_t> m_tvPulseCount{0};     // 成功配对交付计数（偶=T）
-    // 261207 按相机时间戳数脉冲（JMW_FC_TVMODE=ts 显式开；缺省仍用上面的交付计数＝旧行为）：
-    // 相邻交付帧的脉冲序号差＝round(Δt/周期)——时间轴不怕物理丢帧（见 TvPulseClock.h）。
-    // 锚点（重新开始触发后首脉冲是哪根管）未知，由 07 的自纠偏在数帧内定下。
+    // 按相机时间戳数脉冲（261207 实现；261208 人工裁定为**缺省**，JMW_FC_TVMODE=cnt 回到上面的
+    // 交付计数）：相邻交付帧的脉冲序号差＝round(Δt/周期)——时间轴不怕物理丢帧（见 TvPulseClock.h）。
+    // 锚点（重新开始触发后首脉冲是哪根管）无设备侧来源——整体版臂由 07 的自纠偏兜底（真机
+    // 261208：每次重新开扫首脉冲＝T，7 趟无需翻转）。
     bool m_tvTsMode = false;
     TvPulseClock m_tvClock;                      // 仅配对交付线程触碰（同 m_tvPulseCount 口径）
 
