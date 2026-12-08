@@ -103,4 +103,11 @@ if(BUILD_TESTS)
         add_test(NAME ${tname} COMMAND ${tname})
         jmw_deploy_crt(${tname})
     endforeach()
+    # 261208 回归：实时链＋T/V 管号诊断开关（真机直通几何 1688×1400）。诊断开关是首次入链时
+    # 初始化的静态量，须在进程启动前设好，故单独注册一条带环境变量的 ctest（沙盒根同
+    # test_fc_replay，由 JMW_FC_SANDBOX 提供；数据不全时该用例跳过）。
+    # 背景：该诊断曾因裁剪区越界抛 cv::Exception 把进程带崩（真机 261208「点启停即崩」）。
+    add_test(NAME test_fc_replay_tvdiag
+             COMMAND test_fc_replay --gtest_filter=FcReplay.RealtimeChainTubeDiagPassthroughGeometry)
+    set_tests_properties(test_fc_replay_tvdiag PROPERTIES ENVIRONMENT "JMW_FC_RT=1;JMW_FC_TVDIAG=1")
 endif()

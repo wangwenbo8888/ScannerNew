@@ -548,6 +548,7 @@ private:
     TvPhaseGuard tvPhase_{3};
     bool tvRetryOn_ = false;
     std::vector<float> tvZScratch_;             // 261207 诊断 rec 行：门后点深度取中位数的暂存（匹配线程私有）
+    std::atomic<uint32_t> tvDiagErr_{0};        // 261207 诊断 rec 行出错的告警次数（只告警一次）
     std::unique_ptr<calib::LaserReconstructCuda> reconGpu_;
     cv::cuda::Stream cS_{cudaStreamNonBlocking};   // ch2 全GPU臂专用流（捕获流：非阻塞，见 upS_ 注）
     std::vector<cv::cuda::GpuMat> iRingPtsL_, iRingIdsL_, iRingPtsR_, iRingIdsR_;

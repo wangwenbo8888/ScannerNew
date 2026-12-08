@@ -2653,7 +2653,10 @@ void FiveChainExecutor::ch2FullGpu_(FcJob* j) {
         const char* e = getenv("JMW_FC_TVDIAG");
         return e != nullptr && e[0] == '1';
     }();
-    if (tvDiagRec) {
+    // 诊断件不得影响产线：块内任何异常只告警一次（261208 真机回归——另一处诊断曾因异常把进程
+    // 带崩）。换表对照若中途抛出，匹配器的温表停在另一张——下一帧首遍 Execute 前总会重设，无残留。
+    if (tvDiagRec)
+        try {
         const int rawTube = h_.src_->cycles[static_cast<size_t>(j->idx)].tubeIdx;
         // eff＝本帧匹配时实际用的管号。本帧若触发了自纠偏翻转，tubeFor 事后已是新值——
         // 那种帧本帧的点出自「另一张表」，按匹配时的管号记，真值才推得对
@@ -2710,6 +2713,13 @@ void FiveChainExecutor::ch2FullGpu_(FcJob* j) {
                      "[T/V诊断] rec idx={} eff={} m={} tl={} tr={} seg={} dg={} p={} why={} oth2={} "
                      "zmed={:.1f} zmin={:.1f} zmax={:.1f}",
                      j->idx, eff, m, tl, tr, seg, dg, p, why, oth2, zMed, zMin, zMax);
+    } catch (const std::exception& e) {
+        if (tvDiagErr_.fetch_add(1, std::memory_order_relaxed) == 0)
+            JMW_LOG_WARN("07-FiveChain",
+                         "[T/V诊断] 逐帧重建诊断出错，该诊断停用（仅告警一次）: {}", e.what());
+    } catch (...) {
+        if (tvDiagErr_.fetch_add(1, std::memory_order_relaxed) == 0)
+            JMW_LOG_WARN("07-FiveChain", "[T/V诊断] 逐帧重建诊断出错，该诊断停用（仅告警一次）");
     }
     // 环槽放行（匹配已消费环槽数据——此后 1b 可覆写该槽）
     iRingDone_.store(j->idx);

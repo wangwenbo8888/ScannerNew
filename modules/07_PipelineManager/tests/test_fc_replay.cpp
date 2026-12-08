@@ -6465,3 +6465,71 @@ TEST(FcReplay, NoiseDump) {
     std::printf("## NoiseDump: frames %d  fusedFrames %d  fusedInputPts %lld  fusedVoxels %zu  → %s\n",
                 n, fusedFrames, fusedPts, m, out.string().c_str());
 }
+
+// ============================================================================
+// 【261208 回归】实时链＋T/V 管号诊断开关，采集几何＝算法几何（真机形态：相机 ROI 设为
+// 1688×1400，入链直通、不走裁剪）。
+// 背景：261207 晚加的图像方向角诊断在入链处取「左图裁剪区」时漏了「不需要裁剪」的前提——直通帧
+// 仍套用分眼纵向偏移（缺省 102）→ 矩形 (0,102,1688,1400) 越界 → cv::Exception 落在链线程
+// 无人接 → std::terminate（退出码 3、无转储）。261208 真机两次「点启停即崩」即此。
+// 此前两处验证都碰不到：回放夹具不走实时桥；实时链用例只喂过 2048×1536（矩形合法）且没开诊断。
+// env：JMW_FC_RT=1（实时链家族）＋JMW_FC_TVDIAG=1——开关是首次入链时初始化的静态量，须在进程
+// 启动前设好；ctest 另注册 test_fc_replay_tvdiag 带这两个环境变量。
+// 预期：诊断开着、直通几何喂帧，链存活＋干净停（修复前：进程 abort）。
+// ============================================================================
+TEST(FcReplay, RealtimeChainTubeDiagPassthroughGeometry) {
+    if (getenv("JMW_FC_RT") == nullptr)
+        GTEST_SKIP() << "JMW_FC_RT=1 未设";
+    const char* diag = getenv("JMW_FC_TVDIAG");
+    ASSERT_NE(diag, nullptr) << "本用例须在 JMW_FC_TVDIAG=1 下运行，否则什么也没验证";
+    ASSERT_EQ(std::string(diag), "1") << "本用例须在 JMW_FC_TVDIAG=1 下运行，否则什么也没验证";
+
+    const fs::path sb = locateSandbox();
+    // 本用例登记进了 ctest：沙盒数据不全时跳过（不是失败）
+    std::error_code sbEc;
+    if (sb.empty() || !fs::exists(sb / "date_in/laser-mark1688-1006/ALL_raw/meta.json", sbEc))
+        GTEST_SKIP() << "沙盒数据不全（JMW_FC_SANDBOX 未指到含 date_in/laser-mark1688-1006 的沙盒）";
+    ASSERT_FALSE(sb.empty()) << "沙盒根未定位（JMW_FC_SANDBOX 或 CWD 向上搜索）";
+    ReplayRig rig;
+    std::string err;
+    ASSERT_TRUE(buildRig(sb, rig, err)) << err;
+
+    Scanner::data::SlotRing<Scanner::data::EnhancedFrame> ring(4);
+    auto adapter = std::make_unique<Scanner::pipeline::FiveChainAdapter>(
+        Scanner::pipeline::FiveChainConfig{}, *rig.obs, nullptr, nullptr,
+        &rig.operators);
+    adapter->attachCalib(rig.tc.K1, rig.tc.D1, rig.tc.K2, rig.tc.D2,
+                         rig.tc.W, rig.tc.H, rig.tc.laserTable);
+    auto sr = adapter->startRealtime(ring, 0);
+    ASSERT_TRUE(sr.success) << "startRealtime 失败: " << sr.message;
+
+    const int N = std::min(30, rig.total);
+    const size_t frameBytes =
+        static_cast<size_t>(rig.rawW) * static_cast<size_t>(rig.rawH);
+    for (int i = 0; i < N; ++i) {
+        auto f = std::make_shared<Scanner::data::EnhancedFrame>();
+        f->frameId = static_cast<uint64_t>(i);
+        // 真机 261208 形态：相机 ROI＝算法几何 → 帧原样入链（桥直通）
+        f->grayL = cv::Mat(rig.rawH, rig.rawW, CV_8UC1,
+                           rig.rawL.data() + frameBytes * static_cast<size_t>(i)).clone();
+        f->grayR = cv::Mat(rig.rawH, rig.rawW, CV_8UC1,
+                           rig.rawR.data() + frameBytes * static_cast<size_t>(i)).clone();
+        ASSERT_EQ(f->grayL.cols, rig.tc.W) << "本用例的前提是直通几何（帧宽＝算法宽）";
+        ASSERT_EQ(f->grayL.rows, rig.tc.H) << "本用例的前提是直通几何（帧高＝算法高）";
+        f->temperature = 25.0;
+        f->tvKnown = true;
+        f->tvLeftSkew = (i % 2 == 0);
+        f->scanMode = Scanner::ScanMode::MarkerPlusLaser;
+        f->snapshot.R1 = rig.tc.R1; f->snapshot.R2 = rig.tc.R2;
+        f->snapshot.P1 = rig.tc.P1; f->snapshot.P2 = rig.tc.P2;
+        f->snapshot.Q = rig.tc.Q;
+        f->snapshot.stereoTier = 35;
+        f->snapshot.laserTier = 35;
+        ring.write(f);
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    // 尾帧走完全链＋后台方向角线程算完
+    std::this_thread::sleep_for(std::chrono::milliseconds(2000));
+    adapter->stopRealtime();
+    SUCCEED() << "实时链＋T/V 管号诊断（直通几何）" << N << " 帧存活＋干净停（261208 回归）";
+}

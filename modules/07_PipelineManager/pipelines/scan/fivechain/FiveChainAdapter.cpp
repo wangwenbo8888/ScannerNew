@@ -2561,6 +2561,7 @@ struct FiveChainAdapter::RtBridge {
     // 261207 T/V 管号诊断：后台算入链帧左图的激光线主方向角（只记录；JMW_FC_TVDIAG=1
     // 时 readFrame 提交）。忙时丢旧留新，永不占链线程。
     scr::fc::TvImageWorker imgWorker;
+    std::atomic<uint32_t> tvImgDiagErr_{0};   // 该诊断提交失败的告警次数（只告警一次）
 
     sched::GrabLatestSource<Scanner::data::EnhancedFrame> grab;
     std::atomic<bool> stopped{false};
@@ -2632,10 +2633,16 @@ struct FiveChainAdapter::RtBridge {
         } catch (...) { /* 诊断件失败静默 */ }
     }
 
-    /// 算法几何在原图上的裁剪区（cropToAlgo 同一公式——诊断在原帧上取同一块区域）
+    /// 算法几何在原图上的裁剪区——与 cropToAlgo 同一判定：
+    /// 裁剪关闭／尺寸已符／采集小于算法几何 ＝ 不裁剪，返回整幅。
+    /// ⚠ 直通帧不能再套分眼偏移（261208 真机回归）：相机 ROI 设成算法几何 1688×1400 时帧原样
+    /// 入链，诊断取区若仍加缺省纵向偏移 102 → 矩形越界 → cv::Exception 落在链线程无人接 → 进程中止。
     cv::Rect algoRoi(const cv::Mat& src, bool left) const {
-        if (algoW_ <= 0 || algoH_ <= 0 || src.cols < algoW_ || src.rows < algoH_)
-            return cv::Rect(0, 0, src.cols, src.rows);   // 不裁剪／尺寸不符＝整幅（cropToAlgo 此时直通或报空）
+        if (algoW_ <= 0 || algoH_ <= 0
+            || (src.cols == algoW_ && src.rows == algoH_)
+            || src.cols < algoW_ || src.rows < algoH_) {
+            return cv::Rect(0, 0, src.cols, src.rows);
+        }
         int x0 = (src.cols - algoW_) / 2, y0 = (src.rows - algoH_) / 2;
         const int fx = left ? cropXL_ : cropXR_;
         const int fy = left ? cropYL_ : cropYR_;
@@ -2764,9 +2771,23 @@ struct FiveChainAdapter::RtBridge {
                     cropFrames_.fetch_add(1, std::memory_order_relaxed);
                 // 261207 T/V 管号诊断：左图裁剪区交后台线程算激光线主方向角（第三个独立
                 // 估计；只记录）。零拷贝——只传视图＋帧宿主；后台忙则丢旧留新，绝不拖链线程。
-                if (tvDiag && !cropL_.empty() && cur->grayL.type() == CV_8UC1)
-                    imgWorker.push(idx, cur->frameId, cur,
-                                   cur->grayL(algoRoi(cur->grayL, /*left=*/true)));
+                // 诊断件不得影响产线：任何异常只告警一次，后续静默放弃（261208 真机回归——此处
+                // 曾因裁剪区越界抛 cv::Exception 把进程带崩）
+                if (tvDiag && !cropL_.empty() && cur->grayL.type() == CV_8UC1) {
+                    try {
+                        imgWorker.push(idx, cur->frameId, cur,
+                                       cur->grayL(algoRoi(cur->grayL, /*left=*/true)));
+                    } catch (const std::exception& e) {
+                        if (tvImgDiagErr_.fetch_add(1, std::memory_order_relaxed) == 0)
+                            JMW_LOG_WARN("07-FiveChain",
+                                         "[T/V诊断] 图像方向角诊断提交失败，该诊断停用（仅告警一次）: {}",
+                                         e.what());
+                    } catch (...) {
+                        if (tvImgDiagErr_.fetch_add(1, std::memory_order_relaxed) == 0)
+                            JMW_LOG_WARN("07-FiveChain",
+                                         "[T/V诊断] 图像方向角诊断提交失败，该诊断停用（仅告警一次）");
+                    }
+                }
             }
             if (!cur) { err = "rt bridge: R before L"; return false; }
             out = left ? cropL_ : cropR_;      // 裁剪后视图（宿主＝桥成员，在飞安全）
