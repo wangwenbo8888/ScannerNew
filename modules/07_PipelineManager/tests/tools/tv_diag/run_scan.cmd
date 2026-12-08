@@ -4,7 +4,8 @@ rem run_scan.cmd - start the scanner program with the T/V tube-phase diagnostics
 rem
 rem Environment variables set FOR THIS PROCESS ONLY (user/machine environment not touched):
 rem   JMW_FC_TVDIAG=1    per-frame diagnostic lines "[T/V...]" -> logs\jmw_<date>.log
-rem   JMW_FC_TVMODE=ts   tube label from the camera timestamp axis (default = delivery counting)
+rem   JMW_FC_TVMODE=ts   tube label from the camera timestamp axis (the DEFAULT since 261208; set
+rem                      explicitly so a user-level JMW_FC_TVMODE=cnt cannot switch it off)
 rem   JMW_FC_FULLGPU=1   whole-version arm (the chain diagnostic lines and the phase
 rem                      self-correction exist only there)
 rem Replay-only switches are cleared so the run is production-like.

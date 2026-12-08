@@ -55,7 +55,7 @@ def report(sessions, path, t0, detail=False):
     for s in sessions:
         modes.update(s["modes"])
     print("主程序管号判法: " + (", ".join("%s×%d 帧" % (k, v) for k, v in modes.items()) or "无交付诊断行")
-          + "    （ts＝按相机时间戳数脉冲；cnt＝交付脉冲计数）")
+          + "    （ts＝按相机时间戳数脉冲，261208 起为缺省；cnt＝交付脉冲计数，JMW_FC_TVMODE=cnt 回退）")
     print("真管号没有设备侧来源，由匹配结果反推：生效表匹配>200 对＝管号对；生效表 0 而另一张表>0＝管号错；"
           "小匹配帧看换表对照。")
     print()
