@@ -187,6 +187,54 @@ std::string fmtVal(double v, int prec = 3) {
 }
 
 // ============================================================================
+// 261208 可选导出（只观测，缺省不写任何文件）：JMW_FC_CONIC_XYZ=<目录>——逐帧激光三维点落盘，
+// 供离线判断「阈值配置多出来／少掉的三维点是真是假」（分块/两尺度阈值的下游效果依赖数据，
+// 见 docs/plans/2026-12-06-分块与两尺度阈值-实验记录.md §5）。
+//   <目录>/xyz_<cycle>.bin ＝ 设备系 xyz 三元组，float32 ×3N（N＝laserPoints3D；N=0 不写文件）
+//   <目录>/pose.csv       ＝ cycle,R00..R22,T0..T2,regSource,markersValid,laserMatched,laserPoints3D,dumped
+// 原料＝CycleProductsCompat::laserXyzHost（fuseLoop 在 E 块释放前拷出；受 operators.tracking_recovery.
+// laserReplay 控制，缺省关）。没开该开关时 laserXyzHost 为空而 laserPoints3D>0——此时不写点文件、
+// dumped 记 0，免得把「没导出」读成「0 点」。All399ReportParity 与 ConicWorkingPointScan 共用。
+// ============================================================================
+class LaserXyzDump {
+public:
+    LaserXyzDump() {
+        const char* e = getenv("JMW_FC_CONIC_XYZ");
+        if (e == nullptr || e[0] == '\0') return;
+        dir_ = e;
+        std::error_code ec;
+        fs::create_directories(fs::path(dir_), ec);
+        pose_.open(fs::path(dir_) / "pose.csv", std::ios::binary);
+        if (pose_)
+            pose_ << "cycle,R00,R01,R02,R10,R11,R12,R20,R21,R22,T0,T1,T2,regSource,markersValid,"
+                     "laserMatched,laserPoints3D,dumped\n";
+    }
+    void write(int cycle, const scr::CycleProductsCompat& prod) {
+        if (!pose_) return;
+        static_assert(sizeof(float) == 4, "xyz_<cycle>.bin 按float32落盘");
+        const size_t n = prod.laserXyzHost.size() / 3;
+        int dumped = 0;
+        if (n > 0 && n == static_cast<size_t>(prod.laserPoints3D)) {
+            std::ofstream f(fs::path(dir_) / ("xyz_" + std::to_string(cycle) + ".bin"), std::ios::binary);
+            if (f) {
+                f.write(reinterpret_cast<const char*>(prod.laserXyzHost.data()),
+                        static_cast<std::streamsize>(prod.laserXyzHost.size() * sizeof(float)));
+                dumped = f ? 1 : 0;
+            }
+        }
+        pose_ << cycle;
+        for (int i = 0; i < 9; ++i) pose_ << ',' << fmtVal(prod.R[i], 9);
+        for (int i = 0; i < 3; ++i) pose_ << ',' << fmtVal(prod.T[i], 6);
+        pose_ << ',' << prod.regSource << ',' << prod.markersValid << ',' << prod.laserMatched << ','
+              << prod.laserPoints3D << ',' << dumped << '\n';
+    }
+
+private:
+    std::string dir_;
+    std::ofstream pose_;
+};
+
+// ============================================================================
 // ReplayRig — 对拍/压测共用装配（数据集整载＋沙盒全参 harness）
 // ============================================================================
 struct ReplayRig {
@@ -424,10 +472,12 @@ TEST(FcReplay, All399ReportParity) {
     fs::create_directories(mkDir, ec);
     double prevR[9], prevT[3];
     bool havePrev = false;
+    LaserXyzDump xyzDump;   // 261208 可选 JMW_FC_CONIC_XYZ（缺省关）
     for (int c = 0; c < rig.total; ++c) {
         CycleProducts prod;
         std::string cerr;
         ASSERT_TRUE(ex->collect(c, prod, cerr)) << "collect 失败 c=" << c << " " << cerr;
+        xyzDump.write(c, prod);
         // marker 3D CSV（沙盒 markerOnly 同格式——conic 有效圆 6 位小数）
         {
             std::ostringstream ns;
@@ -1498,10 +1548,12 @@ TEST(FcReplay, ConicWorkingPointScan) {
     };
     {
         auto ex = std::make_unique<scr::fc::FiveChainExecutor>(*h, 0, nFrames);
+        LaserXyzDump xyzDump;   // 261208 可选 JMW_FC_CONIC_XYZ（缺省关；逐帧激光三维点）
         for (int c = 0; c < nFrames; ++c) {
             CycleProducts prod;
             std::string ce;
             if (!ex->collect(c, prod, ce)) break;
+            xyzDump.write(c, prod);
             ++served;
             detSum += prod.markersDetected;
             validSum += prod.markersValid;
