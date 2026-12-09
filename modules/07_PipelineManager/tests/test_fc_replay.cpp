@@ -17,6 +17,7 @@
 #include <array>
 #include <chrono>
 #include <cmath>
+#include <cstdio>
 #include <cstdlib>
 #include <fstream>
 #include <iomanip>
@@ -210,7 +211,7 @@ public:
                      "laserMatched,laserPoints3D,dumped\n";
     }
     void write(int cycle, const scr::CycleProductsCompat& prod) {
-        if (!pose_) return;
+        if (!pose_.is_open()) return;   // 缺省构造的 ofstream 状态是 good，不能用 !pose_ 判「没开」（261209 回归）
         static_assert(sizeof(float) == 4, "xyz_<cycle>.bin 按float32落盘");
         const size_t n = prod.laserXyzHost.size() / 3;
         int dumped = 0;
@@ -233,6 +234,42 @@ private:
     std::string dir_;
     std::ofstream pose_;
 };
+
+// ============================================================================
+// 261208 可选导出（只观测，缺省不写任何文件）：JMW_FC_TABLE_DUMP=<目录>——把装配进 harness 的 T／V 两张激光温表
+// 落盘，供离线核对「温表预测的右图横坐标 uR」与真实对应的偏差（配错线根因排查）。
+//   <目录>/table_<T|V>_<温度>.f32 ＝ LaserPlaneMap::leftToRightMap 原样，每行 4 个 float32：xL, yL, uR, lineId
+// （装载器只取单档，所以每张表一个文件；std::map 里若有多档则每档一个文件）。
+// ============================================================================
+void dumpLaserTables(const Scanner::pipeline::FcHarnessCompat& h) {
+    const char* e = getenv("JMW_FC_TABLE_DUMP");
+    if (e == nullptr || e[0] == '\0') return;
+    std::error_code ec;
+    fs::create_directories(fs::path(e), ec);
+    const std::pair<const char*, std::shared_ptr<const calib::LaserPlaneMapTempTable>> tabs[2] = {
+        {"T", h.tableOdd_}, {"V", h.tableEven_}};
+    for (const auto& [name, tab] : tabs) {
+        if (!tab) continue;
+        for (const auto& [temp, map] : tab->table) {
+            const cv::Mat& m = map.leftToRightMap;
+            const bool layoutOk = !m.empty() && m.isContinuous()
+                                  && ((m.cols == 4 && m.channels() == 1) || (m.cols == 1 && m.channels() == 4));
+            if (!layoutOk) {
+                fprintf(stderr, "[table-dump] %s: leftToRightMap 布局不符（%d×%d type %d），跳过\n",
+                        name, m.rows, m.cols, m.type());
+                continue;
+            }
+            std::ostringstream os;
+            os << std::fixed << std::setprecision(1) << temp;
+            const fs::path p = fs::path(e) / ("table_" + std::string(name) + "_" + os.str() + ".f32");
+            std::ofstream f(p, std::ios::binary);
+            f.write(reinterpret_cast<const char*>(m.ptr()),
+                    static_cast<std::streamsize>(m.total()) * static_cast<std::streamsize>(m.elemSize()));
+            fprintf(stderr, "[table-dump] %s: %s  rows %d  totalPairs %d  refT %.1f  written %d\n",
+                    name, p.string().c_str(), m.rows, map.totalPairs, tab->referenceTemperature, f ? 1 : 0);
+        }
+    }
+}
 
 // ============================================================================
 // ReplayRig — 对拍/压测共用装配（数据集整载＋沙盒全参 harness）
@@ -443,6 +480,51 @@ bool buildRig(const fs::path& sb, ReplayRig& rig, std::string& err) {
 }
 
 } // namespace
+
+// ============================================================================
+// 导出关着时不得写文件（261209 回归）：LaserXyzDump 由 JMW_FC_CONIC_XYZ 开关。原实现用 `!pose_` 判「没开」——
+// 缺省构造的 ofstream 状态是 good（只是没打开），该判断恒为假：未设变量、而本帧 laserXyzHost 非空
+// （覆盖文件开了 operators.tracking_recovery.laserReplay）时，首帧会把 xyz_0.bin 写进当前目录
+// （261208 的对照验证用的覆盖文件没开 laserReplay，所以没暴露）。不依赖沙盒数据与 GPU。
+// ============================================================================
+TEST(FcReplay, LaserXyzDumpWritesNothingWhenOff) {
+    const char* old = getenv("JMW_FC_CONIC_XYZ");
+    const std::string saved = old ? std::string(old) : std::string();
+    const fs::path back = fs::current_path();
+    std::error_code ec;
+    const fs::path scratch = fs::temp_directory_path() / "fc07_xyzdump_off_test";
+    fs::remove_all(scratch, ec);
+    fs::create_directories(scratch, ec);
+    ASSERT_FALSE(ec) << "建临时目录失败: " << scratch.string();
+    struct Restore {
+        fs::path cwd, dir;
+        std::string env;
+        ~Restore() {
+            std::error_code ec;
+            fs::current_path(cwd, ec);
+            fs::remove_all(dir, ec);
+            _putenv_s("JMW_FC_CONIC_XYZ", env.c_str());
+        }
+    } restore{back, scratch, saved};
+    _putenv_s("JMW_FC_CONIC_XYZ", "");     // 未设／空＝关
+    fs::current_path(scratch, ec);
+    ASSERT_FALSE(ec) << "进临时目录失败";
+    int files = -1;
+    {
+        LaserXyzDump d;
+        scr::CycleProductsCompat p;
+        p.laserXyzHost = {1.f, 2.f, 3.f};
+        p.laserPoints3D = 1;
+        d.write(0, p);
+        d.write(1, p);
+        files = 0;
+        for (const auto& e : fs::directory_iterator(scratch)) {
+            (void)e;
+            ++files;
+        }
+    }
+    EXPECT_EQ(files, 0) << "导出关着却在当前目录写了文件";
+}
 
 // ============================================================================
 // 对拍：399 帧 report 分栏判定
@@ -1414,6 +1496,7 @@ TEST(FcReplay, ConicWorkingPointScan) {
     std::string err;
     ASSERT_TRUE(buildRig(sb, rig, err)) << err;
     auto* h = rig.h.get();
+    dumpLaserTables(*h);   // 261208 可选 JMW_FC_TABLE_DUMP（缺省关）
     fs::path outDir = fs::temp_directory_path() / "fc07_conicwp";
     fs::create_directories(outDir, ec);
     h->outDir_ = outDir.string();
