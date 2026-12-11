@@ -18,6 +18,7 @@
 //   ③ FcDeletedPositions——已删位置索引：实时推送的显示侧过滤。圈选删除不改融合算子里的
 //      点云，链保活后全量／增量推送会把已删点重新画出来；仓库侧另有同款过滤
 //      （06 syncEditExclusions，容差由调用方给，app 传 0.5mm），本索引与之同口径。
+//   ④ fcUiPushStride——全量推送的 UI 抽稀步长（261211）：按滤掉已删点之后的点数算。
 // ============================================================================
 #include <algorithm>
 #include <atomic>
@@ -141,5 +142,16 @@ private:
     size_t count_ = 0;
     std::unordered_map<int64_t, std::vector<cv::Point3f>> grid_;
 };
+
+// ── ④ 全量推送的 UI 抽稀步长（261211）──────────────────────────────────────
+/// 步长按「滤掉已删点之后要上屏的点数」算，上限 uiMaxPts（非正＝不抽稀）。
+/// 【为什么要】按滤除前的融合云总数算，会把没删的点也隔一藏一：暂停期间已删的点还在
+/// 融合算子里（续采定案时才移除），总数含着它们。真机 261211 20:25 趟：融合云
+/// 2,447,111 含已删 1,141,810，UI 只收到 652,570＝未删 1,305,301 的一半；关会话后
+/// 重载全额，藏着的一半冒出来＝「全局优化后又有噪点」（当时看到并删掉的只是一半）
+inline size_t fcUiPushStride(size_t nVisible, size_t uiMaxPts) {
+    if (uiMaxPts == 0 || nVisible <= uiMaxPts) return 1;
+    return (nVisible + uiMaxPts - 1) / uiMaxPts;
+}
 
 }  // namespace Scanner::pipeline::fc

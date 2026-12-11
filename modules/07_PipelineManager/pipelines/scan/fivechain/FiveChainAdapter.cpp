@@ -4193,12 +4193,18 @@ void FiveChainAdapter::renderPushIfDue(bool forceFull) {
         }
     }
 
-    // UI 块：全量抽稀 ≤200 万（FuseConsumer 同口径）
+    // UI 块：全量抽稀 ≤400 万（FuseConsumer 同口径）。261211：步长按「滤掉已删点之后」
+    // 的点数算（fcUiPushStride 头注）——已删点不占 UI 名额；真机趟融合云 244.7 万含
+    // 已删 114 万，此前按总数得步长 2，未删的 130 万只上屏一半。
+    // 261211 上限 200 万 → 400 万（人工选 A；与主窗增量硬帽、重载上限、config
+    // displayMaxPoints 四处同值）：真机趟暂停时融合云 215 万（含随后才删掉的噪点）已超
+    // 200 万 → 暂停的全量推送 UI 只得一半，暂停期无推送，用户在半密度显示上圈选，
+    // 没显示的另一半关会话重载才冒出来＝「删除区域的噪点又蹦出来」
     std::vector<float> uiXyz;
     size_t uiStride = 1;
-    constexpr size_t kUiMaxPts = 2000000;
-    if (fullPush && nAll > kUiMaxPts)
-        uiStride = (nAll + kUiMaxPts - 1) / kUiMaxPts;
+    constexpr size_t kUiMaxPts = 4000000;
+    if (fullPush)
+        uiStride = fc::fcUiPushStride(nAll - nFiltered, kUiMaxPts);
     // 过滤生效或有抽稀 → 逐点组 UI 块；否则原数组直接移交（原路径逐位不变）
     const bool buildUi = filterOn || uiStride > 1;
     if (buildUi) {

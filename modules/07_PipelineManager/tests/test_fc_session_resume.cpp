@@ -2,6 +2,7 @@
 // test_fc_session_resume.cpp — 会话内续采（fc_session_resume.h 纯逻辑，261206）
 // 覆盖：配置读取（缺省关／解析／坏类型按缺省）／观测帧号会话内唯一（采集重启后设备
 //       帧号从头重复）／已删位置索引（容差内判已删、跨格界查邻格、空集、非有限坐标不入）
+//       ／全量推送 UI 抽稀步长（按滤掉已删点之后的点数算）
 // 无 CUDA／无设备：纯逻辑 gtest（每文件一 exe，仿本目录其它测试）
 // ============================================================================
 #include <gtest/gtest.h>
@@ -111,4 +112,24 @@ TEST(FcDeletedPositions, NearCellBoundaryChecksNeighbors) {
     ASSERT_NE(ex2, nullptr);
     EXPECT_TRUE(ex2->isDeleted(-9.8f, -10.f, -10.f)) << "负坐标格界";
     EXPECT_FALSE(ex2->isDeleted(-9.3f, -10.f, -10.f));
+}
+
+// ============================================================================
+// 全量推送的 UI 抽稀步长（261211）。步长按「滤掉已删点之后要上屏的点数」算——按滤除
+// 前的融合云总数算，会把没删的点也隔一藏一：暂停期间已删的点还在融合算子里（续采定案
+// 时才移除）。真机 261211 20:25 趟：融合云 2,447,111 含已删 1,141,810，UI 只收到
+// 652,570＝未删 1,305,301 的一半；关会话后重载全额，藏着的一半冒出来＝「全局优化后
+// 又有噪点」（当时看到并删掉的只是一半）
+// ============================================================================
+
+// 6：可见点数不超上限＝不抽稀（哪怕滤除前的总数超上限）；超了按步长抽稀；上限非正＝不抽稀
+TEST(FcUiPushStride, CountsVisiblePointsNotPreFilterTotal) {
+    constexpr size_t kCap = 2000000;
+    EXPECT_EQ(fc::fcUiPushStride(2447111 - 1141810, kCap), 1u) << "真机趟：可见 130.5 万 ≤ 200 万";
+    EXPECT_EQ(fc::fcUiPushStride(2447111, kCap), 2u) << "没有删除时：总数超限照旧隔一抽一";
+    EXPECT_EQ(fc::fcUiPushStride(kCap, kCap), 1u);
+    EXPECT_EQ(fc::fcUiPushStride(kCap + 1, kCap), 2u);
+    EXPECT_EQ(fc::fcUiPushStride(2 * kCap + 1, kCap), 3u);
+    EXPECT_EQ(fc::fcUiPushStride(0, kCap), 1u);
+    EXPECT_EQ(fc::fcUiPushStride(5000000, 0), 1u) << "上限非正＝不抽稀";
 }

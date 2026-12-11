@@ -479,15 +479,18 @@ MainWindow::MainWindow(AppContext* appCtx, QWidget *parent) : QMainWindow(parent
                            //（左相机视角＋无标志点时激光包围球回退——261027 原诉求不回退）
                       });
             // 261018 增量追加（用户口径：只渲染增加的点）：消费线程只传尾部新增
-            // ——此处按 200 万硬帽对尾段抽稀（超帽时旧段不动、新段降密度；全量
-            // 纠正推每 10 次自来一次，届时回到 ≤150 万均匀抽样）
+            // ——此处按 400 万硬帽对尾段抽稀（超帽时旧段不动、新段降密度；全量
+            // 纠正推每 10 次自来一次，届时回到均匀抽样）。261211 由 200 万上调（人工选 A，
+            // 与推送侧 kUiMaxPts、重载 kDispMaxCloud、config displayMaxPoints 同值）：
+            // 真机趟融合云 215 万即被隔一抽一，暂停期界面只显示一半，关会话后全额
+            // 重载＝没显示过的点「蹦出来」
             connect(feed, &SceneFeedAdapter::laserCloudAppended, this,
                     [this](const std::vector<cv::Point3f>& pts, const std::vector<cv::Vec3f>& nrm) {
                         if (pts.empty() || !m_3dView) return;
                         if (auto* dmV = m_appCtx ? m_appCtx->deviceManager() : nullptr)
                             m_3dView->setLaserPointWorldSize(
                                 static_cast<float>(dmV->voxelLadderValue()));
-                        constexpr size_t kDispHardCap = 2000000;
+                        constexpr size_t kDispHardCap = 4000000;
                         size_t take = pts.size();
                         if (m_laserDispPts + take > kDispHardCap)
                             take = m_laserDispPts < kDispHardCap
@@ -4567,8 +4570,10 @@ void MainWindow::startInfoTimer()
         std::vector<cv::Vec3b> colors;
         pcb->getSnapshot(version, points, colors);
         // 261017 方块点减负：显示几何每点 4 顶点（真四边形），仓库全量（真机
-        // 2500 万级）×4 会爆内存/VBO——抽样到 ≤200 万显示（计数/导出仍全量真值）
-        constexpr size_t kDispMaxCloud = 2000000;
+        // 2500 万级）×4 会爆内存/VBO——抽样到 ≤400 万显示（计数/导出仍全量真值）。
+        // 261211 由 200 万上调（人工选 A，与推送侧 kUiMaxPts、增量硬帽、config
+        // displayMaxPoints 同值）——四处须同值，否则扫描中与关闭会话后显示的点数不同
+        constexpr size_t kDispMaxCloud = 4000000;
         // 261206 会话终版带视线法线（人工「带上法线」——关闭会话后激光点的光照不再消失）：
         // 仓库会话层全量对齐着法线时，改走扫描中同一条显示路径（方块点＋头灯着色
         // loadLaserPoints），不再走不带着色的快照路径；抽稀与法线同一套下标

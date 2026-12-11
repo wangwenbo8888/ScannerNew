@@ -3791,8 +3791,17 @@ void OSGWidget::stepSmoothCamera()
     // 当前位姿：eye/up/前向取 getLookAt（**center 恒在单位距 1**——OSG API
     // 设计，非真实注视点！首版踩坑：拿它算距离＝永远 1mm＝相机钉死云内
     // 空视野）；真实距离走 TrackballManipulator::getDistance()
+    //
+    // 261211：必须用 getInverseMatrix()（视图矩阵）。Matrix::getLookAt 按设计作用于
+    // 视图矩阵（先求逆、取其平移作 eye；再用**传入矩阵**的旋转取 up/前向——见
+    // osg/Matrix_implementation.cpp）。此前传的是 getMatrix()（视图矩阵的逆）：up/前向
+    // 恰好仍对，但 eye 读成了相机自身坐标系下的位置（前两个分量取反）——每步从
+    // 「镜像点」出发插值：取景目标一设，相机某轴每帧正负交替（每帧衰减到 0.876 倍）
+    // ＝画面剧烈晃动，且永远到不了 0.5mm 收敛门、5s 被清弃（真机 261211：扫描开始
+    // 标志点抖动厉害；后处理网格加载后相机停在离目标 832mm 处＝「三维点都消失」；
+    // 全天 7 次平滑目标全部「5s 未收敛」）
     osg::Vec3d eye, center, up;
-    tb->getMatrix().getLookAt(eye, center, up);
+    tb->getInverseMatrix().getLookAt(eye, center, up);
     osg::Vec3d dir = center - eye;
     dir.normalize();
     const double distCur = tb->getDistance();
