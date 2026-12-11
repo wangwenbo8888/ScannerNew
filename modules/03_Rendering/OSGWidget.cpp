@@ -491,9 +491,12 @@ const char* kSquarePointVs =
 // 261017 方块点软边抗锯齿（片元）：角空间距边做 smoothstep 渐隐——MSAA 对该
 // 路径无效（实测硬边锯齿），软边带=25% 半宽（5px 方块≈0.6px/24px≈3px 渐隐），
 // 方形轮廓保留、锯齿消除；须开混合（applySquarePointState 统一设）
+// 261211（沙盒 P1-8）：透明点（软删 alpha=0）首行 discard——不再走混合、不再写
+// 深度（原先 alpha=0 仍写深度，会挡住其后的点＝遮挡伪象）
 const char* kSquarePointFs =
     "varying vec2 vCorner;\n"
     "void main() {\n"
+    "  if (gl_Color.a == 0.0) discard;\n"
     "  float m = max(abs(vCorner.x), abs(vCorner.y));\n"
     "  float a = 1.0 - smoothstep(0.75, 1.0, m);\n"
     "  gl_FragColor = vec4(gl_Color.rgb, gl_Color.a * a);\n"
@@ -3328,7 +3331,11 @@ void OSGWidget::loadMarkerPoints(const std::vector<osg::Vec3>& markers,
 // 几何未建时仅记账（loadLaserPoints 重建时按此初始化 uniform）；已建即时生效
 void OSGWidget::setLaserPointWorldSize(float worldMm)
 {
-    m_laserPointWorldMm = worldMm > 0.0f ? worldMm : 0.0f;
+    const float v = worldMm > 0.0f ? worldMm : 0.0f;
+    // 261211（沙盒 P0-4）：值未变早退——调用方每次激光推送都调本函数（app 两处
+    // 推送 lambda），原先每次重设 uniform 并打一条日志（约 30 条/秒）
+    if (v == m_laserPointWorldMm) return;
+    m_laserPointWorldMm = v;
     if (m_laserWorldSizeUni) m_laserWorldSizeUni->set(m_laserPointWorldMm);
     JMW_LOG_INFO("03-OSGWidget",
         "[OSGWidget] 激光方块点尺寸: 体素 {}mm（√映射→约 {}px @800mm 口径，clamp[5,24]；0=固定 4px）",
@@ -3392,9 +3399,20 @@ OSGWidget::LaserChunk OSGWidget::laserNewChunk()
     // 容量一次到位：后续 resize 只到已填数×4（OSG 按数组**当前长度**上传
     // VBO——块半满只传半块；容量内增长零再分配）
     ch.coords->reserve(kLaserChunkPts * 4);
-    ch.corners->reserve(kLaserChunkPts * 4);
     ch.colors->reserve(kLaserChunkPts * 4);
     ch.normals->reserve(kLaserChunkPts * 4);
+    // 261211（沙盒 P1-11）角属性静态化：建块时一次填满整块容量并标 STATIC——
+    // 四角取值只取决于"顶点序号 mod 4"，与块内点数无关；此后追加/重灌不再
+    // resize、不写值、不 dirty（DrawArrays 的 count 决定实际画多少顶点）。
+    // 收益：追加与重灌每次少重传 8B/顶点（产线口径 30→22B/顶点，约 -27%）
+    {
+        static const osg::Vec2 kC[4] = {osg::Vec2(-1.f, -1.f), osg::Vec2(1.f, -1.f),
+                                        osg::Vec2(1.f, 1.f), osg::Vec2(-1.f, 1.f)};
+        ch.corners->resize(kLaserChunkPts * 4);
+        for (size_t i = 0; i < kLaserChunkPts * 4; ++i)
+            (*ch.corners)[i] = kC[i & 3];
+        ch.corners->setDataVariance(osg::Object::STATIC);
+    }
     ch.geom->setVertexArray(ch.coords.get());
     // aCorner 绑定 8（与 applySquarePointState 的 addBindAttribLocation 同值）
     // ＋BIND_PER_VERTEX——缺角属性绑定＝4 顶点重合零面积（激光不显示旧根因）
@@ -3442,39 +3460,47 @@ void OSGWidget::laserRebuildChunks(const std::vector<osg::Vec3>& laser,
     while (m_laserChunks.size() < nChunks)
         m_laserChunks.push_back(laserNewChunk());
 
-    static const osg::Vec2 kQuadCorner[4] = {
-        osg::Vec2(-1.f, -1.f), osg::Vec2(1.f, -1.f),
-        osg::Vec2(1.f, 1.f), osg::Vec2(-1.f, 1.f)};
     const osg::Vec4ub kLaserColor(0, 154, 205, 255);   // 261114 对齐原版杰模点云色（modelImport.cpp 硬编码 (0.0,0.6039,0.8039)）——原值 (134,206,250) 系 LeadScan 网格材质色误作点色，恒偏浅
     for (size_t ci = 0; ci < m_laserChunks.size(); ++ci) {
         LaserChunk& ch = m_laserChunks[ci];
         const size_t base = ci * kLaserChunkPts;
         const size_t cnt = base < n ? std::min(kLaserChunkPts, n - base) : 0;
         ch.pts = cnt;
-        ch.coords->resize(cnt * 4);
-        ch.corners->resize(cnt * 4);
+        // 261211（产线侧对应沙盒 P1-5 的目的——免周期性整幅重传；机制不同：产线
+        // 推送只带增量，沙盒"每泵喂一块"的轮换搬不过来）：坐标/法线**先比对后
+        // 写**——内容未变的数组不 dirty，OSG 就不重传这块 VBO。比对只看每点第 0
+        // 个顶点（追加/重灌写入口径＝4 顶点同值；坐标按位比较）；一旦发现不同，
+        // 从该点起全部照写，之前的点已逐点验证相等。colors 每次照旧重置并
+        // dirty——待物理化删除的隐藏态靠重灌重建，不参与比对。
+        bool coordsSame = (ch.coords->size() == cnt * 4);
+        bool normalsSame = (ch.normals->size() == cnt * 4);
+        if (!coordsSame) ch.coords->resize(cnt * 4);
+        if (!normalsSame) ch.normals->resize(cnt * 4);
         ch.colors->assign(cnt * 4, kLaserColor);   // 默认＝导入点云色（LeadScan 浅蓝）
-        ch.normals->assign(cnt * 4, osg::Vec3s(0, 0, 0));   // 261205 法线（与 coords 等长）
         for (size_t i = 0; i < cnt; ++i) {
             const auto& p = laser[base + i];
             const osg::Vec3s nn = osgPackLaserNormal(normals, base + i);
-            for (int c = 0; c < 4; ++c) {
-                (*ch.coords)[i * 4 + c] = p;
-                (*ch.corners)[i * 4 + c] = kQuadCorner[c];
-                (*ch.normals)[i * 4 + c] = nn;
+            if (coordsSame)
+                coordsSame = (std::memcmp(&(*ch.coords)[i * 4], &p, sizeof(float) * 3) == 0);
+            if (normalsSame) normalsSame = ((*ch.normals)[i * 4] == nn);
+            if (!coordsSame) {
+                for (int c = 0; c < 4; ++c) (*ch.coords)[i * 4 + c] = p;
+            }
+            if (!normalsSame) {
+                for (int c = 0; c < 4; ++c) (*ch.normals)[i * 4 + c] = nn;
             }
         }
-        // 重灌后块内三数组即权威（编辑链曾以副本替换绑定——统一重拴成员数组）
+        // 重灌后块内数组即权威（编辑链曾以副本替换绑定——统一重拴成员数组）
         ch.geom->setVertexArray(ch.coords.get());
         ch.geom->setVertexAttribArray(8, ch.corners.get());
         ch.geom->setVertexAttribBinding(8, osg::Geometry::BIND_PER_VERTEX);
         osgBindLaserNormals(ch.geom.get(), ch.normals.get());
         ch.geom->setColorArray(ch.colors.get(), osg::Array::BIND_PER_VERTEX);
         // 260915：同指针 setVertexArray 早退不重传 VBO——原地改必须显式 dirty
-        ch.coords->dirty();
-        ch.corners->dirty();
+        // 261211：坐标/法线未变则不 dirty（见上）；corners 建块起静态、不再 dirty
+        if (!coordsSame) ch.coords->dirty();
         ch.colors->dirty();
-        ch.normals->dirty();
+        if (!normalsSame) ch.normals->dirty();
         // 261103 质量审查建议 1/2：包围盒随重灌刷新＋DrawArrays 原地改 count
         ch.geom->dirtyBound();
         if (auto* da = dynamic_cast<osg::DrawArrays*>(ch.geom->getPrimitiveSet(0)))
@@ -3502,12 +3528,9 @@ void OSGWidget::laserRebuildChunks(const std::vector<osg::Vec3>& laser,
 void OSGWidget::laserAppendRange(LaserChunk& ch, const std::vector<osg::Vec3>& add,
                                  const std::vector<osg::Vec3>* normals, size_t from, size_t cnt)
 {
-    static const osg::Vec2 kQ[4] = {osg::Vec2(-1.f, -1.f), osg::Vec2(1.f, -1.f),
-                                    osg::Vec2(1.f, 1.f), osg::Vec2(-1.f, 1.f)};
     const osg::Vec4ub kLaserColor(0, 154, 205, 255);   // 261114 对齐原版杰模点云色（modelImport.cpp 硬编码 (0.0,0.6039,0.8039)）——原值 (134,206,250) 系 LeadScan 网格材质色误作点色，恒偏浅
     const size_t v0 = ch.pts * 4;
     ch.coords->resize(v0 + cnt * 4);
-    ch.corners->resize(v0 + cnt * 4);
     ch.colors->resize(v0 + cnt * 4, kLaserColor);
     ch.normals->resize(v0 + cnt * 4);   // 261205（零填充=(0,0,0)，下方逐点覆写）
     for (size_t i = 0; i < cnt; ++i) {
@@ -3515,14 +3538,13 @@ void OSGWidget::laserAppendRange(LaserChunk& ch, const std::vector<osg::Vec3>& a
         const osg::Vec3s nn = osgPackLaserNormal(normals, from + i);   // 261205 视线法线
         for (int c = 0; c < 4; ++c) {
             (*ch.coords)[v0 + i * 4 + c] = p;
-            (*ch.corners)[v0 + i * 4 + c] = kQ[c];
             (*ch.colors)[v0 + i * 4 + c] = kLaserColor;
             (*ch.normals)[v0 + i * 4 + c] = nn;
         }
     }
     ch.pts += cnt;
+    // corners 建块时已按整块容量填满（261211 静态化）——追加不再 resize/写值/dirty
     ch.coords->dirty();
-    ch.corners->dirty();
     ch.colors->dirty();
     ch.normals->dirty();
     // 261103 质量审查建议 1/2：包围盒随追加刷新（防扫描移区后新点被视锥剔除

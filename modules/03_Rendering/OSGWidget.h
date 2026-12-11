@@ -553,7 +553,8 @@ private:
     struct LaserChunk {
         osg::ref_ptr<osg::Geometry> geom;       // 块几何（VBO+DYNAMIC）
         osg::ref_ptr<osg::Vec3Array> coords;    // 坐标（每点 4 顶点）
-        osg::ref_ptr<osg::Vec2Array> corners;   // 方块四角属性（aCorner）
+        osg::ref_ptr<osg::Vec2Array> corners;   // 方块四角属性（aCorner）——建块时一次填满
+                                                //   整块容量并标 STATIC，此后不改不 dirty（261211）
         osg::ref_ptr<osg::Vec4ubArray> colors;  // 逐顶点色（软删 alpha=0）
         // 261205 逐顶点法线（通用属性 9＝aNrm；归一化短整型→着色器得 [-1,1]；
         // 与 coords 等长，(0,0,0)=未知不着色）——头灯着色原料
