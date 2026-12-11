@@ -4,7 +4,7 @@
 
 ## 一行速记
 
-一个大类 `OSGWidget`（OSG＋Qt 视窗）＋`RenderSanity` 纯函数；数据进、像素出，不反向控制任何流程。
+一个大类 `OSGWidget`（OSG＋Qt 视窗）＋`RenderSanity`、`LassoMask` 纯函数；数据进、像素出，不反向控制任何流程。
 
 ## 本目录禁令
 
