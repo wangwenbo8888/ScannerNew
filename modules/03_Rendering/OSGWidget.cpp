@@ -1,6 +1,7 @@
 #include "OSGWidget.h"
 #include "file_io.h"
 #include "RenderSanity.h"
+#include "LassoMask.h"   // 261118 P2-13：圈选多边形栅格化掩码
 
 #include <chrono>
 #include <cstring>
@@ -65,7 +66,34 @@ OSGWidget::OSGWidget(QWidget *parent)
     m_root = new osg::Group();
     m_root->getOrCreateStateSet()->setMode(GL_LIGHTING, osg::StateAttribute::OFF);
 
-    connect(m_timer, &QTimer::timeout, this, [this]() { update(); });
+    // 261120 R3-B1 帧节拍根修：PreciseTimer（Windows 1ms 分辨率路径）。缺省
+    // CoarseTimer 走 SetTimer 被 15.625ms 槽量化：33ms→3 槽＝46.88ms＝21.3fps
+    // 硬顶（R1 铁证：空闲 fps=7=1/(3×46.88ms) 精确吻合），扫描期 WM_TIMER 低
+    // 优先级再被排队推迟到 62.5ms（17~21fps）。timer 类型是 QTimer 对象属性
+    // ——stop/start（含 tryResumeRender 的 start(33)）全程保持
+    m_timer->setTimerType(Qt::PreciseTimer);
+
+    connect(m_timer, &QTimer::timeout, this, [this]() {
+        // 261118 P1-9 自适应帧率（**跳帧版**）：恒定 33ms 定时器不动，空闲
+        //（交互 3s / 数据 1s / 位姿 2s 窗全过）只每 kIdleFrameDiv 跳画一帧。
+        // 曾用 setInterval(100) 降频——实测偶发空闲绘制冻结（p1_idle_diag1
+        // frames 冻结 vs diag3 同逻辑不冻＝Qt 绘制投递层时序敏感），恒定
+        // 节拍＋跳帧在 diag2/diag3 双跑验证稳定，弃 setInterval 路线。
+        // 261120 R3-B1：除数常量化——Coarse 时代 33ms 实发 46.88ms，除 3＝
+        // ~7fps 空闲；Precise 后真 33ms 节拍下＝10.1fps（verify A3 门 [5,12] 口径）
+        ++m_dbgTimerTicks;
+        const auto now = std::chrono::steady_clock::now();
+        if (!m_tickHzValid) {          // 261120 R3-B1：tickHz 计时原点＝首跳
+            m_tickHzT0 = now;
+            m_tickHzValid = true;
+        }
+        const bool active =
+            (now - m_lastInteractTime < std::chrono::seconds(3)) ||
+            (now - m_lastFrameActivity < std::chrono::seconds(1)) ||
+            (now - m_lastPoseViewTime < std::chrono::seconds(2));
+        if (active || (m_dbgTimerTicks % kIdleFrameDiv) == 0)
+            update();
+    });
     m_timer->start(33);                 // 渲染 30fps（原 16ms≈60，降半省资源）
 
     connect(m_streamTimer, &QTimer::timeout, this, &OSGWidget::streamNextBatch);
@@ -117,6 +145,8 @@ void OSGWidget::setCenterOverlayVisible(bool visible)
     }
     printf("  setCenterOverlayVisible(%d): parents=%d\n",
            visible ? 1 : 0, m_centerOverlayCamera->getNumParents());
+    noteRenderActivity();   // 261120 R3-B2：叠加层开关＝显示内容变化（空闲跳帧期当拍生效）
+    update();
 }
 
 void OSGWidget::clearScene(){
@@ -143,6 +173,19 @@ void OSGWidget::clearScene(){
     // 在三维视图里被误隐藏，直到关闭会话才被 forgetDeleteHistory 清掉）
     m_pendingCloudDel.clear();
     m_selectedPolylines.clear();
+    // 261120 R3-B2/B-7：账本清空补全（红队升格——头文件 :168 早已承诺"清空
+    // 时机：…／clearScene"但实现未清＝文档-实现背离真 bug：跨会话残留的
+    // pending 下标会物理化到新会话错位点）。软删计数同清（回扣来源已随撤销
+    // 账本清空，残留即跨会话虚增）；激光块表清空（撤销账本持块几何裸指针——
+    // 账本已清，块对象可安全析构；旧版摘场景不析构＝visibleLaserCount 仍计
+    // 已摘离块＝统计栏脏值）
+    m_pendingMarkerDel.clear();
+    m_pendingCloudDel.clear();
+    m_laserSoftDeleted = 0;
+    m_laserChunks.clear();
+    m_streamCamDiag = -1.0f;   // 261120 R3-B4：流式取景门复位（新加载首批必取景）
+    noteRenderActivity();   // 261120 R3-B2：清场＝显示内容变化（空闲跳帧期立即 blank）
+    update();
 }
 
 void OSGWidget::setCameraManipulator(osgGA::CameraManipulator *manipulator)
@@ -159,6 +202,8 @@ void OSGWidget::zoomView(double factor)
     osgGA::CameraManipulator* manip =
         m_viewer.valid() ? m_viewer->getCameraManipulator() : nullptr;
     if (!manip || factor <= 0.0) return;
+    noteRenderActivity();   // 261118 P1-9：按键视点缩放＝相机活动
+    m_camTarget.valid = false;   // 261118 P1-7：缩放＝用户接管（弃平滑目标）
     osg::Vec3d eye, center, up;
     manip->getMatrix().getLookAt(eye, center, up);
     const osg::Vec3d dir = center - eye;
@@ -167,6 +212,8 @@ void OSGWidget::zoomView(double factor)
 
 void OSGWidget::home()
 {
+    noteRenderActivity();   // 261118 P1-9：视角复位＝相机活动
+    m_camTarget.valid = false;   // 261118 P1-7：复位＝用户接管（弃平滑目标）
     if (m_viewer.valid() && m_viewer->getCameraManipulator())
         m_viewer->getCameraManipulator()->home(0);
 }
@@ -189,6 +236,8 @@ void OSGWidget::setViewDistanceLadder(int idx) { (void)idx; /* 兼容壳：档�
 //   档号锚——跨重启失步＝首按反向。setDistance 与 fitCloudOptimal 同款成熟路径
 void OSGWidget::zoomGears(int gears) {
     if (gears == 0) return;
+    noteRenderActivity();   // 261118 P1-9：键盘缩放不设交互时间戳——显式记账
+    m_camTarget.valid = false;   // 261118 P1-7：缩放键＝用户接管（弃平滑目标）
     osgGA::CameraManipulator* manip =
         m_viewer.valid() ? m_viewer->getCameraManipulator() : nullptr;
     if (!manip) return;
@@ -327,28 +376,48 @@ void OSGWidget::updateAxesView()
 
     osg::Matrix vm = m_viewer->getCamera()->getViewMatrix();
     vm.setTrans(0, 0, 0);
-    // 诊断（2026-08-31 HUD Y 轴上下跳）：view 的 Z 轴行（画面 up 方向）跳变
-    // 时留痕——两态数值直接暴露视角源打架的真实来源
+    // 诊断（2026-08-31 HUD Y 轴上下跳）：261120 R3-A5 升级为**角度门**——符号
+    // 翻转≠跳变：平滑相机连续飞行中 Z 行分量过零（dot≈1）是固有噪声（baseline
+    // 14 条中 11 条属此）；dot<0.9（>~25°/帧）＝离散位姿跳（双视角源打架/目标
+    // 吸附/home 落位——真信号）。verify A5 的 0 门不变，判式在此收紧
     static osg::Matrix lastVm;
     static bool hasLast = false;
     static auto lastLog = std::chrono::steady_clock::now() - std::chrono::seconds(2);
     if (hasLast) {
-        const bool flipped = ((vm(2, 0) > 0) != (lastVm(2, 0) > 0)) ||
-                             ((vm(2, 1) > 0) != (lastVm(2, 1) > 0));
-        if (flipped) {
-            const auto now = std::chrono::steady_clock::now();
-            if (now - lastLog > std::chrono::seconds(1)) {
-                lastLog = now;
-                JMW_LOG_INFO("03-OSGWidget",
-                             "[OSGWidget] view Z行跳变: 前=({:.2f},{:.2f},{:.2f}) 后=({:.2f},{:.2f},{:.2f})",
-                             lastVm(2, 0), lastVm(2, 1), lastVm(2, 2),
-                             vm(2, 0), vm(2, 1), vm(2, 2));
+        const bool signFlip = ((vm(2, 0) > 0) != (lastVm(2, 0) > 0)) ||
+                              ((vm(2, 1) > 0) != (lastVm(2, 1) > 0));
+        if (signFlip) {
+            const float d2 = lastVm(2, 0) * vm(2, 0) + lastVm(2, 1) * vm(2, 1) +
+                             lastVm(2, 2) * vm(2, 2);
+            // 261120 R3-B5：启动豁免——GL init 后首段取景（framesDrawn<60）是
+            // 合法的初次落位（默认 identity→取景位），不计跳变
+            if (d2 < 0.9f && m_framesDrawn >= 60) {
+                const auto now = std::chrono::steady_clock::now();
+                if (now - lastLog > std::chrono::seconds(1)) {
+                    lastLog = now;
+                    JMW_LOG_INFO("03-OSGWidget",
+                        "[OSGWidget] view Z行跳变: 前=({:.2f},{:.2f},{:.2f}) "
+                        "后=({:.2f},{:.2f},{:.2f}) dot={:.2f} tgt={} src={}",
+                        lastVm(2, 0), lastVm(2, 1), lastVm(2, 2),
+                        vm(2, 0), vm(2, 1), vm(2, 2), d2,
+                        m_camTarget.valid ? 1 : 0,
+                        m_camTarget.valid ? m_camTarget.src : "none");
+                }
             }
         }
     }
     lastVm = vm;
     hasLast = true;
-    m_axesCamera->setViewMatrix(vm);
+    // 261118 P2-16：if-changed 守卫——相机静止帧（空闲多数时间）跳过
+    // setViewMatrix（未变时 set 置脏触发 HUD 子树冗余重剔除）
+    static osg::Matrix lastSet;
+    static bool hasSet = false;
+    if (!hasSet ||
+        std::memcmp(lastSet.ptr(), vm.ptr(), sizeof(float) * 16) != 0) {
+        m_axesCamera->setViewMatrix(vm);
+        lastSet = vm;
+        hasSet = true;
+    }
 }
 
 namespace {
@@ -532,11 +601,9 @@ void OSGWidget::fitCameraToRoot()
         m_userProjection = m_viewer->getCamera()->getProjectionMatrix();
 
         m_viewLocked = false;
-        osg::ref_ptr<osgGA::TrackballManipulator> manip = new osgGA::TrackballManipulator;
-        manip->setAllowThrow(false);
-        manip->setHomePosition(eye, ctr, up, false);
-        m_viewer->setCameraManipulator(manip);
-        manip->home(0);
+        // 261120 R3-B5：瞬时落位退役——改走平滑目标管线（τ=250ms 大跳柔化；
+        // 旧版新建 manipulator＋home(0)＝单帧跳变，A5 角度门的靶点之一）
+        setCameraTargetSmooth(eye, ctr, up, 250.0, "fitroot");
     }
 }
 
@@ -597,16 +664,14 @@ void OSGWidget::placeOptimalCamera(const osg::Vec3d& ctr, const osg::Vec3d& norm
     m_userProjection = m_viewer->getCamera()->getProjectionMatrix();
 
     m_viewLocked = false;
-    osg::ref_ptr<osgGA::TrackballManipulator> manip = new osgGA::TrackballManipulator;
-    manip->setAllowThrow(false);
-    manip->setHomePosition(eye, ctr, upv, false);
-    m_viewer->setCameraManipulator(manip);
-    manip->home(0);
+    // 261120 R3-B5：瞬时落位退役——改走平滑目标管线（导入/流式完成取景）
+    setCameraTargetSmooth(eye, ctr, upv, 250.0, "optimal");
 }
 
 void OSGWidget::loadPointCloud(const std::vector<osg::Vec3>& points)
 {
     if (points.empty()) return;
+    noteRenderActivity();   // 261118 P1-9：导入云＝数据活动
 
     osg::ref_ptr<osg::Geode> geode = buildCloudGeode(points, nullptr);
     // 261121 修「导入云藏不住」：原 geode 直接挂 m_root（无成员引用——右键
@@ -626,6 +691,7 @@ void OSGWidget::loadPointCloud(const std::vector<osg::Vec3>& points,
                                 const std::vector<osg::Vec4ub>& colors)
 {
     if (points.empty()) return;
+    noteRenderActivity();   // 261118 P1-9：导入云＝数据活动
 
     osg::ref_ptr<osg::Geode> geode = buildCloudGeode(points, &colors);
     // 261121 同上：挂 m_cloudRoot（可被「显示激光点」开关隐藏）
@@ -720,6 +786,7 @@ void OSGWidget::setIngestBudget(size_t maxPoints, double maxExtentMm) {
     m_maxIngestExtentMm = maxExtentMm > 0.0 ? maxExtentMm : 1.0e6;
     m_degradeLevel = 0;                    // 外部显式设预算＝退出自动降级阶梯
     m_overBudgetStreak = 0;
+    applyLaserDisplayThinning();           // 261118 P1-6：级别复位＝显示抽稀同步还原
 }
 
 bool OSGWidget::loadTestData(int numPoints)
@@ -884,17 +951,26 @@ void OSGWidget::updateStreamCameraView()
     m_viewer->getCamera()->setProjectionMatrixAsPerspective(45.0, aspect, znear, zfar);
     m_userProjection = m_viewer->getCamera()->getProjectionMatrix();
 
-    // Let OSG compute the ideal view (rotation & center) from the scene's bounding sphere
-    m_viewer->getCameraManipulator()->home(0);
-
-    // Override distance: workpiece fills ~85% of viewport height
-    // formula: distance = (diag/2) / tan(0.85 * vfov * 0.5)
-    //   = diag / (2 * tan(19.125°)) = diag * 1.44
-    osgGA::TrackballManipulator* tb =
-        dynamic_cast<osgGA::TrackballManipulator*>(m_viewer->getCameraManipulator());
-    if (tb)
+    // 261120 R3-B5：home(0)+setDistance 瞬跳退役——保向取景（保留用户当前
+    // 旋转朝向，仅重定中心与距离＝流式加载中最不打扰的取景方式），走平滑
+    // 目标管线（τ=250ms；A5 角度门靶点最后一处）。dist 口径同旧版：工件
+    // 填满 ~85% 视口高＝diag*1.44
     {
-        tb->setDistance(diag * 1.44);
+        osgGA::TrackballManipulator* tb =
+            dynamic_cast<osgGA::TrackballManipulator*>(m_viewer->getCameraManipulator());
+        if (tb) {
+            const osg::Vec3d bbCtr =
+                (osg::Vec3d(m_streamBBoxMin) + osg::Vec3d(m_streamBBoxMax)) * 0.5;
+            osg::Vec3d eye, cCur, upCur;
+            tb->getMatrix().getLookAt(eye, cCur, upCur);
+            osg::Vec3d fwd = cCur - eye;
+            const double distCur = fwd.length();
+            if (distCur > 1e-6 && upCur.length2() > 1e-12) {
+                fwd /= distCur;
+                setCameraTargetSmooth(bbCtr - fwd * diag * 1.44, bbCtr, upCur,
+                                      250.0, "stream");
+            }
+        }
     }
 }
 
@@ -940,6 +1016,7 @@ void OSGWidget::streamNextBatch()
         m_streamTimer->stop();
         return;
     }
+    noteRenderActivity();   // 261118 P1-9：PLY 流式批次＝数据活动（长加载全程 30fps）
 
     int remaining = m_streamTotal - m_streamLoaded;
     int batch = std::min(m_streamBatch, remaining);
@@ -1046,7 +1123,17 @@ void OSGWidget::streamNextBatch()
         m_streamBBoxValid = true;
     }
 
-    updateStreamCameraView();
+    // 261120 R3-B4/F 流式相机劫持修复：原每批（8ms）updateStreamCameraView→
+    // home(0)＋setDistance＝持续踩掉用户拖动视角。改仅首批（未取过景）或包围
+    // 盒对角线增长 >20%（新区域显著出画；双侧带外＝缩小也放行——与
+    // maybeAutoFrame 半径带同口径防"停后不回"）。完成态 PCA 最优取景不受影响
+    if (m_streamBBoxValid) {
+        const float diag = (m_streamBBoxMax - m_streamBBoxMin).length();
+        if (m_streamCamDiag < 0.0f || diag > m_streamCamDiag * 1.2f) {
+            updateStreamCameraView();
+            m_streamCamDiag = diag;
+        }
+    }
 
     m_pcaTicks++;
     //if (m_pcaTicks >= 25 || m_streamDone)
@@ -1190,15 +1277,52 @@ void OSGWidget::paintGL()
     if (m_renderSuspended)
         return;                          // 挂起态：不画，保留末帧（timer 已停）
 
+    // 261120 R3-B1 帧间隔直方图：量 paint **到达间隔**（定时器节拍＋事件循环
+    // 排队＋合成阻塞全在内——frameMs 只量 frame() 内部，看不到节拍缺口）。
+    // 时间戳取 paintGL 最前（红队定序：flush/矩阵恢复等成本归下一帧 delta＝
+    // 真实节拍）；>1000ms 离群（挂起恢复/长冻结）不入桶；首帧只置锚
+    {
+        const auto paintNow = std::chrono::steady_clock::now();
+        if (m_hasLastPaint) {
+            const double dms = std::chrono::duration<double, std::milli>(
+                                   paintNow - m_lastPaintClock).count();
+            if (dms < 1000.0) {
+                uint32_t b = 0;
+                if (dms >= 50.0)       b = 3;
+                else if (dms >= 34.0)  b = 2;
+                else if (dms >= 20.0)  b = 1;
+                ++m_frameDeltaHist[b];
+            }
+        }
+        m_lastPaintClock = paintNow;
+        m_hasLastPaint = true;
+    }
+
     if (m_gw.valid())
         m_gw->makeCurrent();
 
-    // 恢复投影矩阵（OSG 内部可能在 frame() 中修改）
-    m_viewer->getCamera()->setProjectionMatrix(m_userProjection);
+    // 261120 R3-B2/B-5：套索几何合帧 flush——拖拽中多点并入一拍（OSG 数组无
+    // 局部 dirty，整幅重传上界≈几千顶点×12B；每渲染拍 ≤1 次；位置在直方图
+    // 时间戳之后＝红队定序，flush 成本归下一帧 delta）
+    if (m_lassoGeomDirty) {
+        m_lassoGeomDirty = false;
+        if (m_lassoVerts.valid() && m_lassoDrawArrays.valid()) {
+            m_lassoVerts->dirty();
+            m_lassoDrawArrays->setCount(static_cast<int>(m_lassoVerts->size()));
+        }
+    }
+
+    // 恢复投影矩阵（OSG 内部可能在 frame() 中修改）——if-changed 守卫
+    //（261120 P2-16 重做：Camera 投影为 Matrixf，memcmp float×16 同型比较）
+    if (std::memcmp(m_viewer->getCamera()->getProjectionMatrix().ptr(),
+                    m_userProjection.ptr(), sizeof(float) * 16) != 0)
+        m_viewer->getCamera()->setProjectionMatrix(m_userProjection);
 
     // 恢复锁定的视图矩阵
     if (m_viewLocked)
         m_viewer->getCamera()->setViewMatrix(m_userView);
+
+    stepSmoothCamera();   // 261118 P1-7：目标制相机帧级插值（frame() 前落位）
 
     updateAxesView();
 
@@ -1223,14 +1347,34 @@ void OSGWidget::paintGL()
         if (++m_overBudgetStreak >= 5 && m_degradeLevel < 3) {
             ++m_degradeLevel;
             m_overBudgetStreak = 0;
+            m_goodFrameStreak = 0;
             m_maxIngestPoints = kDegradeBudgets[m_degradeLevel];
+            applyLaserDisplayThinning();   // 261118 P1-6：降级立即作用于已上屏几何
             reportFault(static_cast<int>(Scanner::render::RenderEvent::FrameOverbudget),
                         "渲染连续超 50ms，摄入预算降级至 level " +
                             std::to_string(m_degradeLevel));
         }
     } else {
         m_overBudgetStreak = 0;
+        // 261118 P1-6 降级自愈（强迟滞防振荡）：连续 150 帧低耗时（<25ms，
+        // 30fps 下 5s）逐级回落——预算与显示抽稀同步还原
+        if (m_degradeLevel > 0) {
+            if (++m_goodFrameStreak >= 150) {
+                --m_degradeLevel;
+                m_goodFrameStreak = 0;
+                m_maxIngestPoints = kDegradeBudgets[m_degradeLevel];
+                applyLaserDisplayThinning();
+                reportFault(static_cast<int>(Scanner::render::RenderEvent::DegradeChanged),
+                            "帧耗时持续达标，降级回落至 level " +
+                                std::to_string(m_degradeLevel));
+            }
+        } else {
+            m_goodFrameStreak = 0;
+        }
     }
+
+    // 261118 P1-9 自适应帧率（跳帧版）：决策移至渲染定时器 lambda（见 ctor）——
+    // paintGL 不再改定时器（setInterval 降频路线实测偶发空闲绘制冻结，弃）
 }
 
 // ============================================================================
@@ -1250,6 +1394,7 @@ OSGWidget::RenderStats OSGWidget::renderStats() const {
     s.lastFrameMs = m_lastFrameMs;
     s.degradeLevel = m_degradeLevel;
     s.suspended = m_renderSuspended;
+    s.frameDeltaHist = m_frameDeltaHist;   // 261120 R3-B1：直方图快照（清零权在打印方）
     return s;
 }
 
@@ -1274,10 +1419,34 @@ bool OSGWidget::tryResumeRender()
 {
     if (!m_renderSuspended) return true;
     m_renderSuspended = false;
-    m_timer->start(33);                 // 渲染 30fps（原 16ms≈60，降半省资源）                  // 与 ctor 同节拍
+    m_timer->start(33);            // 与 ctor 同节拍（跳帧决策在定时器 lambda 内）
     reportFault(static_cast<int>(Scanner::render::RenderEvent::RenderResumed),
                 "渲染循环恢复");
     return true;
+}
+
+// 261118 P1-6 显示级抽稀：降级**立即**作用于已上屏几何——每块 DrawArrays 只画
+// 前 pts>>L 个点（块＝扫描时序段，跨块合观均匀；瞬时生效/瞬时可逆——count
+// 恒可由 ch.pts 无损复原）。旧机制只砍未来摄入预算，已上屏的点一个不少＝
+// 降级"无感"的设计缺口。快照层（终版云）同式（m_pcbShownPts 建块记账）。
+// 已知边界：圈选命中遍历完整顶点数组——抽稀期被隐藏点仍可被圈中（降级为
+// 过载应急态，通常不与编辑并存，接受；导入云不抽稀——无记账层）
+void OSGWidget::applyLaserDisplayThinning()
+{
+    const unsigned shift = static_cast<unsigned>(m_degradeLevel);
+    for (auto& ch : m_laserChunks) {
+        if (auto* da = dynamic_cast<osg::DrawArrays*>(ch.geom->getPrimitiveSet(0)))
+            da->setCount(static_cast<int>((ch.pts >> shift) * 4));
+    }
+    if (m_pcbGeode.valid() && m_pcbShownPts > 0) {
+        if (osg::Geode* g = m_pcbGeode->asGeode()) {
+            if (g->getNumDrawables() > 0)
+                if (osg::Geometry* geom = g->getDrawable(0)->asGeometry())
+                    if (auto* da = dynamic_cast<osg::DrawArrays*>(geom->getPrimitiveSet(0)))
+                        da->setCount(static_cast<int>((m_pcbShownPts >> shift) * 4));
+        }
+    }
+    noteRenderActivity();   // 显示内容变化＝需要重画
 }
 
 void OSGWidget::mouseMoveEvent(QMouseEvent *event)
@@ -1318,13 +1487,19 @@ void OSGWidget::mouseMoveEvent(QMouseEvent *event)
     m_lastMouseX = x;
     m_lastMouseY = y;
 
-    m_gw->getEventQueue()->mouseMotion(x, y);
+    // 261120 R3-B2/B4：事件坐标→物理像素（resizeGL 的 gw 窗口域为 w*dpr——高
+    // DPI 下逻辑坐标小于窗口域，旋转/平移锚点与缩放中心偏移）。m_lastMouseX/Y
+    // 为内部逻辑坐标记录，保持不乘
+    const qreal dpr = devicePixelRatioF();
+    m_gw->getEventQueue()->mouseMotion(static_cast<float>(x * dpr),
+                                       static_cast<float>(y * dpr));
 }
 
 void OSGWidget::mousePressEvent(QMouseEvent *event)
 {
     m_userInteracting = true;              // 视角跟随避让（Release 复位；超时自愈见 maybeAutoFrame）
     m_lastInteractTime = std::chrono::steady_clock::now();
+    m_camTarget.valid = false;             // 261118 P1-7：用户按下＝弃平滑目标接管
     if (m_lassoMode)
     {
         if (event->button() == Qt::LeftButton)
@@ -1360,7 +1535,13 @@ void OSGWidget::mousePressEvent(QMouseEvent *event)
     else if (event->button() == Qt::RightButton) button = osgGA::GUIEventAdapter::RIGHT_MOUSE_BUTTON;
     else                                          button = osgGA::GUIEventAdapter::LEFT_MOUSE_BUTTON;
 
-    m_gw->getEventQueue()->mouseButtonPress(event->pos().x(), event->pos().y(), button);
+    // 261120 R3-B2/B4：DPI 口径（×dpr 对齐 gw 物理像素域）＋即时上屏（消除
+    // 空闲跳帧态最坏 3 拍的首帧延迟——Qt update 自并聚无重绘风暴）
+    const qreal dpr = devicePixelRatioF();
+    m_gw->getEventQueue()->mouseButtonPress(
+        static_cast<float>(event->pos().x() * dpr),
+        static_cast<float>(event->pos().y() * dpr), button);
+    update();
 }
 
 void OSGWidget::mouseReleaseEvent(QMouseEvent *event)
@@ -1383,7 +1564,10 @@ void OSGWidget::mouseReleaseEvent(QMouseEvent *event)
     else if (event->button() == Qt::RightButton) button = osgGA::GUIEventAdapter::RIGHT_MOUSE_BUTTON;
     else                                          button = osgGA::GUIEventAdapter::LEFT_MOUSE_BUTTON;
 
-    m_gw->getEventQueue()->mouseButtonRelease(event->pos().x(), event->pos().y(), button);
+    const qreal dpr = devicePixelRatioF();   // 261120 R3-B2/B4：DPI 口径
+    m_gw->getEventQueue()->mouseButtonRelease(
+        static_cast<float>(event->pos().x() * dpr),
+        static_cast<float>(event->pos().y() * dpr), button);
 }
 
 void OSGWidget::mouseDoubleClickEvent(QMouseEvent *event)
@@ -1394,7 +1578,10 @@ void OSGWidget::mouseDoubleClickEvent(QMouseEvent *event)
         return;
     }
     if (!m_gw.valid()) return;
-    m_gw->getEventQueue()->mouseDoubleButtonPress(event->pos().x(), event->pos().y(),
+    const qreal dpr = devicePixelRatioF();   // 261120 R3-B2/B4：DPI 口径
+    m_gw->getEventQueue()->mouseDoubleButtonPress(
+        static_cast<float>(event->pos().x() * dpr),
+        static_cast<float>(event->pos().y() * dpr),
         osgGA::GUIEventAdapter::LEFT_MOUSE_BUTTON);
 }
 
@@ -1403,9 +1590,12 @@ void OSGWidget::wheelEvent(QWheelEvent *event)
     if (m_lassoMode)
         return;
     if (!m_gw.valid()) return;
+    noteRenderActivity();   // 261118 P1-9：滚轮不设交互时间戳——显式记账
+    m_camTarget.valid = false;   // 261118 P1-7：滚轮＝用户接管（弃平滑目标）
     int delta = event->angleDelta().y();
     m_gw->getEventQueue()->mouseScroll(
         delta > 0 ? osgGA::GUIEventAdapter::SCROLL_UP : osgGA::GUIEventAdapter::SCROLL_DOWN);
+    update();   // 261120 R3-B2：滚轮即时上屏（记账保后续拍，直调保首拍）
 }
 
 // ============================================================================
@@ -1488,6 +1678,8 @@ void OSGWidget::enterLassoMode(LassoTool tool)
     m_lassoDragging = false;
     m_hasLassoWidgetPos = false;
     m_lassoPoints = new osg::Vec2Array();
+    m_lassoSmoothCtl = -1;       // 261120 R3-B2/B-5：增量态复位（新圈选退全量）
+    m_lassoGeomDirty = false;
     m_selectedPolylines.clear();
 
     m_lassoCamera = new osg::Camera();
@@ -1528,6 +1720,7 @@ void OSGWidget::enterLassoMode(LassoTool tool)
 
 void OSGWidget::deleteSelectedPoints()
 {
+    noteRenderActivity();   // 261118 P1-9：删除（工具栏/快捷键触发，不经 GL 件鼠标）
     if (m_highlights.empty())
         return;
 
@@ -1764,6 +1957,16 @@ osg::ref_ptr<osg::Vec2Array> sampleCatmullRom(const osg::Vec2Array* pts,
 
 void OSGWidget::closeLasso()
 {
+    if (m_closingLasso)
+    {   // 261120 R3-B2：重入护栏——QMessageBox::question 模态循环派发挂起的
+        // 鼠标事件（双击/右键二次闭合/近首点自动闭合）可嵌套进入＝高亮/删除
+        // 账本双份＋确认框叠开（mouseDoubleClickEvent 直调路径实证可触发）
+        JMW_LOG_WARN("03-OSGWidget", "[closeLasso] 重入忽略（护栏）");
+        return;
+    }
+    m_closingLasso = true;
+    struct ClosingReset { bool& f; ~ClosingReset() { f = false; } } closingReset{m_closingLasso};
+
     JMW_LOG_INFO("03-OSGWidget", "[closeLasso] 进入（点数={} delete模式={}）",
                  m_lassoPoints.valid() ? m_lassoPoints->size() : 0, m_lassoDeleteMode);
     if (!m_lassoPoints.valid() || m_lassoPoints->size() < 3)
@@ -1785,6 +1988,12 @@ void OSGWidget::closeLasso()
 
     m_selectedPolylines.push_back(new osg::Vec2Array(*finalPts));
 
+    // 261120 R3-B2：闭合期冻结平滑相机飞行——删除确认模态期间渲染定时器仍
+    // 驱动 paintGL/stepSmoothCamera，飞行会令画面漂移＝多边形（钉死屏幕坐标）
+    // 与点云错位。与 mousePressEvent/wheelEvent 的用户接管同口径（冗余保险：
+    // 闭合入口均在 Press 之后，Press 已弃目标——零成本双保险）
+    m_camTarget.valid = false;
+
     // Show the fully closed polygon FIRST
     m_lassoVerts->clear();
     for (unsigned int i = 0; i < finalPts->size(); ++i)
@@ -1796,15 +2005,25 @@ void OSGWidget::closeLasso()
     m_lassoGeom->removePrimitiveSet(0, m_lassoGeom->getNumPrimitiveSets());
     m_lassoDrawArrays = new osg::DrawArrays(GL_LINE_LOOP, 0, m_lassoVerts->size());
     m_lassoGeom->addPrimitiveSet(m_lassoDrawArrays);
-    update();
-    QApplication::processEvents();
+    m_lassoGeomDirty = false;   // 261120 R3-B2：闭合自管 dirty/count——flush 不再介入
+    noteRenderActivity();       // 261120 R3-B2：闭合环上屏＝显示内容变化（活动窗保模态期每拍画）
+    update();                   // processEvents() 已退役（R3-B2）——它除强制一帧外
+                                // 还派发挂起的用户输入（重入根源）＋打乱模态前事件序
 
-    // Use the projection and view matrices captured by CullCallback during the last frame().
-    // computeRenderingMVP() transposes them to match OpenGL's column-major convention
-    // (P_GL * V_GL), which produces the correct clip.w = -z_eye.
-    m_hitTestView = m_camViewAfterFrame;
-    m_hitTestProj = m_camProjAfterFrame;
-
+    // 261120 R3-B2：命中矩阵改读「最近一次成功 frame()」快照（paintGL 每帧后
+    // 写 m_camViewAfterFrame/m_camProjAfterFrame＝用户所见帧，口径自洽——多边形
+    // 屏幕点集本就分布在历史帧上）。冷启动兜底（m_framesDrawn==0 尚无 frame()，
+    // 快照为 identity）：读相机/manipulator 现值（getInverseMatrix 即视图矩阵，
+    // debugValidateProjection 实证口径；Matrixd→Matrixf 非 explicit 转换合法）
+    if (m_framesDrawn == 0) {
+        m_hitTestView = (m_viewer->getCameraManipulator()
+                             ? m_viewer->getCameraManipulator()->getInverseMatrix()
+                             : m_viewer->getCamera()->getViewMatrix());
+        m_hitTestProj = m_viewer->getCamera()->getProjectionMatrix();
+    } else {
+        m_hitTestView = m_camViewAfterFrame;
+        m_hitTestProj = m_camProjAfterFrame;
+    }
 
     m_hitTestVpw = width() * devicePixelRatio();
     m_hitTestVph = height() * devicePixelRatio();
@@ -1837,33 +2056,82 @@ QStringLiteral("确认删除"),
     }
 }
 
+// 261120 R3-B2/B-5：采样率具名常量（R3 红队细则——校验式与采样率强耦合，
+// 魔法数散落两处会烂；闭口重采样仍用字面 10 为独立口径）
+namespace { constexpr int kLassoSps = 6; }
+
 void OSGWidget::updateLassoGeometry()
 {
     if (!m_lassoVerts.valid() || !m_lassoGeom.valid())
         return;
+    // 261120 R3-B2/B-2：套索加点＝渲染活动——旧版拖拽期 3s 交互窗会过期
+    //（mouseMove 套索分支提前 return 不刷 m_lastInteractTime）→空闲 3 跳一帧
+    //＝套索线 99ms 卡顿；活动窗内每 tick 必画
+    noteRenderActivity();
 
-    // 拖拽实时预览：套索走开式 Catmull-Rom 平滑（>=3 点时）——手感平滑；
-    // 点不足时退回原始折线
-    osg::ref_ptr<osg::Vec2Array> drawPts = m_lassoPoints;
-    if (m_lassoToolType == LassoTool::Lasso)
+    const int n = m_lassoPoints.valid() ? static_cast<int>(m_lassoPoints->size()) : 0;
+    const bool smooth = (m_lassoToolType == LassoTool::Lasso) && n >= 3;
+
+    if (smooth && m_lassoSmoothCtl == n - 1 &&
+        static_cast<int>(m_lassoVerts->size()) == (n - 2) * kLassoSps + 1)
     {
-        osg::ref_ptr<osg::Vec2Array> smooth =
-            sampleCatmullRom(m_lassoPoints.get(), false, 6);
-        if (smooth.valid() && smooth->size() >= 3)
-            drawPts = smooth;
+        // 261120 R3-B2/B-5 增量：只重采样末两段（开式 Catmull-Rom 局部性——
+        // 段 i 仅依赖控制点 i-1..i+2（clamp 幻影），段 0..n-4 与新点无关；
+        // 段 n-3 的 p3 由幻影 P[n-2] 变真实 P[n-1]、段 n-2 为新尾段（p3 幻影
+        // ＝P[n-1]）、尾端点 P[n-1]——每点 O(12 采样)，旧版全量 O(6n)×n＝O(n²)。
+        // 系数式与 sampleCatmullRom 逐字一致
+        const osg::Vec2Array& P = *m_lassoPoints;
+        auto get = [&P, n](int idx) -> osg::Vec2 {
+            if (idx < 0) idx = 0;          // 开式 clamp 幻影端点
+            if (idx > n - 1) idx = n - 1;
+            return P[static_cast<unsigned int>(idx)];
+        };
+        auto putSeg = [&](int i, unsigned int at) {
+            const osg::Vec2 p0 = get(i - 1), p1 = get(i), p2 = get(i + 1), p3 = get(i + 2);
+            for (int s = 0; s < kLassoSps; ++s) {
+                const float t = static_cast<float>(s) / kLassoSps;
+                const float t2 = t * t;
+                const float t3 = t2 * t;
+                const osg::Vec2 q =
+                    ((p1 + p1) + (p2 - p0) * t +
+                     (p0 * 2.0f - p1 * 5.0f + p2 * 4.0f - p3) * t2 +
+                     (p3 + p1 * 3.0f - p2 * 3.0f - p0) * t3) * 0.5f;
+                (*m_lassoVerts)[at + static_cast<unsigned int>(s)] =
+                    osg::Vec3(q.x(), q.y(), 0.0f);
+            }
+        };
+        m_lassoVerts->resize(static_cast<unsigned int>((n - 1) * kLassoSps + 1));
+        putSeg(n - 3, static_cast<unsigned int>((n - 3) * kLassoSps));   // 改写段 n-3
+        putSeg(n - 2, static_cast<unsigned int>((n - 2) * kLassoSps));   // 追加段 n-2
+        (*m_lassoVerts)[static_cast<unsigned int>((n - 1) * kLassoSps)] =
+            osg::Vec3(P[static_cast<unsigned int>(n - 1)].x(),
+                      P[static_cast<unsigned int>(n - 1)].y(), 0.0f);   // 尾端点
+        // DrawArrays 复用：不重建 PrimitiveSet（count 由 paintGL flush 统一 set）
     }
-
-    m_lassoVerts->clear();
-    for (unsigned int i = 0; i < drawPts->size(); ++i)
+    else
     {
-        const osg::Vec2& pt = (*drawPts)[i];
-        m_lassoVerts->push_back(osg::Vec3(pt.x(), pt.y(), 0.0f));
+        // 全量：非平滑（多段线工具/n<3 折线）、首次进入平滑、点数跳变或缓冲
+        // 长度对不上（防御）——旧路径，仅去掉每点重建 PrimitiveSet
+        osg::ref_ptr<osg::Vec2Array> drawPts = m_lassoPoints;
+        if (smooth) {
+            osg::ref_ptr<osg::Vec2Array> smoothPts =
+                sampleCatmullRom(m_lassoPoints.get(), false, kLassoSps);
+            if (smoothPts.valid() && smoothPts->size() >= 3)
+                drawPts = smoothPts;
+        }
+        m_lassoVerts->clear();
+        for (unsigned int i = 0; i < drawPts->size(); ++i) {
+            const osg::Vec2& pt = (*drawPts)[i];
+            m_lassoVerts->push_back(osg::Vec3(pt.x(), pt.y(), 0.0f));
+        }
+        if (m_lassoGeom->getNumPrimitiveSets() == 0) {   // enterLassoMode 已建——防御
+            m_lassoDrawArrays = new osg::DrawArrays(GL_LINE_STRIP, 0, 0);
+            m_lassoGeom->addPrimitiveSet(m_lassoDrawArrays);
+        }
     }
-    m_lassoVerts->dirty();
-
-    m_lassoGeom->removePrimitiveSet(0, m_lassoGeom->getNumPrimitiveSets());
-    m_lassoDrawArrays = new osg::DrawArrays(GL_LINE_STRIP, 0, m_lassoVerts->size());
-    m_lassoGeom->addPrimitiveSet(m_lassoDrawArrays);
+    m_lassoSmoothCtl = smooth ? n : -1;
+    m_lassoGeomDirty = true;   // 33ms 合帧：CPU 顶点即时就绪，dirty()/setCount
+                               // 延后 paintGL——OSG dirty 整幅重传，每渲染拍 ≤1 次
 }
 
 bool OSGWidget::isPointInPolygon2D(const osg::Vec2d& point, const osg::Vec2Array& polygon)
@@ -1909,6 +2177,27 @@ void OSGWidget::collectLassoHits(const osg::Vec2Array* poly, std::vector<LassoHi
         if (y < minY) minY = y; if (y > maxY) maxY = y;
     }
 
+    // 261118 P2-13 栅格化掩码：多边形一次扫描线填充（O(E·H)），逐点判断从
+    // O(N·E) 射线奇偶（旧 isPointInPolygon2D 内联式）降为 O(1) 查表——
+    // Catmull-Rom 平滑后边数数千（800 控制点×10 采样），百万顶点×数千边
+    // ＝秒级冻结；掩码版 <100ms。半分辨率（shift=2）边界差 ≤2 物理像素
+    //（圈选手感无感；4K 视口掩码 ≈2MB 临时）
+    // **261120 人测修复：原点平移**——多边形/投影点均为屏幕中心原点
+    //（addLassoPoint 的 sx=mx-vpw/2 口径，范围 ±半屏），而掩码按左上原点
+    //（0..vpw）光栅化——负半边全落掩码外＝命中恒 0（P2 集成 bug，单测的
+    // 0 起点坐标测不出；旧射线法在任何坐标系成立故从前无恙）。建表与查表
+    // 统一 +半屏平移。
+    Scanner::render::LassoMask lassoMask;
+    {
+        std::vector<double> mx(nEdges), my(nEdges);
+        const double ox = vpw * 0.5, oy = vph * 0.5;
+        for (size_t i = 0; i < nEdges; ++i) {
+            mx[i] = px[i] + ox;
+            my[i] = py[i] + oy;
+        }
+        Scanner::render::buildLassoMask(mx, my, vpw, vph, 2, lassoMask);
+    }
+
     // 场景 Geode 收集（递归入 Group——标志点/激光云挂容器下；分类：
     // m_markerRoot 子树＝Markers，其余＝Clouds——栏3 掩码过滤）
     std::vector<std::pair<osg::Geode*, int>> geodes;
@@ -1935,8 +2224,36 @@ void OSGWidget::collectLassoHits(const osg::Vec2Array* poly, std::vector<LassoHi
             osg::Vec4ubArray* colors = dynamic_cast<osg::Vec4ubArray*>(geom->getColorArray());
             if (!verts || !colors || verts->size() != colors->size()) continue;
 
-            const unsigned int nVerts = static_cast<unsigned int>(verts->size());
-            for (unsigned int vi = 0; vi < nVerts; ++vi) {
+            // 261120 R3-B2/B-6：降级抽稀感知上界——DrawArrays 只画前 (pts>>L)*4
+            //（applyLaserDisplayThinning 口径），圈选遍历同口径截断：抽稀隐藏点
+            // 不可选（所见即所选；防降级应急态把隐藏点灌进三条账本）。激光块查
+            // 块表；快照层＝Geode 级比较（红队修正：getParent(0) 判不了归属且
+            // 摘离态无父）；其余几何（导入云/网格/流式点）不抽稀，上界回落全量
+            unsigned int nVerts = static_cast<unsigned int>(verts->size());
+            const unsigned int shiftL = static_cast<unsigned int>(m_degradeLevel);
+            if (shiftL > 0) {
+                if (const LaserChunk* lch = laserChunkOf(geom))
+                    nVerts = std::min(nVerts,
+                        static_cast<unsigned int>((lch->pts >> shiftL) * 4));
+                else if (kv.first == m_pcbGeode.get())
+                    nVerts = std::min(nVerts,
+                        static_cast<unsigned int>((m_pcbShownPts >> shiftL) * 4));
+            }
+
+            // 261118 P2-13 方块点几何（4 顶点重合/点）步长 4＋软删点跳过：
+            // 投影测试量 -75%（同一点 4 顶点旧版重复测 4 遍）；alpha=0 点
+            // 不参与命中（高亮/删除/回补三链全免）。首四点重合判式区分方块
+            // 点（步 4）与圆盘/点精灵/流式点（步 1——圆盘 4 顶点不重合，
+            // 逐点语义不变）。命中后补推 4 顶点——下游高亮逐顶点置色与 ÷4
+            // 记账口径零改动
+            const bool quadCoincident4 =
+                nVerts >= 4 &&
+                (*verts)[0] == (*verts)[1] && (*verts)[1] == (*verts)[2] &&
+                (*verts)[2] == (*verts)[3];
+            const unsigned int vstep = quadCoincident4 ? 4 : 1;
+
+            for (unsigned int vi = 0; vi < nVerts; vi += vstep) {
+                if ((*colors)[vi].a() == 0) continue;   // 软删点跳过
                 const osg::Vec3& vp = (*verts)[vi];
                 float cx = mvp(0,0)*vp.x() + mvp(0,1)*vp.y() + mvp(0,2)*vp.z() + mvp(0,3);
                 float cy = mvp(1,0)*vp.x() + mvp(1,1)*vp.y() + mvp(1,2)*vp.z() + mvp(1,3);
@@ -1946,17 +2263,16 @@ void OSGWidget::collectLassoHits(const osg::Vec2Array* poly, std::vector<LassoHi
                 const float sx = (cx / cw) * vpw * 0.5f;
                 const float sy = (cy / cw) * vph * 0.5f;
                 if (sx < minX || sx > maxX || sy < minY || sy > maxY) continue;
-                bool inside = false;
-                for (size_t i = 0, j = nEdges - 1; i < nEdges; j = i++) {
-                    if ((py[i] > sy) != (py[j] > sy) &&
-                        (sx < (px[j] - px[i]) * (sy - py[i]) / (py[j] - py[i]) + px[i]))
-                        inside = !inside;
-                }
-                if (!inside) continue;
+                if (!lassoMask.lookup(sx + vpw * 0.5, sy + vph * 0.5)) continue;   // P2-13 查表（261120 原点平移同建表）
                 // 视图向深度（GL 约定行 2；前向为正＝-z_eye）＋屏幕像素（射线分桶键）
                 const float viewZ = viewGL(2,0)*vp.x() + viewGL(2,1)*vp.y()
                                   + viewGL(2,2)*vp.z() + viewGL(2,3);
-                hits.push_back({geom, vi, (int)sx, (int)sy, -viewZ});
+                if (vstep == 4) {
+                    for (unsigned int k = 0; k < 4 && vi + k < nVerts; ++k)
+                        hits.push_back({geom, vi + k, (int)sx, (int)sy, -viewZ});
+                } else {
+                    hits.push_back({geom, vi, (int)sx, (int)sy, -viewZ});
+                }
             }
         }
     }
@@ -2047,17 +2363,17 @@ void OSGWidget::applyLassoHighlight(const std::vector<LassoHit>& hits) {
         entry.geom = geom;
         entry.indices = kv.second;
         entry.originalColors.reserve(kv.second.size());
-        osg::ref_ptr<osg::Vec4ubArray> newColors = new osg::Vec4ubArray(*colors);
+        // 261120 R3-B2/B-3：整幅拷贝退役——原地写 geom 当前绑定数组（块成员 ref
+        // 恒权威，laserChunkOf 同步分支删除；R3 红队核验：全库仅重灌/纠正两路径
+        // 重拴成员，本改动后"geom 绑定≡lch->colors"不变式闭合）。旧版每圈选
+        // new+拷贝整幅（快照层 8M 点＝128MB）＋重绑——分配/拷贝全免
         for (unsigned int vi : kv.second) {
             entry.originalColors.push_back((*colors)[vi]);
-            (*newColors)[vi] = osg::Vec4ub(0, 0, 255, 255);
+            (*colors)[vi] = osg::Vec4ub(0, 0, 255, 255);
         }
-        newColors->dirty();
-        geom->setColorArray(newColors.get(), osg::Array::BIND_PER_VERTEX);
+        colors->dirty();
+        geom->setColorArray(colors, osg::Array::BIND_PER_VERTEX);   // 同指针重拴（undoDelete 先例——不触发重传，dirty 才是）
         geom->dirtyDisplayList();
-        if (LaserChunk* lch = laserChunkOf(geom))
-            lch->colors = newColors;   // 261103 同步块色数组 ref（编辑链以副本
-                                       // 替换绑定——防追加写回旧数组失联）
         m_highlights.push_back(std::move(entry));
     }
 }
@@ -2141,10 +2457,11 @@ void OSGWidget::applyLassoDelete(const std::vector<LassoHit>& hits) {
 
         std::vector<osg::Vec4ub> orig;
         orig.reserve(kv.second.size());
-        osg::ref_ptr<osg::Vec4ubArray> newColors = new osg::Vec4ubArray(*colors);
+        // 261120 R3-B2/B-3：原地写（同 applyLassoHighlight 口径）——块成员数组
+        // 即 geom 绑定数组恒权威；lch->colors 同步分支删除
         for (unsigned int vi : kv.second) {
             orig.push_back((*colors)[vi]);
-            (*newColors)[vi] = osg::Vec4ub(0, 0, 0, 0);   // alpha=0 软删（GL_BLEND）
+            (*colors)[vi] = osg::Vec4ub(0, 0, 0, 0);   // alpha=0 软删（GL_BLEND）
         }
         pushDeleteUndo(geom, kv.second, orig);
         if (!laserIdxBatch.empty() && !m_deleteHistory.empty() &&
@@ -2152,11 +2469,8 @@ void OSGWidget::applyLassoDelete(const std::vector<LassoHit>& hits) {
             m_deleteHistory.back().laserPos = std::move(laserPosBatch);
             m_deleteHistory.back().laserPointIdx = std::move(laserIdxBatch);
         }
-        newColors->dirty();
-        geom->setColorArray(newColors.get(), osg::Array::BIND_PER_VERTEX);
-        if (lch)
-            lch->colors = newColors;   // 编辑链以副本替换绑定——同步块内 ref
-                                       // （追加/重灌写回成员数组保持权威）
+        colors->dirty();
+        geom->setColorArray(colors, osg::Array::BIND_PER_VERTEX);   // 同指针重拴（undoDelete 先例）
         geom->dirtyDisplayList();
         osg::StateSet* ss = geom->getOrCreateStateSet();
         ss->setMode(GL_BLEND, osg::StateAttribute::ON);
@@ -2350,6 +2664,7 @@ void OSGWidget::pushDeleteUndo(osg::Geometry* geom,
 
 void OSGWidget::undoDelete()
 {
+    noteRenderActivity();   // 261118 P1-9：撤销（Ctrl+Z/菜单触发，不经 GL 件鼠标）
     if (m_deleteHistory.empty())
         return;
 
@@ -2575,6 +2890,7 @@ bool OSGWidget::loadMesh(const QString& filepath)
 {
     QByteArray ba = filepath.toUtf8();
     const char* cpath = ba.constData();
+    noteRenderActivity();   // 261118 P1-9：网格导入＝数据活动（加载全程 30fps）
 
     FILE* lf = fopen("E:/workfold/framework/build/mesh_debug.log", "a");
     if (lf) fprintf(lf, "loadMesh: %s\n", cpath);
@@ -2775,11 +3091,8 @@ bool OSGWidget::loadMesh(const QString& filepath)
         m_userProjection = m_viewer->getCamera()->getProjectionMatrix();
 
         m_viewLocked = false;
-        osg::ref_ptr<osgGA::TrackballManipulator> manip = new osgGA::TrackballManipulator;
-        manip->setAllowThrow(false);
-        manip->setHomePosition(eye, c, up, false);
-        m_viewer->setCameraManipulator(manip);
-        manip->home(0);
+        // 261120 R3-B5：瞬时落位退役（漏转站点）——loadMesh 导入路径同走平滑目标
+        setCameraTargetSmooth(eye, c, up, 250.0, "mesh");
     }
 
     return true;
@@ -2793,6 +3106,7 @@ void OSGWidget::loadMarkerPoints(const std::vector<osg::Vec3>& markers,
 {
     (void)color;   // 颜色参数退役：同心圆贴图样式（用户口径 2026-08-31）
     if (markers.empty()) return;
+    noteRenderActivity();   // 261118 P1-9：标志点推＝数据活动
 
     if (!m_markerRoot || m_markerRoot->getNumParents() == 0) {
         // clearScene() 会 removeChildren 但不置空延迟指针——重建判定按"是否
@@ -2880,16 +3194,25 @@ void OSGWidget::loadMarkerPoints(const std::vector<osg::Vec3>& markers,
                                  const std::vector<osg::Vec3>& normals)
 {
     if (markers.empty()) return;
-    // 排障插桩（260927 标志点不显示）：圆盘版入口留痕（n/半径/包围盒/可见开关）
+    noteRenderActivity();   // 261118 P1-9：标志点推＝数据活动
+    // 排障插桩（260927 标志点不显示）：圆盘版入口留痕——261120 R3-B3 降频：
+    // 泵 330ms 一推＝3 条/s 刷屏（D-24 曾清 setLaserPointWorldSize 的同类
+    // 30 条/s 问题，此处漏网）；照抄 maybeAutoFrame sVfLastDiag 模式限 3s
+    //（首次立即打；UI 线程调用——static 无竞争）
+    static std::chrono::steady_clock::time_point sMkLastDiag{};
     {
-        osg::BoundingBox bb;
-        for (const auto& p : markers) bb.expandBy(p);
-        JMW_LOG_INFO("03-OSGWidget",
-            "[标志点排障] 圆盘版加载 n={} 半径={}mm 包围盒=[{:.0f},{:.0f},{:.0f}]"
-            "~[{:.0f},{:.0f},{:.0f}] 可见={} nodeMask=0x{:x}",
-            markers.size(), m_markerDiscRadiusMm,
-            bb.xMin(), bb.yMin(), bb.zMin(), bb.xMax(), bb.yMax(), bb.zMax(),
-            m_markersVisible, m_markerRoot ? m_markerRoot->getNodeMask() : 0u);
+        const auto now = std::chrono::steady_clock::now();
+        if (now - sMkLastDiag >= std::chrono::seconds(3)) {
+            osg::BoundingBox bb;
+            for (const auto& p : markers) bb.expandBy(p);
+            JMW_LOG_INFO("03-OSGWidget",
+                "[标志点排障] 圆盘版加载 n={} 半径={}mm 包围盒=[{:.0f},{:.0f},{:.0f}]"
+                "~[{:.0f},{:.0f},{:.0f}] 可见={} nodeMask=0x{:x}",
+                markers.size(), m_markerDiscRadiusMm,
+                bb.xMin(), bb.yMin(), bb.zMin(), bb.xMax(), bb.yMax(), bb.zMax(),
+                m_markersVisible, m_markerRoot ? m_markerRoot->getNodeMask() : 0u);
+            sMkLastDiag = now;
+        }
     }
 
     if (!m_markerRoot || m_markerRoot->getNumParents() == 0) {
@@ -3214,12 +3537,14 @@ void OSGWidget::laserAppendRange(LaserChunk& ch, const std::vector<osg::Vec3>& a
 }
 
 // 261103 增量追加（分块版）：尾块补 4 顶点/点、写满开新块——只标脏被写块，
-// 重传量从整幅（200 万点≈192MB/次）降到单块（≈6.3MB）。老段坐标/角/色
+// 重传量从整幅（200 万点≈192MB/次）降到单块（kLaserChunkPts=16384→≈1.6MB，
+// 261118 P0-3；原 65536 块为 6.3MB）。老段坐标/角/色
 // 零重建（消费线程增量推送「只渲染增加的点」口径不变；UI 线程百万级重建
 // 循环与整幅 VBO 重传全免）。显示总点数由 MainWindow 帽控
 void OSGWidget::appendLaserPoints(const std::vector<osg::Vec3>& add,
                                   const std::vector<osg::Vec3>* normals) {
     if (add.empty()) return;
+    noteRenderActivity();   // 261118 P1-9：激光增量＝数据活动
     if (!m_laserRoot || m_laserRoot->getNumParents() == 0 || m_laserChunks.empty()) {
         loadLaserPoints(add, normals);   // 未建几何＝首推，走全量路径
         return;
@@ -3243,6 +3568,7 @@ void OSGWidget::loadLaserPoints(const std::vector<osg::Vec3>& laser,
                                 const std::vector<osg::Vec3>* normals)
 {
     if (laser.empty()) return;
+    noteRenderActivity();   // 261118 P1-9：激光全量推＝数据活动
     if (!m_laserRoot || m_laserRoot->getNumParents() == 0) {
         // 重建判定同标志点（clearScene 摘除后指针不置空的坑）。clearScene 已
         // 清撤销账本——旧块几何随块表清空析构，无悬垂风险
@@ -3329,6 +3655,7 @@ bool OSGWidget::robustMarkerBounds(osg::Vec3d& ctr, double& radius) const
 void OSGWidget::setLeftCameraView()
 {
     if (!m_viewer || !m_root) return;
+    noteRenderActivity();   // 261118 P1-9：相机落位＝活动（含平滑过渡期 30fps）
     osg::Vec3d c;
     double r = 0.0;
     if (robustMarkerBounds(c, r)) {
@@ -3360,34 +3687,162 @@ void OSGWidget::setLeftCameraView()
     m_viewer->getCamera()->setProjectionMatrixAsPerspective(30.0, aspect, r * 0.01, r * 100.0);
     m_userProjection = m_viewer->getCamera()->getProjectionMatrix();
 
-    osg::ref_ptr<osgGA::TrackballManipulator> manip = new osgGA::TrackballManipulator;
-    manip->setAllowThrow(false);
-    manip->setHomePosition(eye, c, up, false);
-    m_viewer->setCameraManipulator(manip);
-    manip->home(0);
+    // 261118 P1-7：目标制平滑落位（τ=250ms 大跳柔化）——原路径**新建**
+    // manipulator＋home(0) 瞬跳（用户旋转状态全丢＋日志实证 5 次 view Z 行
+    // 跳变＝启动/开扫/暂停/收尾整幅甩动）。现保留现有 manipulator 只写目标，
+    // paintGL 每帧插值落位；用户按下鼠标/滚轮即弃目标接管
+    m_camTarget.eye = eye;
+    m_camTarget.center = c;
+    m_camTarget.up = up;
+    m_camTarget.tSet = std::chrono::steady_clock::now();
+    m_camTarget.tauMs = 250.0;
+    m_camTarget.src = "leftcam";   // 261120 R3-B5：来源标签（跳变定位）
+    m_camTarget.valid = true;   // 步时钟不重置（跨目标持续走——见 stepSmoothCamera）
+    if (!m_viewer->getCameraManipulator()) {   // 无 manipulator 才兜底建（常态已有）
+        osg::ref_ptr<osgGA::TrackballManipulator> manip = new osgGA::TrackballManipulator;
+        manip->setAllowThrow(false);
+        m_viewer->setCameraManipulator(manip);
+    }
+}
+
+// ============================================================================
+// 261118 P1-7 目标制相机帧级插值（stepSmoothCamera）：
+//   指数趋近 α=1-exp(-dt/τ)：eye/注视距 lerp；朝向＝当前前向→目标前向的
+//   最短弧分数旋转（makeRotate+slerp——纯世界系；up 翻转如 (0,1,0)→(0,0,-1)
+//   走最短弧不过零退化。首版教训：lookAt 矩阵四元数是"世界→眼"旋转，直接
+//   乘世界前向＝空间混用→相机乱看画面全空）。收敛（位移 <0.5mm 且夹角
+//   <0.3°）或目标 2s 停更＝吸附清账。落位走 Trackball setTransformation
+//   （home 同款完整路径——setByMatrix 真机实证距离语义不完整，禁用）。
+//   用户接管（按下鼠标/滚轮/缩放键）由各入口清 m_camTarget.valid
+// ============================================================================
+// 261120 R3-B5：目标写入统一口——瞬时 home(0) 全退役的最后收口（A5 残留
+// 6 条真跳变的根源：fitCameraToRoot/placeOptimalCamera/autoFitCamera/
+// updateStreamCameraView 四路仍瞬跳）。src 标签随跳变诊断日志带出（定位用）
+void OSGWidget::setCameraTargetSmooth(const osg::Vec3d& eye, const osg::Vec3d& center,
+                                      const osg::Vec3d& up, double tauMs, const char* src)
+{
+    if (!m_viewer) return;
+    m_camTarget.eye = eye;
+    m_camTarget.center = center;
+    m_camTarget.up = up;
+    m_camTarget.tSet = std::chrono::steady_clock::now();
+    m_camTarget.tauMs = tauMs;
+    m_camTarget.src = src;
+    m_camTarget.valid = true;   // 步时钟不重置（P1-7 教训③：目标更新不得重置）
+    if (!m_viewer->getCameraManipulator()) {   // 无 manipulator 才兜底建（常态已有）
+        osg::ref_ptr<osgGA::TrackballManipulator> manip = new osgGA::TrackballManipulator;
+        manip->setAllowThrow(false);
+        m_viewer->setCameraManipulator(manip);
+    }
+}
+
+void OSGWidget::stepSmoothCamera()
+{
+    if (!m_camTarget.valid || m_viewLocked) return;
+    osgGA::TrackballManipulator* tb =
+        m_viewer.valid()
+            ? dynamic_cast<osgGA::TrackballManipulator*>(m_viewer->getCameraManipulator())
+            : nullptr;
+    if (!tb) { m_camTarget.valid = false; return; }
+
+    const auto now = std::chrono::steady_clock::now();
+    if (m_lastCamStep.time_since_epoch().count() == 0) m_lastCamStep = now;
+    const double dt = std::max(1e-3, std::min(0.2,
+        std::chrono::duration<double>(now - m_lastCamStep).count()));
+    m_lastCamStep = now;   // 步时钟跨目标更新持续走（目标刷新不重置——曾因
+                           // 重置致 α≈0.008/步，相机每步只挪 0.8%）
+    const bool stale = (now - m_camTarget.tSet) > std::chrono::seconds(2);   // 261120 R3-B5：仅诊断用（吸附已改收敛-only，见下）
+
+    // 当前位姿：eye/up/前向取 getLookAt（**center 恒在单位距 1**——OSG API
+    // 设计，非真实注视点！首版踩坑：拿它算距离＝永远 1mm＝相机钉死云内
+    // 空视野）；真实距离走 TrackballManipulator::getDistance()
+    osg::Vec3d eye, center, up;
+    tb->getMatrix().getLookAt(eye, center, up);
+    osg::Vec3d dir = center - eye;
+    dir.normalize();
+    const double distCur = tb->getDistance();
+    const osg::Vec3d dirT = m_camTarget.center - m_camTarget.eye;
+    const double distTgt = dirT.length();
+    if (distCur < 1e-9 || distTgt < 1e-9) { m_camTarget.valid = false; return; }
+
+    const double alpha = 1.0 - std::exp(-dt / (m_camTarget.tauMs * 1e-3));
+
+    // 朝向插值：当前前向→目标前向的**最短弧**分数旋转（纯世界系——
+    // 修正版：曾用 lookAt 矩阵→四元数 slerp，那是"世界→眼"旋转，直接乘
+    // 世界前向＝空间混用，相机看向错误方向＝画面全空的根因）
+    const osg::Vec3d fwdCur = dir;
+    const osg::Vec3d fwdTgt = dirT / distTgt;
+    osg::Quat qDelta;
+    qDelta.makeRotate(fwdCur, fwdTgt);
+    osg::Quat qStep;
+    qStep.slerp(static_cast<float>(alpha), osg::Quat(), qDelta);
+    const osg::Vec3d nDir = qStep * fwdCur;
+    const osg::Vec3d nUp  = qStep * up;
+
+    // 位置/距离插值
+    const osg::Vec3d nEye = eye + (m_camTarget.eye - eye) * alpha;
+    const double nDist = distCur + (distTgt - distCur) * alpha;
+
+    // 收敛判定：位移 <0.5mm 且朝向夹角 <0.3°——吸附清账。261120 R3-B5 修正：
+    // **stale 不再瞬移**——旧版"2s 停更→无条件 setTransformation(目标)"＝单帧
+    // 传送（扫描停止时位姿目标停在半途→2s 后整幅甩动，A5 的 src=none 跳变
+    // 根因）。stale 语义改为：不再刷新时钟，让飞行按指数自然收敛到冻结目标；
+    // 5s 仍未收敛（异常态）＝清目标不吸附＋告警
+    const double posErr = (m_camTarget.eye - nEye).length();
+    const double dot = std::max(-1.0, std::min(1.0, nDir * (dirT / distTgt)));
+    const double angErr = std::acos(dot) * 180.0 / 3.14159265358979323846;
+    const bool converged = (posErr < 0.5 && angErr < 0.3);
+    const bool zombie = (now - m_camTarget.tSet) > std::chrono::seconds(5);
+    if (converged || zombie) {
+        if (converged)
+            tb->setTransformation(m_camTarget.eye, m_camTarget.center, m_camTarget.up);
+        else
+            JMW_LOG_WARN("03-OSGWidget",
+                         "[smooth-cam] 目标 5s 未收敛即清弃（posErr={:.1f}mm angErr={:.0f}° src={}）",
+                         posErr, angErr, m_camTarget.src);
+        m_camTarget.valid = false;
+        m_lastCamStep = {};
+        return;
+    }
+    tb->setTransformation(nEye, nEye + nDir * nDist, nUp);
 }
 
 // ============================================================================
 // 第一人称视角跟随（261115 用户口径：所见即扫描仪所见）
 //   R 设备→世界（行主 9 元）、T 平移——左相机位于设备原点，光轴 +z_device，
 //   图像 y 向下。eye=T（光心世界位）、前向=R 第 3 列、up=-R 第 2 列。
-//   150ms 节流＋拖拽避让（3s 窗）；复用现有 manipulator home 保持可拖拽接管。
+//   261118 P1-7：150ms 节流＋home(0) 瞬跳退役——改写平滑目标（τ=120ms，
+//   每泵 33ms 刷目标＝延迟更低且无 5~7Hz 阶梯感）；拖拽避让（3s 窗）保留
 // ============================================================================
 void OSGWidget::applyScannerPoseView(const double R[9], const double T[3])
 {
     if (!m_viewer) return;
     const auto now = std::chrono::steady_clock::now();
-    if (now - m_lastPoseViewTime < std::chrono::milliseconds(150)) return;   // ~7Hz
     if (m_userInteracting && now - m_lastInteractTime < std::chrono::seconds(3)) return;
     const osg::Vec3d fwd(R[2], R[5], R[8]);          // R·(0,0,1)：光轴世界向（行主第 3 列）
     if (fwd.length2() < 1e-12) return;
-    const osg::Vec3d up(-(R[1]), -(R[4]), -(R[7]));  // -R·(0,1,0)：图像上方（OpenCV y 向下）
+    osg::Vec3d up(-(R[1]), -(R[4]), -(R[7]));  // -R·(0,1,0)：图像上方（OpenCV y 向下）
+    // 261120 R3-B5：up 退化守卫——螺旋起点近极点处 up 可能与 fwd 近平行
+    //（lookAt 退化→OSG 任选 up→目标乱跳＝扫描初段 src=pose 单帧 180° 跳变
+    // 根因）。正交化：up -= fwd·(up·fwd)；退化到 world-z 兜底
+    {
+        const double d = up * fwd;
+        if (std::fabs(d) > 0.99) {
+            up = osg::Vec3d(0.0, 0.0, 1.0);
+        }
+        up -= fwd * (up * fwd);
+        if (up.length2() < 1e-12) up = osg::Vec3d(0.0, 1.0, 0.0);
+        up.normalize();
+    }
     const osg::Vec3d eye(T[0], T[1], T[2]);
     const osg::Vec3d center = eye + fwd * 100.0;     // 注视点沿光轴 100mm
-    if (osgGA::CameraManipulator* manip = m_viewer->getCameraManipulator()) {
-        manip->setHomePosition(eye, center, up);
-        manip->home(0);
-    }
+    m_camTarget.eye = eye;
+    m_camTarget.center = center;
+    m_camTarget.up = up;
+    m_camTarget.tSet = now;
+    m_camTarget.tauMs = 120.0;
+    m_camTarget.src = "pose";    // 261120 R3-B5：来源标签（跳变定位）
+    m_camTarget.valid = true;   // 步时钟不重置（跨目标持续走——见 stepSmoothCamera）
     m_lastPoseViewTime = now;
 }
 
@@ -3465,6 +3920,7 @@ void OSGWidget::maybeAutoFrame()
 void OSGWidget::autoFitCamera()
 {
     if (!m_viewer || !m_root) return;
+    noteRenderActivity();   // 261118 P1-9：取景＝相机活动
 
     osg::BoundingSphere bs = m_root->getBound();
     if (!bs.valid() || bs.radius() <= 0) return;
@@ -3489,16 +3945,15 @@ void OSGWidget::autoFitCamera()
     m_viewer->getCamera()->setProjectionMatrixAsPerspective(30.0, aspect, zNear, zFar);
     m_userProjection = m_viewer->getCamera()->getProjectionMatrix();
 
-    // 设置 manipulator
+    // 设置 manipulator——261120 R3-B5：home(0) 瞬跳退役（A5 靶点）：保留
+    // setHomePosition（home 复位键的锚仍指向取景位），落位改走平滑目标
     osgGA::CameraManipulator* manip = m_viewer->getCameraManipulator();
     if (manip) {
         manip->setNode(m_root.get());
         manip->setHomePosition(eye, center, up);
-        manip->home(0.0);
     }
-
-    // 直接设置相机
-    m_viewer->getCamera()->setViewMatrixAsLookAt(eye, center, up);
-    m_viewer->frame();
+    setCameraTargetSmooth(eye, center, up, 250.0, "autofit");
+    // 261118 P0-1：裸 m_viewer->frame() 删除（护栏旁路＋双帧）。视角由平滑
+    // 目标管线逐帧趋近，update() 自然上屏
     update();
 }

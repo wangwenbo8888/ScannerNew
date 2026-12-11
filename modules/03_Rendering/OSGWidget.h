@@ -18,6 +18,7 @@
 #include <osg/ShapeDrawable>
 #include <osg/Camera>
 
+#include <array>       // 261120 R3-B1：RenderStats 帧间隔直方图（std::array 值拷贝）
 #include <chrono>
 #include <fstream>
 #include <functional>
@@ -129,8 +130,15 @@ public:
         double   lastFrameMs = 0.0;  // 最近一帧渲染耗时
         int      degradeLevel = 0;   // 自动降级级别（0=未降级；帧超时阶梯加一）
         bool     suspended = false;  // 渲染循环挂起标志
+        // 261120 R3-B1 帧间隔直方图：paintGL 到达间隔 4 桶（<20/20-34/34-50/
+        // ≥50ms）。只累计不清零——读取方按需调 resetFrameDeltaHist() 定窗口。fps＝平均速率，直方图＝间隔分布
+        // 形状（vsync 拍频/定时器量化档位归哪一桶一眼可辨）。<20ms 桶含
+        // 交互直调 update() 的合法近距帧（R3 红队口径）；>1000ms 离群不入桶
+        std::array<uint32_t, 4> frameDeltaHist{};
     };
     RenderStats renderStats() const;
+    /// 261120 R3-B1：直方图清零（打印方每 5s 调——见 frameDeltaHist 窗口语义）
+    void resetFrameDeltaHist() { m_frameDeltaHist.fill(0); }
 
     void setCameraManipulator(osgGA::CameraManipulator* manipulator);
     void zoomView(double factor);   // 视点缩放（按键 View 上下文：factor<1 拉近/>1 拉远）
@@ -253,6 +261,14 @@ private:
     // —— P1 渲染加固实现件 ——
     void reportFault(int code, const std::string& msg);   // m_faultSink 出口（无 sink 仅 qWarning）
     void suspendRender(const std::string& why);           // 挂起渲染循环（保 UI 存活）
+    /// 261118 P1-6 显示级抽稀：按 m_degradeLevel 对已上屏激光块/快照层
+    /// DrawArrays count 折半^L（可逆——count 恒可由块内 pts 复原）
+    void applyLaserDisplayThinning();
+    /// 261118 P1-9 渲染活动记账：交互/数据/相机事件调用——刷新活动时间戳
+    /// （跳帧决策在渲染定时器 lambda：活动窗内每跳必画，空闲每 3 跳一帧）
+    void noteRenderActivity() {
+        m_lastFrameActivity = std::chrono::steady_clock::now();
+    }
     // 构建点云 Geode（VBO+DYNAMIC；分配集中于此——异常可弃，场景未动）
     osg::ref_ptr<osg::Geode> buildCloudGeode(const std::vector<osg::Vec3>& points,
                                              const std::vector<osg::Vec4ub>* colors);
@@ -311,6 +327,9 @@ private:
 
     osg::Vec3 m_streamBBoxMin;
     osg::Vec3 m_streamBBoxMax;
+    float m_streamCamDiag = -1.0f;   // 261120 R3-B4：上次流式取景的对角线（-1=
+                                      //   未取过；>20% 增长才重设——防每批
+                                      //   home(0) 劫持用户视角）
     bool m_streamBBoxValid = false;
 
     osg::ref_ptr<osg::Camera> m_axesCamera;
@@ -340,6 +359,13 @@ private:
     osg::ref_ptr<osg::Vec3Array> m_lassoVerts;
     osg::ref_ptr<osg::DrawArrays> m_lassoDrawArrays;
     osg::ref_ptr<osg::Vec2Array> m_lassoPoints;
+    int m_lassoSmoothCtl = -1;      // 261120 R3-B2：上次平滑输出的控制点数（-1=
+                                    //   非平滑态/点数跳变→下次退全量重采样）
+    bool m_lassoGeomDirty = false;  // 261120 R3-B2：套索几何待 flush（paintGL 消费
+                                    //   ——dirty()/setCount 合帧，≤1 次整幅重传/渲染拍）
+    bool m_closingLasso = false;    // 261120 R3-B2：closeLasso 重入护栏——模态
+                                    //   确认框 exec() 派发的鼠标事件可二次触发
+                                    //   闭合＝双份账本＋确认框叠开
     std::vector<osg::ref_ptr<osg::Vec2Array>> m_selectedPolylines;
 
 
@@ -410,9 +436,10 @@ private:
         return pT * vT;
     }
 
-    // Camera state captured in closeLasso() BEFORE processEvents() — used ONLY for hit testing.
-    // These are NOT overwritten by paintGL(), unlike m_camViewAfterFrame/m_camProjAfterFrame
-    // which get overwritten when processEvents() triggers a paint event during closeLasso().
+    // 261120 R3-B2：closeLasso() 入口自 m_camViewAfterFrame/m_camProjAfterFrame
+    // 快照（最近一次成功 frame() 的矩阵＝用户所见帧；processEvents 已退役，
+    // 不再有"闭合期强制 paint 覆写快照"问题）。本组四成员仅供命中测试；
+    // paintGL 不写它们。m_framesDrawn==0 冷启动兜底读相机/manipulator 现值
     osg::Matrix m_hitTestView;
     osg::Matrix m_hitTestProj;
     int m_hitTestVpw = 0;
@@ -472,10 +499,45 @@ private:
     double m_lastFrameMs = 0.0;                     // 最近帧耗时
     int m_overBudgetStreak = 0;                     // 连续超阈帧计数（5 触发降级）
     int m_degradeLevel = 0;                         // 降级级别（0..3——预算阶梯索引）
+    int m_goodFrameStreak = 0;                      // 261118 P1-6 连续低耗时帧（150 自愈回落）
+    size_t m_pcbShownPts = 0;                       // 261118 P1-6 快照层点数记账（显示抽稀用）
     static const size_t kDegradeBudgets[4];         // 8M/4M/1M/256K（cpp 定义）
+
+    // —— 261118 P1-9 自适应帧率（跳帧版，UI 线程属主）——
+    static constexpr int kIdleFrameDiv = 3;        // 261120 R3-B1 常量化（空闲每
+                                                   //   N 跳一帧；Coarse 时代教训
+                                                   //   见 ctor 注释）
+    std::chrono::steady_clock::time_point m_lastFrameActivity{};  // 最近数据/相机活动
+    uint64_t m_dbgTimerTicks = 0;                   // 渲染定时器跳计数（跳帧决策＋周期打点）
+
+    // —— 261120 R3-B1 帧节拍观测（UI 线程属主）——
+    std::chrono::steady_clock::time_point m_lastPaintClock{};  // 上次 paintGL 时刻（直方图差分锚）
+    bool m_hasLastPaint = false;                   // 首帧只置锚不入桶（启动 delta 无意义）
+    std::array<uint32_t, 4> m_frameDeltaHist{};    // 帧间隔 4 桶（resetFrameDeltaHist 清零）
+    std::chrono::steady_clock::time_point m_tickHzT0{};  // tickHz 计时原点（首跳置）
+    bool m_tickHzValid = false;                    // 首跳前无效（分母保护）
 
     // —— 扫描视角跟随（UI 线程属主）——
     bool m_autoViewFit = true;                      // 总开关（默认开）
+
+    // —— 261118 P1-7 目标制平滑相机（paintGL 帧级插值落位）——
+    // applyScannerPoseView/setLeftCameraView 只写目标，stepSmoothCamera 每帧
+    // 指数趋近（eye lerp＋朝向 slerp——up 翻转走最短弧）经 Trackball
+    // setTransformation 落位；用户按下鼠标/滚轮/缩放键即弃目标接管
+    struct CamTarget {
+        osg::Vec3d eye, center, up;                 // 目标位姿
+        std::chrono::steady_clock::time_point tSet{};   // 设定时刻（2s 停更＝吸附清账）
+        double tauMs = 120.0;                       // 趋近时间常数（位姿 120/取景 250）
+        const char* src = "";                       // 261120 R3-B5：来源标签（跳变定位）
+        bool valid = false;
+    } m_camTarget;
+    std::chrono::steady_clock::time_point m_lastCamStep{};   // 插值步时钟（dt 用）
+    void stepSmoothCamera();                        // paintGL 每帧调（frame() 前）
+    /// 261120 R3-B5：目标写入统一口（瞬时 home(0) 全退役的最后收口）——
+    /// fitCameraToRoot/placeOptimalCamera/autoFitCamera/updateStreamCameraView
+    /// 经此走平滑管线（τ 默认 250ms 大跳柔化）
+    void setCameraTargetSmooth(const osg::Vec3d& eye, const osg::Vec3d& center,
+                               const osg::Vec3d& up, double tauMs, const char* src);
     bool m_leftCamViewApplied = false;                  // 左相机视角已设（标志点会话首点设一次；重建后重置）
     float m_markerDiscRadiusMm = 2.5f;                  // 定向圆盘半径（世界系 mm）
     osg::ref_ptr<osg::Group> m_markerBbGroup;       // 标志点 billboard 容器（同心圆贴图朝屏）
@@ -498,7 +560,13 @@ private:
         osg::ref_ptr<osg::Vec3sArray> normals;
         size_t pts = 0;                         // 块内已填点数（≤kLaserChunkPts）
     };
-    static constexpr size_t kLaserChunkPts = 65536;  // 块容量（点）：≈6.3MB/块 VBO
+    static constexpr size_t kLaserChunkPts = 16384; // 块容量（点）：261118 P0-3 由
+                                                    //   65536 缩小——OSG dirty() 按数组
+                                                    //   当前长度整块重传，尾块越满越贵
+                                                    //   （65536 点≈6.3MB/泵）；16384 上限
+                                                    //   ≈1.6MB（-75%）。块数 31→122/百万
+                                                    //   点级：draw call 与线性查表均已
+                                                    //   证非瓶颈（<0.3% 帧预算）
     std::vector<LaserChunk> m_laserChunks;      // 块表（顺序＝全局点序；除尾块外
                                                 // 恒满——块基址＝Σ前块点数。全量
                                                 // 重建缩点时多余块清零保留**不销
