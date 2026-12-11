@@ -265,6 +265,11 @@ void startPostProcessUi(const QString& path);    // 261121 后处理统一 UI �
     QLabel *m_infoCpuLabel = nullptr;
     QLabel *m_infoMemLabel = nullptr;
     QLabel *m_infoKeyLabel = nullptr;   // 键控状态回显（260927：层/调节上下文/档位）
+    // 261211 渲染帧率：3D 视图真实绘制帧率（OSGWidget::renderStats 一秒差分——
+    // 活跃≈30、空闲跳帧≈10；后缀最近一帧耗时）。与上面「帧率 (FPS)」＝相机采集帧率区分
+    QLabel *m_infoRenderFpsLabel = nullptr;
+    QElapsedTimer m_renderFpsClock;          // 差分计时（UI 线程：infoTimer 每秒读）
+    uint64_t m_renderFpsPrevFrames = 0;      // 上次采样的绘制计数
 
     // —— P-3 顶部大字横幅（261002 按键域 §3.4：远距可读——操作者距屏数米）——
     /// 瞬态提示（1.8s 自动消失、新顶旧；danger=红底）；菜单期常驻内容由

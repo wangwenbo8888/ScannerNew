@@ -4018,12 +4018,14 @@ QWidget *MainWindow::createInfoSection()
         {"temprature-black-11",  QStringLiteral("MCU温度")},
         {"cloudlist-black-11",   QStringLiteral("CPU占用率")},
         {"memory-black-11",      QStringLiteral("内存状态")},
-        {"marklist-black-11", QStringLiteral("键控状态")}   // 261117 修双前缀（原 "icon/left/marklist-black-11" 拼模板后路径失效→图标隐形；沙盒/产线同修）
+        {"marklist-black-11", QStringLiteral("键控状态")},   // 261117 修双前缀（原 "icon/left/marklist-black-11" 拼模板后路径失效→图标隐形；沙盒/产线同修）
+        {"infopanel-black-11", QStringLiteral("渲染帧率")}   // 261211：3D 视图真实绘制帧率——填第 8 格（原空位，其余卡片不挪位）
     };
 
     QLabel** labelPtrs[] = {
         &m_infoConnLabel, &m_infoPointCloudLabel, &m_infoFpsLabel,
-        &m_infoTempLabel, &m_infoCpuLabel, &m_infoMemLabel, &m_infoKeyLabel
+        &m_infoTempLabel, &m_infoCpuLabel, &m_infoMemLabel, &m_infoKeyLabel,
+        &m_infoRenderFpsLabel
     };
 
     for (int i = 0; i < infos.size(); ++i) {
@@ -4762,6 +4764,56 @@ void MainWindow::updateInfoSection()
         } else {
             m_infoFpsLabel->setText("-- fps");
         }
+    }
+
+    // 3b. 渲染帧率 — 3D 视图真实绘制帧率（261211）：OSGWidget::renderStats 的绘制
+    //     计数按实际间隔差分（infoTimer 1000ms；QElapsedTimer 计时免定时器抖动）。
+    //     读数含空闲跳帧后的真实值——活跃≈30、空闲≈10；后缀＝最近一帧 frame()
+    //     耗时；降级/挂起标出。视图隐藏期（标定分屏等）不计帧→显示「未显示」。
+    //     30 拍（≈30s）打一条 [render-fps]，真机无屏时也可从日志核对帧率
+    if (m_infoRenderFpsLabel) {
+        QString text = QStringLiteral("--");
+        QString style;
+        if (m_3dView) {
+            const auto st = m_3dView->renderStats();
+            if (!m_renderFpsClock.isValid()) {
+                m_renderFpsClock.start();
+                m_renderFpsPrevFrames = st.framesDrawn;
+            } else {
+                const double dt = m_renderFpsClock.restart() / 1000.0;
+                const uint64_t drawn = st.framesDrawn - m_renderFpsPrevFrames;   // 计数单调递增
+                m_renderFpsPrevFrames = st.framesDrawn;
+                const double fps = dt > 0.05 ? static_cast<double>(drawn) / dt : 0.0;
+                if (st.suspended) {
+                    text = QStringLiteral("已挂起");
+                    style = "color: #CC0000;";
+                } else if (!m_3dView->isVisible()) {
+                    text = QStringLiteral("未显示");
+                } else {
+                    text = QString::number(static_cast<int>(fps + 0.5)) + " fps";
+                    if (drawn > 0) {
+                        text += QString(" · %1 ms").arg(
+                            st.lastFrameMs, 0, 'f', st.lastFrameMs < 10.0 ? 1 : 0);
+                    }
+                    if (st.degradeLevel > 0) {
+                        text += QString(" · L%1").arg(st.degradeLevel);
+                        style = "color: #DDAA00;";
+                    } else if (drawn > 0 && fps < 15.0) {
+                        style = "color: #DDAA00;";   // 可见且在画但帧率偏低
+                    }
+                }
+                static int s_renderLogTick = 0;
+                if (++s_renderLogTick % 30 == 0) {
+                    JMW_LOG_INFO("app-MainWindow",
+                                 "[render-fps] {:.0f} fps · {:.1f} ms · 降级 L{} · {}",
+                                 fps, st.lastFrameMs, st.degradeLevel,
+                                 st.suspended ? "挂起"
+                                              : (m_3dView->isVisible() ? "正常" : "视图隐藏"));
+                }
+            }
+        }
+        m_infoRenderFpsLabel->setText(text);
+        m_infoRenderFpsLabel->setStyleSheet(style);
     }
 
     // 4. 下位机温度——G02 四路取最高一路显示（260912 用户口径；ts=0=未收帧）
