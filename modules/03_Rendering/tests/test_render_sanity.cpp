@@ -11,6 +11,8 @@
 using Scanner::render::IngestDecision;
 using Scanner::render::RenderEvent;
 using Scanner::render::sanitizeSnapshot;
+using Scanner::render::dynamicGeomUpdatable;
+using Scanner::render::dynamicUpdateGeomPolicy;
 
 namespace {
 constexpr size_t kBudget = 100;         // 测试用小预算
@@ -238,4 +240,29 @@ TEST(RenderSanity, LassoSelectProjectedDegenerateInputs) {
     EXPECT_EQ(Scanner::render::lassoSelectProjected({0.f, 0.f, -1.f}, pr, px, {0.0, 1.0}, idx), 0u)
         << "px/py 长度不配";
     EXPECT_TRUE(idx.empty());
+}
+
+// ============================================================================
+// 261211 逐帧更新几何的渲染方式（套索线「点击后没有出现多段线」回归）
+// ============================================================================
+TEST(DynamicGeomUpdatable, OsgDefaultsNeverShowInPlaceChanges) {
+    // osg::Geometry 新建时的缺省：显示列表开、顶点缓冲关——首帧编译进显示列表后只回放
+    EXPECT_FALSE(dynamicGeomUpdatable(true, false))
+        << "OSG 缺省下给顶点数组 dirty()／改 count 都不会重编译显示列表";
+}
+
+TEST(DynamicGeomUpdatable, DisplayListOffShowsEveryFrame) {
+    EXPECT_TRUE(dynamicGeomUpdatable(false, true)) << "关显示列表＋顶点缓冲";
+    EXPECT_TRUE(dynamicGeomUpdatable(false, false)) << "关显示列表＋直接读内存数组";
+}
+
+TEST(DynamicGeomUpdatable, DisplayListOnIsNotUpdatableEvenWithVbo) {
+    // OSG 的判定是「不用顶点缓冲 且 显示列表开」才回放——顶点缓冲开着时同样可更新
+    EXPECT_TRUE(dynamicGeomUpdatable(true, true));
+}
+
+TEST(DynamicGeomUpdatable, LassoPolicyDisablesDisplayList) {
+    const auto p = dynamicUpdateGeomPolicy();
+    EXPECT_FALSE(p.useDisplayList);
+    EXPECT_TRUE(p.useVertexBufferObjects);
 }

@@ -1702,6 +1702,19 @@ void OSGWidget::enterLassoMode(LassoTool tool)
 
     m_lassoVerts = new osg::Vec3Array();
     m_lassoGeom = new osg::Geometry();
+    // 261211：逐帧更新的几何——关显示列表、开顶点缓冲（规则与依据见 RenderSanity.h
+    // DynamicGeomPolicy）。OSG 新建的几何缺省走显示列表：首帧编译后只回放，套索加点
+    // 只给数组标脏、改 count 不会重编译＝线画不出（261118 沙盒「合帧刷新」的回归；
+    // 旧版靠每点 addPrimitiveSet 的副作用才画得出）
+    {
+        const Scanner::render::DynamicGeomPolicy policy = Scanner::render::dynamicUpdateGeomPolicy();
+        m_lassoGeom->setUseDisplayList(policy.useDisplayList);
+        m_lassoGeom->setUseVertexBufferObjects(policy.useVertexBufferObjects);
+        if (!Scanner::render::dynamicGeomUpdatable(m_lassoGeom->getUseDisplayList(),
+                                                   m_lassoGeom->getUseVertexBufferObjects()))
+            JMW_LOG_ERROR("03-OSGWidget",
+                "[OSGWidget] 套索几何渲染方式不可逐帧更新（显示列表未关）——圈选线将不显示");
+    }
     m_lassoGeom->setVertexArray(m_lassoVerts);
 
     osg::ref_ptr<osg::Vec4Array> colors = new osg::Vec4Array();

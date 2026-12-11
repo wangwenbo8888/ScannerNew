@@ -186,4 +186,32 @@ inline size_t lassoSelectProjected(const std::vector<float>& xyz, const LassoPro
     return outIdx.size();
 }
 
+// ============================================================================
+// 261211 逐帧更新的几何（套索线等）：渲染方式是否允许「原地改数据后下一帧生效」
+// OSG 新建的 osg::Geometry 缺省「显示列表开、顶点缓冲关」：首帧把内容编译进显示
+// 列表，之后每帧只回放；给顶点数组 dirty()、改 DrawArrays 的 count 都不会让它重编译
+//（只有 dirtyGLObjects()／addPrimitiveSet 会——后者正是旧套索每加一点调用一次、
+// 线才画得出的原因）。261118 沙盒改成复用指令＋标脏后线不再出现（真机 261211
+//「点击后没有出现多段线」）。规则：显示列表必须关；顶点缓冲开不开不影响正确性
+//（关＝每帧直接读内存里的数组，开＝数组 dirty() 后重传进显存）
+// ============================================================================
+struct DynamicGeomPolicy {
+    bool useDisplayList = true;          // false＝不缓存，每帧按当前数据画
+    bool useVertexBufferObjects = false; // true＝顶点进显存缓冲（数组 dirty() 后重传）
+};
+
+/// 套索线等逐帧更新几何应采用的渲染方式
+inline DynamicGeomPolicy dynamicUpdateGeomPolicy() {
+    DynamicGeomPolicy p;
+    p.useDisplayList = false;
+    p.useVertexBufferObjects = true;
+    return p;
+}
+
+/// 实际渲染方式能否让原地修改逐帧生效（false＝改了也不显示）。
+/// 与 OSG Drawable::draw 的判定同口径：只有「不用顶点缓冲 且 显示列表开」才回放缓存
+constexpr bool dynamicGeomUpdatable(bool useDisplayList, bool useVertexBufferObjects) {
+    return useVertexBufferObjects || !useDisplayList;
+}
+
 } // namespace Scanner::render
