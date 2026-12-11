@@ -65,6 +65,8 @@ Result PointCloudBuffer::clear() {
         allColors_.clear();
         cloudBaseCount_ = 0;
         sessionNormals_.clear();   // 261121
+        sessionPushedCount_ = 0;   // 261211
+        sessionPushDroppedIdx_.clear();
         editExclBuckets_.clear();  // 261205 编辑删除记忆同清
         editQuarantine_.clear();
     }
@@ -87,6 +89,8 @@ void PointCloudBuffer::beginCloudSession() {
     std::unique_lock lock(rwlock_);
     cloudBaseCount_ = allPoints_.size();   // 既有内容（含上一会话成果）折入基线
     sessionNormals_.clear();               // 261121 会话法线随会话重建失效
+    sessionPushedCount_ = 0;               // 261211 滤点账同清
+    sessionPushDroppedIdx_.clear();
     // 261205 编辑删除记忆随会话作废：被删点已在仓库里真删；新会话重扫到的区域可正常入仓
     editExclBuckets_.clear();
     editQuarantine_.clear();
@@ -110,10 +114,16 @@ void PointCloudBuffer::pushSessionCloud(const std::vector<float>& xyzInterleaved
         // 不减、会话内恒等当前融合云（导出/计数皆真）
         allPoints_.resize(cloudBaseCount_);
         allPoints_.reserve(cloudBaseCount_ + n);
+        sessionPushedCount_ = n;                 // 261211 滤点账：随后的法线按同一批下标剔除
+        sessionPushDroppedIdx_.clear();
         for (size_t i = 0; i < n; ++i) {
             const cv::Point3f p(xyzInterleaved[i * 3], xyzInterleaved[i * 3 + 1],
                                 xyzInterleaved[i * 3 + 2]);
-            if (!editExclBuckets_.empty() && isEditExcluded(p)) { ++dropped; continue; }
+            if (!editExclBuckets_.empty() && isEditExcluded(p)) {
+                sessionPushDroppedIdx_.push_back(static_cast<uint32_t>(i));
+                ++dropped;
+                continue;
+            }
             allPoints_.push_back(p);
         }
         if (!allColors_.empty()) allColors_.clear();   // 会话层无色（显示侧自配色）
@@ -129,7 +139,29 @@ void PointCloudBuffer::pushSessionCloud(const std::vector<float>& xyzInterleaved
 void PointCloudBuffer::setSessionCloudNormals(const std::vector<float>& nrmInterleaved) {
     {
         std::unique_lock lock(rwlock_);
-        sessionNormals_ = nrmInterleaved;
+        const size_t nNrm = nrmInterleaved.size() / 3;
+        const size_t sessionCount = allPoints_.size() - cloudBaseCount_;
+        if (!sessionPushDroppedIdx_.empty() && nNrm == sessionPushedCount_ &&
+            nNrm - sessionCount == sessionPushDroppedIdx_.size()) {
+            // 261211 送来的是最近一次全量推送前的那一份法线：点已按「已删位置记忆」滤过
+            // （全局优化把点挪了毫米级，合法的点也会落进某个已删位置的容差内），法线按
+            // 同一批下标剔除——逐点对齐
+            sessionNormals_.resize(sessionCount * 3);
+            size_t w = 0, di = 0;
+            for (size_t i = 0; i < nNrm; ++i) {
+                if (di < sessionPushDroppedIdx_.size() &&
+                    sessionPushDroppedIdx_[di] == static_cast<uint32_t>(i)) {
+                    ++di;
+                    continue;
+                }
+                sessionNormals_[w] = nrmInterleaved[3 * i];
+                sessionNormals_[w + 1] = nrmInterleaved[3 * i + 1];
+                sessionNormals_[w + 2] = nrmInterleaved[3 * i + 2];
+                w += 3;
+            }
+        } else {
+            sessionNormals_ = nrmInterleaved;
+        }
     }
     version_.fetch_add(1, std::memory_order_release);
 }
@@ -160,6 +192,8 @@ void PointCloudBuffer::appendSessionCloud(const std::vector<float>& xyzTailInter
             allPoints_.push_back(p);
         }
         sessionNormals_.clear();               // 261121 追加点无法线→旧法线错位即清
+        sessionPushedCount_ = 0;               // 261121 滤点账随点集变化作废
+        sessionPushDroppedIdx_.clear();
     }
     version_.fetch_add(1, std::memory_order_release);
     totalPoints_.store(static_cast<int>(allPoints_.size()), std::memory_order_release);
@@ -264,6 +298,8 @@ size_t PointCloudBuffer::syncEditExclusions(const std::vector<cv::Point3f>& dele
     {
         std::unique_lock lock(rwlock_);
         rebuildEditExclusion(deletedPositions, tolMm);
+        sessionPushedCount_ = 0;               // 261121 点集将被增删：滤点账作废
+        sessionPushDroppedIdx_.clear();
         // ① 暂存点里已不再被删的（撤销）→ 放回会话层尾（颜色/法线有则随点还原）
         if (!editQuarantine_.empty()) {
             std::vector<EditQuarantine> stay;

@@ -1018,6 +1018,142 @@ TEST(LaserEditLedgerTest, FilterKeepsOrderAndHonorsWatermark) {
     EXPECT_EQ(kept.size(), 9u);
 }
 
+// 24c：261211 被删格子整格排除。显示点只是落进该格的第一个原料点，同格其余原料点（并入点）
+//     离它最远可达 0.87mm（格对角线），容差 0.5mm 盖不住——漏网的并入点在重放时把已删的格
+//     重新填上（人工报「扫描中删了很多点，全局优化后蹦出很多噪点，都在删过的位置、不在工件
+//     上」：261211 18:41 趟终版离面点里 4,729 个由此而来，扫描中已删、关会话后才出现）。
+//     水位不变：定案之后重扫进同一格的仍是新点
+TEST(LaserEditLedgerTest, DeletedVoxelTakesAllItsRawPoints) {
+    const double R[9] = {1, 0, 0, 0, 1, 0, 0, 0, 1};
+    const double t[3] = {100.0, 50.0, 300.0};
+    // 被删显示点（代表点）贴着格子的一个角：世界 (110.01, 55.01, 360.01)，格 = [110,110.5)×
+    // [55,55.5)×[360,360.5)
+    const cv::Point3f rep(110.01f, 55.01f, 360.01f);
+    LaserEditLedger led;
+    led.voxelSizeMm = 0.5;
+    led.add({rep}, 40);
+    // 同格对角的并入点：世界 (110.49, 55.49, 360.49)，距显示点 0.83mm（容差 0.5mm 之外）
+    const float qm[3] = {10.49f, 5.49f, 60.49f};
+    EXPECT_TRUE(led.excluded(qm[0], qm[1], qm[2], R, t, 39)) << "同格并入点：整格排除";
+    EXPECT_FALSE(led.excluded(qm[0], qm[1], qm[2], R, t, 40)) << "定案之后的帧：重扫的新点不排除";
+    // 邻格点（x 低一格）离显示点 0.87mm：容差之外、也不在被删格里——不误伤
+    EXPECT_FALSE(led.excluded(9.49f, 5.49f, 60.49f, R, t, 39)) << "邻格点不误伤";
+    // 整帧过滤保序：并入点去掉，邻格点与别处的点按原序保留
+    const std::vector<float> xyz = {qm[0], qm[1], qm[2],
+                                    9.49f, 5.49f, 60.49f,
+                                    20.25f, 20.25f, 20.25f};
+    std::vector<float> kept;
+    EXPECT_EQ(led.filter(xyz, R, t, 39, kept), 2u);
+    ASSERT_EQ(kept.size(), 6u);
+    EXPECT_FLOAT_EQ(kept[0], 9.49f);
+    EXPECT_FLOAT_EQ(kept[3], 20.25f);
+    kept.clear();
+    EXPECT_EQ(led.filter(xyz, R, t, 40, kept), 3u) << "定案之后的帧：全保留";
+
+    // 显示点恰在格界（格角）上：显卡单精度与这里双精度算格可能各落一侧——两侧格都算被删格
+    LaserEditLedger onCorner;
+    onCorner.voxelSizeMm = 0.5;
+    onCorner.add({cv::Point3f(110.5f, 55.0f, 360.0f)}, 40);
+    EXPECT_TRUE(onCorner.excluded(10.99f, 5.49f, 60.49f, R, t, 39)) << "格界 +x 侧的同格并入点";
+    EXPECT_TRUE(onCorner.excluded(10.49f, 5.49f, 60.49f, R, t, 39)) << "格界 -x 侧的同格并入点";
+    EXPECT_FALSE(onCorner.excluded(10.49f, 5.49f, 61.49f, R, t, 39)) << "离格界远了（z 高两格）：不误伤";
+}
+
+// ============================================================================
+// 261211 激光删除账预筛（粗格位图，只做否定）。真机 18:41 趟数据实测（1464 万个原料点）：
+// 只查容差 1.9s，再加整格判定 2.6s，带预筛 1.0s。被删位置只占点云的很小一部分——先用
+// 2mm 粗格位图判「离任一已删位置是否可能 <0.87mm」，不可能的两种判定都不必查（同趟离线
+// 估算：位图置位 1.2%，未被容差排除的原料点里 96% 可跳过）。位置按 0.87mm（≥容差 0.5mm
+// 与 0.5mm 格对角线）膨胀置位：预筛只放行、不排除
+// ============================================================================
+
+// 25a：位图只做否定——已删位置处与膨胀裕量内一律「可能近」；远处、包围盒外、NaN「不可能」；
+//     空集＝不预筛（一律可能近）；非有限的已删位置不入
+TEST(LaserEditPrefilterTest, OnlyNegatesNeverAffirms) {
+    const float nanv = std::numeric_limits<float>::quiet_NaN();
+    const auto none = LaserEditPrefilter::build({}, 0.87);
+    EXPECT_TRUE(none.empty());
+    EXPECT_TRUE(none.maybeNear(0.0, 0.0, 0.0)) << "没有预筛＝一律可能近";
+
+    const auto pf = LaserEditPrefilter::build(
+        {cv::Point3f(110.2f, 55.3f, 360.4f), cv::Point3f(200.0f, 80.0f, 400.0f),
+         cv::Point3f(nanv, 1.f, 2.f), cv::Point3f(1.f, nanv, 2.f)},
+        0.87);
+    ASSERT_FALSE(pf.empty());
+    EXPECT_TRUE(pf.maybeNear(110.2, 55.3, 360.4)) << "已删位置本身";
+    EXPECT_TRUE(pf.maybeNear(110.2 + 0.86, 55.3 + 0.10, 360.4 - 0.05)) << "裕量内（整格最远 0.87mm）";
+    EXPECT_TRUE(pf.maybeNear(110.2 - 0.86, 55.3 - 0.10, 360.4 + 0.05));
+    EXPECT_TRUE(pf.maybeNear(200.0, 80.0 + 0.5, 400.0 - 0.5)) << "另一处已删位置旁";
+    EXPECT_FALSE(pf.maybeNear(110.2 + 3.0, 55.3, 360.4)) << "离最近的已删位置 3mm";
+    EXPECT_FALSE(pf.maybeNear(0.0, 0.0, 0.0)) << "包围盒外";
+    EXPECT_FALSE(pf.maybeNear(500.0, 500.0, 500.0)) << "包围盒外（远）";
+    EXPECT_FALSE(pf.maybeNear(nanv, 0.0, 0.0)) << "NaN 查询：不可能近";
+}
+
+// 25b：建了预筛的删除账与没建的逐点判定完全相同（预筛只加速、不改结果）；用例本身要有
+//     排除也有保留
+TEST(LaserEditLedgerTest, PrefilterSpeedsUpWithoutChangingVerdicts) {
+    const double R[9] = {1, 0, 0, 0, 1, 0, 0, 0, 1};
+    const double t[3] = {0.0, 0.0, 0.0};
+    // 确定性伪随机
+    uint32_t s = 20261211u;
+    auto u01 = [&s]() {
+        s = s * 1664525u + 1013904223u;
+        return static_cast<double>(s >> 8) * (1.0 / 16777216.0);
+    };
+    std::vector<cv::Point3f> near, far;       // 两组：密集小块 + 大范围散布
+    for (int i = 0; i < 3000; ++i)
+        near.emplace_back(static_cast<float>(10.0 + 6.0 * u01()),
+                          static_cast<float>(20.0 + 6.0 * u01()),
+                          static_cast<float>(50.0 + 6.0 * u01()));
+    for (int i = 0; i < 2000; ++i)
+        far.emplace_back(static_cast<float>(-300.0 + 600.0 * u01()),
+                         static_cast<float>(-300.0 + 600.0 * u01()),
+                         static_cast<float>(-300.0 + 600.0 * u01()));
+    LaserEditLedger led;
+    led.voxelSizeMm = 0.5;
+    led.add(near, 40);
+    led.add(far, 100);
+    LaserEditLedger plain = led;              // 不建预筛
+    led.preparePrefilter();
+    ASSERT_TRUE(led.prefilter);
+    ASSERT_FALSE(led.prefilter->empty());
+
+    // 查询：一半贴着已删位置（±1mm，覆盖容差内／整格内／邻格），一半全域随机
+    std::vector<cv::Point3f> queries;
+    for (int i = 0; i < 12000; ++i) {
+        const auto& q = (i % 2 == 0) ? near[i % near.size()] : far[i % far.size()];
+        queries.emplace_back(static_cast<float>(q.x + 2.0 * u01() - 1.0),
+                             static_cast<float>(q.y + 2.0 * u01() - 1.0),
+                             static_cast<float>(q.z + 2.0 * u01() - 1.0));
+    }
+    for (int i = 0; i < 12000; ++i)
+        queries.emplace_back(static_cast<float>(-320.0 + 640.0 * u01()),
+                             static_cast<float>(-320.0 + 640.0 * u01()),
+                             static_cast<float>(-320.0 + 640.0 * u01()));
+    size_t nExcl = 0, nKept = 0, nSkipped = 0;
+    const uint64_t obsList[] = {0, 39, 40, 99, 100};
+    for (const auto& q : queries) {
+        for (const uint64_t obs : obsList) {
+            const bool a = plain.excluded(q.x, q.y, q.z, R, t, obs);
+            const bool b = led.excluded(q.x, q.y, q.z, R, t, obs);
+            ASSERT_EQ(a, b) << "预筛改了判定：q=(" << q.x << "," << q.y << "," << q.z << ") obs=" << obs;
+            a ? ++nExcl : ++nKept;
+        }
+        if (!led.prefilter->maybeNear(q.x, q.y, q.z)) ++nSkipped;
+    }
+    EXPECT_GT(nExcl, 1000u) << "用例要真有排除";
+    EXPECT_GT(nKept, 1000u) << "用例要真有保留";
+    EXPECT_GT(nSkipped, queries.size() / 4) << "用例要真有可跳过的";
+
+    // 建过预筛后再登记：预筛作废（新位置不在位图里），须重调 preparePrefilter
+    led.add({cv::Point3f(900.25f, 900.25f, 900.25f)}, LaserEditLedger::kAllFrames);
+    EXPECT_FALSE(led.prefilter) << "add 之后旧预筛作废";
+    led.preparePrefilter();
+    ASSERT_TRUE(led.prefilter);
+    EXPECT_TRUE(led.prefilter->maybeNear(900.25, 900.25, 900.25)) << "重调后新位置入位图";
+}
+
 // ============================================================================
 // 261206 激光重放位姿一致性门（体素膨胀）。真机趟 4（15:06）：同一批 780 万原料点，按实时
 // 位姿融合得 186 万点、按全局优化位姿融合得 392 万点（+111%，离线复算与真机计数一致）

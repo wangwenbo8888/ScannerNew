@@ -340,6 +340,44 @@ TEST(CloudWarehouse, EditExclusionKeepsSessionNormalsAligned) {
     EXPECT_FLOAT_EQ(n[5], 1.f);   // C 的法线
 }
 
+// —— 15b. 261211 全量推送按「已删位置记忆」滤点后，随后设入的法线按同一批点对齐 ——
+// 真机 261211 18:53：终版入仓 1,625,893 点，仓库按已删位置滤掉 271 点（全局优化把点挪了
+// 毫米级，合法的点也会落进某个已删位置的容差内），随后设入的法线仍是 1,625,893 组——
+// 长度不齐，snapshotSessionNormals 恒 false，关闭会话后的显示退回不带着色的路径（一片
+// 平色）。push 记下本次滤掉的下标，setSessionCloudNormals 送来推送前那一份时按同一批剔除 ——
+TEST(CloudWarehouse, SessionNormalsFollowPointsFilteredOnPush) {
+    PointCloudBuffer buf;
+    buf.pushSessionCloud(xyzOf({kA}));
+    ASSERT_EQ(buf.syncEditExclusions({kB}, kTol), 0u);          // 记住 kB 已删（仓库里此刻没有它）
+    // 终版全量推送：其中一个点落在已删位置附近（离 kB 0.3mm，容差内）
+    const cv::Point3f kBNear(10.3f, 0.f, 0.f);
+    buf.pushSessionCloud(xyzOf({kA, kBNear, kC, kD}));
+    ASSERT_EQ(buf.getTotalPointCount(), 3);
+    // 法线是推送前那一份：4 组，与调用方推送的点数一致
+    buf.setSessionCloudNormals({0.f, 0.f, 1.f,    // A:+z
+                                0.f, 1.f, 0.f,    // B':+y（随点一起剔除）
+                                1.f, 0.f, 0.f,    // C:+x
+                                0.f, 0.f, -1.f}); // D:−z
+    std::vector<float> n;
+    ASSERT_TRUE(buf.snapshotSessionNormals(n)) << "法线须与入仓的点逐点对齐";
+    ASSERT_EQ(n.size(), 9u);
+    EXPECT_FLOAT_EQ(n[2], 1.f);
+    EXPECT_FLOAT_EQ(n[3], 1.f);
+    EXPECT_FLOAT_EQ(n[8], -1.f);
+    // 法线数已与入仓点数一致时（调用方自行对齐过）照常整份接受
+    buf.setSessionCloudNormals({1.f, 0.f, 0.f, 0.f, 1.f, 0.f, 0.f, 0.f, 1.f});
+    ASSERT_TRUE(buf.snapshotSessionNormals(n));
+    ASSERT_EQ(n.size(), 9u);
+    EXPECT_FLOAT_EQ(n[0], 1.f);
+    // 没有删除记忆时：推送多少入仓多少，法线整份接受（原行为不变）
+    buf.commitEditExclusions();
+    buf.pushSessionCloud(xyzOf({kA, kBNear, kC}));
+    buf.setSessionCloudNormals({0.f, 0.f, 1.f, 0.f, 1.f, 0.f, 1.f, 0.f, 0.f});
+    ASSERT_TRUE(buf.snapshotSessionNormals(n));
+    ASSERT_EQ(n.size(), 9u);
+    EXPECT_FLOAT_EQ(n[4], 1.f) << "kBNear 的法线 (0,1,0) 在位";
+}
+
 // —— 16. 导出口径＝仓库口径：导出文件里没有已删点 ——
 TEST(CloudWarehouse, EditExclusionExportMatchesWarehouse) {
     PointCloudBuffer buf;

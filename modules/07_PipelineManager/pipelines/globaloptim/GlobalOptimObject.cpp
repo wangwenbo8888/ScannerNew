@@ -1084,6 +1084,9 @@ Scanner::Result GlobalOptimObject::runLocked(FrameObsAccumulator& obsAcc,
             }
             editLedger.add(laserEditExclusions_, LaserEditLedger::kAllFrames);
             const bool hasEditExcl = !editLedger.empty();
+            // 261211 预筛：粗格位图先筛掉离一切已删位置都远的原料点，逐组查表（容差＋整格）
+            // 只留给近处的——真机 18:41 趟数据实测：排除判定 1.9s → 1.0s（整格判定不增耗时）
+            if (hasEditExcl) editLedger.preparePrefilter();
             const size_t editPosCount = laserEditExclusions_.size();
             size_t editDroppedPts = 0, editDroppedFrames = 0, editEmptyFrames = 0;
             std::vector<float> keptXyz;

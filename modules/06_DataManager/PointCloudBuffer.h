@@ -86,6 +86,12 @@ private:
     size_t cloudBaseCount_ = 0;   // 会话基线前缀长（beginCloudSession 折叠；
                                   // pushSessionCloud 覆写其后＝会话层）
     std::vector<float> sessionNormals_;   // 261121 会话法线（可选；基线为空时有效）
+    // 261211 最近一次全量推送的滤点账（受 rwlock_ 保护）：推送的原始点数＋按「已删位置
+    // 记忆」滤掉的下标（升序）。随后 setSessionCloudNormals 若送来推送前那一份（组数＝原始
+    // 点数），按同一批下标剔除——法线与入仓的点逐点对齐（真机 261211：终版入仓滤掉 271 点
+    // 后法线长度不齐，关闭会话后的显示不带着色）。push/append/begin/clear/同步删除时重置
+    size_t sessionPushedCount_ = 0;
+    std::vector<uint32_t> sessionPushDroppedIdx_;
     // 261205 编辑删除：已删位置粗格哈希（2mm 格；查询只查本格一次——位置离格界 ≤容差
     // 时同时登记进邻格）＋被移出点暂存（撤销放回）。均受 rwlock_ 保护
     std::unordered_map<int64_t, std::vector<cv::Point3f>> editExclBuckets_;

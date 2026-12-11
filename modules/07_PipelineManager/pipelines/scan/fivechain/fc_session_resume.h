@@ -98,6 +98,13 @@ public:
     size_t size() const { return count_; }
     float tolMm() const { return tol_; }
 
+    /// 逐个已删位置只读回调（261211 重放预筛建位图用——索引内没有别的方式取回位置）
+    template <class F>
+    void forEach(F&& f) const {
+        for (const auto& kv : grid_)
+            for (const auto& q : kv.second) f(q);
+    }
+
     /// 点 (x,y,z) 与任一已删位置距离 ≤ 容差 ⇒ true（索引为空恒 false）
     bool isDeleted(float x, float y, float z) const {
         if (grid_.empty() || tol_ <= 0.0f) return false;

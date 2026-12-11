@@ -655,8 +655,10 @@ void ScanWorkflow::runFinalBA() {
             JMW_LOG_INFO("02-ScanWorkflow",
                 "[终局遍] 激光终版入仓: {} 点（替换 C 线中间版）", finalLaser.size() / 3);
             // 261206 视线法线入仓（仓库会话法线通道）：关闭会话后的显示走扫描中同一条着色
-            // 路径。入仓时仓库按「已删位置记忆」滤过的点会让法线错位——02 侧同一容差的
-            // 编辑排除已先行剔除，正常对齐；不齐则不设（显示不带着色，不崩不错位）
+            // 路径。这里只管 finalNrm 与 finalLaser 自身对齐；不齐则不设（显示不带着色，
+            // 不崩不错位）。261211：入仓时仓库若按「已删位置记忆」滤了点（全局优化把点挪了
+            // 毫米级，合法的点也会落进某个已删位置的容差内），会按同一批下标剔除法线——
+            // 真机 261211 滤 271 点后法线长度不齐、关闭会话后显示一片平色，即此因
             if (!finalNrm.empty() && finalNrm.size() == finalLaser.size()) {
                 ctx_->pointCloudBuffer()->setSessionCloudNormals(finalNrm);
                 JMW_LOG_INFO("02-ScanWorkflow",
