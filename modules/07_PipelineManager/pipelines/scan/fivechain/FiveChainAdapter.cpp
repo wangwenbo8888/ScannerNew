@@ -1351,7 +1351,7 @@ std::string fcRdPathStr(int tried, int sel, int m, int corr, float r, int blk) {
 // 【261205 配准连贯性诊断】只插入 regFuseDiag_ 观测赋值——门限判定、分支结构、
 // 采纳逻辑逐字未动；逐帧日志/窗口计数在包装 runRegistration → regDiagEnd。
 // ---------------------------------------------------------------------------
-void FcHarnessCompat::runRegistrationImpl(scr::CycleProductsCompat& p, bool record) {
+void FcHarnessCompat::runRegistrationPass(scr::CycleProductsCompat& p, bool record) {
     (void)record;
     // 基线：先置上帧 R/T（hold 路径即保留此值）
     if (!prevState_.empty()) {
@@ -1830,6 +1830,68 @@ void FcHarnessCompat::runRegistrationImpl(scr::CycleProductsCompat& p, bool reco
         regFuseDiag_.fuseBlock = kRdFuseExc;   // 261205 诊断
     }
     // hold/skip：保留基线上帧 R/T（prevState 停在上一次成功帧）
+}
+
+// ---------------------------------------------------------------------------
+// 261211 弱地图重锚（config tracking_recovery.weakMapReanchor，缺省关）
+// 真机 17:39 趟：首帧只锁进 4 个标志点，之后一个点对不上就重定位失败（需 ≥4 个对应、
+// 地图只有 4 个），地图长大又要先配准成功——755 帧只成功 1 帧、激光零融合、全局优化
+// 失败。runRegistrationPass 判 hold 后询问判定（fc_weak_map_reanchor.h）：条件满足
+// 则清空地图状态，当前帧重走一遍 pass（＝首帧建图，新世界系）；重建不成立原样还原。
+// 下游各线程见 p.reanchored 只动自己的状态（融合线程丢断档缓存、收割线程清标志点云与
+// 逐帧观测）——帧按序流经各级，重锚帧到达时此前各帧已处理完。
+// ---------------------------------------------------------------------------
+std::string FcHarnessCompat::weakMapReanchorReason(const scr::CycleProductsCompat& p) const {
+    fc::FcWeakMapReanchorInput in;
+    in.firstPoseTaken = diagRegFirst_.load(std::memory_order_relaxed) > 0;
+    in.secondsSinceLastSuccess = lastRegSuccessTime_.time_since_epoch().count() > 0
+        ? std::chrono::duration<double>(
+              std::chrono::steady_clock::now() - lastRegSuccessTime_).count()
+        : 0.0;
+    in.mapSize = static_cast<int>(globalSet_.positions.size());
+    in.curValidPts = p.markersValid;
+    in.fusedLaserPts = voxelFuseOp_ ? voxelFuseOp_->GetFusedPointCount() : 0;
+    return fc::fcWeakMapReanchorReason(recovery_, in);
+}
+
+void FcHarnessCompat::runRegistrationImpl(scr::CycleProductsCompat& p, bool record) {
+    runRegistrationPass(p, record);
+    if (p.regSource != "hold") return;
+    const std::string why = weakMapReanchorReason(p);
+    if (why.empty()) return;
+    // 旧状态快照（弱地图只有几个点，拷贝廉价）：当前帧建图不成立时原样还原
+    const calib::GlobalMarkerSet oldSet = globalSet_;
+    const std::map<int, size_t> oldById = globalIndexById_;
+    const calib::PrevFrameState oldPrev = prevState_;
+    const std::vector<fc::FcCandidate> oldCand = candidates_;
+    const int oldHoldStreak = holdStreak_;
+    const size_t oldLibVersion = libVersion_;
+    std::unique_ptr<scr::TriangleLibraryIndex> oldIndex = std::move(libIndex_);
+    globalSet_ = calib::GlobalMarkerSet{};
+    globalIndexById_.clear();
+    prevState_ = calib::PrevFrameState{};
+    candidates_.clear();
+    holdStreak_ = 0;
+    ++libVersion_;   // 库已变 → 索引脏
+    runRegistrationPass(p, record);
+    if (p.regSource == "first") {
+        p.reanchored = true;
+        diagRegReanchor_.fetch_add(1, std::memory_order_relaxed);
+        JMW_LOG_WARN("07-FiveChain",
+            "[FC-REANCHOR] {} → 以本帧重建地图：新地图 {} 点（新世界系；旧地图的逐帧观测、"
+            "断档缓存与标志点显示云随本帧作废）",
+            why, globalSet_.positions.size());
+        return;
+    }
+    globalSet_ = oldSet;
+    globalIndexById_ = oldById;
+    prevState_ = oldPrev;
+    candidates_ = oldCand;
+    holdStreak_ = oldHoldStreak;
+    libVersion_ = oldLibVersion;
+    libIndex_ = std::move(oldIndex);
+    JMW_LOG_WARN("07-FiveChain",
+        "[FC-REANCHOR] 条件满足但本帧建图未成立（{}）——保持原地图", why);
 }
 
 // ---------------------------------------------------------------------------
@@ -3521,6 +3583,22 @@ void FiveChainAdapter::collectorLoop() {
         collectorIdle_.store(false, std::memory_order_release);
         // 261206 暂停排水判据：已收割帧数（与桥的入链帧数 taken 相等＝链内已排空）
         collectorProcessed_.store(static_cast<uint64_t>(idx) + 1, std::memory_order_release);
+        // 261211 弱地图重锚：本帧换了世界系（重锚前提＝融合云为空、旧地图只有首帧几个点）
+        // ——旧世界系的标志点显示云与逐帧观测（含激光重放原料）作废。帧按序到达，此刻
+        // 此前各帧已全部收割，清空是安全的；全局优化输入门设置不随 clear 复位
+        if (prod.reanchored) {
+            const size_t nOld = obs_.frameCount();
+            calib::MarkerCloudFuseCPUParams mfpRa;
+            mfpRa.voxelSize = 30.0f;
+            mfpRa.saturationThreshold = 99;
+            markerFuseOp_ = std::make_unique<calib::MarkerCloudFuseCPU>(mfpRa);
+            obs_.clear();
+            laserNrmPack_.clear();
+            laserNrmStale_ = false;
+            JMW_LOG_WARN("07-FiveChain",
+                "[FC-REANCHOR] 收割线程：旧世界系标志点云与逐帧观测作废（{} 帧）——此后观测在新世界系",
+                nOld);
+        }
         // 261205 视线法线兜底：最近一帧配准位姿平移（collector 线程写读）
         lastPoseT_[0] = prod.T[0];
         lastPoseT_[1] = prod.T[1];

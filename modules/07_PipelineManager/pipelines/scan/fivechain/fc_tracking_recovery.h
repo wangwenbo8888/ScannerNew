@@ -41,6 +41,14 @@ struct FcTrackingRecovery {
     double gapFillMaxTransMm = 10.0; // A：两端相对平移上限（mm；钳到 [0, 1e5]）
     bool laserReplay = false;        // B
     int fuseFailDump = 0;            // C 诊断：最多落盘份数（钳到 [0, 1000]）
+    // E weakMapReanchor  弱地图重锚（261211）：首帧只锁进很少标志点（真机 17:39 趟 4 个）
+    //                   后重定位死锁——需 ≥4 个对应而地图只有 4 个、地图长大又要先配准成功。
+    //                   整趟无成功配准且激光零融合时，丢掉弱地图、以当前帧重建。判定见
+    //                   fc_weak_map_reanchor.h
+    bool weakMapReanchor = false;         // E
+    double weakMapHoldSeconds = 3.0;      // E：距上次成功配准的时长下限（秒；钳到 [0.5, 60]）
+    int weakMapMaxSize = 5;               // E：地图点数上限（不超过才算弱；钳到 [4, 64]）
+    int weakMapMinValidPts = 6;           // E：当前帧有效标志点下限（钳到 [4, 64]）
 };
 
 /// 读配置；节缺失／不是对象／键类型不对一律取缺省（＝全关）
@@ -64,6 +72,10 @@ inline FcTrackingRecovery fcTrackingRecoveryOf(const nlohmann::json& ops) {
     r.gapFillMaxTransMm = std::clamp(numd("gapFillMaxTransMm", 10.0), 0.0, 100000.0);
     r.laserReplay = flag("laserReplay", false);
     r.fuseFailDump = std::clamp(num("fuseFailDump", 0), 0, 1000);
+    r.weakMapReanchor = flag("weakMapReanchor", false);
+    r.weakMapHoldSeconds = std::clamp(numd("weakMapHoldSeconds", 3.0), 0.5, 60.0);
+    r.weakMapMaxSize = std::clamp(num("weakMapMaxSize", 5), 4, 64);
+    r.weakMapMinValidPts = std::clamp(num("weakMapMinValidPts", 6), 4, 64);
     return r;
 }
 

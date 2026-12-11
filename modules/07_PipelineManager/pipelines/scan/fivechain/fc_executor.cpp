@@ -2829,6 +2829,13 @@ void FiveChainExecutor::fuseLoop() {
                 break;
             pendC_[slot] = nullptr;
             pendE_[slot] = nullptr;
+            // 261211 弱地图重锚：本帧换了世界系——旧世界系的断档缓存作废（否则跟踪「恢复」
+            // 时会把缓存帧按插值位姿补进新世界系），上一成功位姿锚点同弃
+            if (j->prod.reanchored) {
+                gapBuf_.reset();
+                lastRegValid_ = false;
+                reanchorFrames_.fetch_add(1, std::memory_order_relaxed);
+            }
             // 261103 FC-EPAIR：本帧放行统计（两侧都有时间戳才算样本）
             if (epHasC_[slot] && epHasE_[slot]) {
                 const double dC = epMsSince(epTc_[slot]);
@@ -3124,6 +3131,9 @@ void FiveChainExecutor::fuseLoop() {
             gapDropMotionSegs_.load(std::memory_order_relaxed),
             laserCachedFrames_.load(std::memory_order_relaxed));
     }
+    if (const long long nRa = reanchorFrames_.load(std::memory_order_relaxed))
+        JMW_LOG_WARN("07-FiveChain",
+            "[FC-REANCHOR] 融合线程会话合计：弱地图重锚 {} 次（每次丢弃旧世界系的断档缓存）", nRa);
     JMW_LOG_INFO("07-FiveChain", "[FC-STOP] fuse 线程函数返回");   // 261205 停机计时诊断
 }
 

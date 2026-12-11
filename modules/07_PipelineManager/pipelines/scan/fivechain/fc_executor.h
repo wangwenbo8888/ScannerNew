@@ -593,6 +593,7 @@ private:
     std::atomic<long long> gapDropSegs_{0};
     std::atomic<long long> gapDropMotionSegs_{0};   // 261206 补帧运动门放弃的段数
     std::atomic<long long> laserCachedFrames_{0};   // 激光重放原料：已拷出的帧数
+    std::atomic<long long> reanchorFrames_{0};      // 261211 弱地图重锚：见到重锚帧的次数（断档缓存随之作废）
     // 把一批激光点按给定位姿入队融合（补帧用；先落地上一在飞帧——与常规路径同口径）
     bool fusePointsNow_(const float* xyz, int n, const cv::Matx33d& R, const cv::Vec3d& T);
     // 断档补帧：缓存里的断档帧按「上一配准成功位姿 → 本次配准成功位姿」的插值位姿补融合

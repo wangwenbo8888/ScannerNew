@@ -29,6 +29,7 @@
 #include "pipelines/scan/fivechain/triangle_index.h"
 #include "pipelines/scan/fivechain/fc_map_admission.h"   // 标志点地图准入（身份判定＋候选确认，纯函数）
 #include "pipelines/scan/fivechain/fc_tracking_recovery.h"   // 定位断档的恢复与补帧（配置＋断档缓存＋位姿插值，纯逻辑）
+#include "pipelines/scan/fivechain/fc_weak_map_reanchor.h"   // 261211 弱地图重锚判定（纯逻辑）
 
 // 沙盒算子（Phase 1 已合入主库——同 namespace calib）
 #include "scanning/preprocess/mask_separation/laser_markingpoint_mask_separation_cuda.h"
@@ -137,6 +138,9 @@ struct CycleProductsCompat {
     calib::ConicReconstructCPUResult conic;
     calib::MarkerOpticalFlowFuseCPUResult regFlow;
     std::string regSource;
+    bool reanchored = false;   // 261211 弱地图重锚：本帧换了世界系（旧地图已弃）——融合
+                               //   线程丢断档缓存、收割线程清标志点云与逐帧观测（各线程
+                               //   只动自己的状态；帧按序流经各级，此前各帧已处理完）
     double R[9] = {1,0,0,0,1,0,0,0,1};
     double T[3] = {0,0,0};
     // 配准兜底（沙盒 harness.h L91-93 同款）
@@ -484,6 +488,12 @@ public:
     // → runRegistrationImpl（原函数体；判定逻辑逐字未动，只插入诊断赋值）
     void runRegistration(scr::CycleProductsCompat& p, bool record);
     void runRegistrationImpl(scr::CycleProductsCompat& p, bool record);
+    // 261211 弱地图重锚（config tracking_recovery.weakMapReanchor，缺省关）：首帧只锁进很少
+    // 标志点后重定位死锁。runRegistrationPass＝原函数体；runRegistrationImpl 在本帧判 hold
+    // 后询问 weakMapReanchorReason——条件满足则清空地图状态、当前帧重走一遍 pass（＝首帧
+    // 建图，新世界系），不成立原样还原。判定见 fc_weak_map_reanchor.h
+    void runRegistrationPass(scr::CycleProductsCompat& p, bool record);
+    std::string weakMapReanchorReason(const scr::CycleProductsCompat& p) const;
     void regDiagBegin(scr::CycleProductsCompat& p, std::chrono::steady_clock::time_point t0);
     void regDiagEnd(scr::CycleProductsCompat& p, std::chrono::steady_clock::time_point t0,
                     const calib::PrevFrameState& prevSnap);
@@ -590,6 +600,7 @@ public:
     std::atomic<long> diagConicValid_{0};  // conic 有效圆累计
     std::atomic<long> diagRegFirst_{0}, diagRegFlow_{0}, diagRegFuse_{0};
     std::atomic<long> diagRegHold_{0}, diagRegSkip_{0};
+    std::atomic<long> diagRegReanchor_{0};    // 261211 弱地图重锚次数
     std::atomic<long> diagLaserPts_{0};    // 激光重建点累计（chain2 产出）
 
     // ========================================================================
