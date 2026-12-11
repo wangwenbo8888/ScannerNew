@@ -812,10 +812,22 @@ Scanner::Result GlobalOptimObject::runLocked(FrameObsAccumulator& obsAcc,
     // 重放会把配准失败帧的匿名观测（globalId<0、位姿过期）一并摊进云——真机趟 4 得
     // 378 点、趟 3 得 940 点，而真标志点只有 20 个；这份云经「末次快照落库」成为下一
     // 会话的续扫基准，净化后超过 150 点即被判「脏账、零种子起步」——补片接不上
-    if (cb) cb(50, posesRejected ? "marker 实时位姿逐 id 汇总"
-                                 : gba.success ? "marker BA 最优解" : "marker 重融合兜底");
+    // 261211：GBA 失败（或解空）也按 id 汇总——原 5mm 体素重放把逐帧观测连同链断匿名观测
+    //（位姿全是首帧的死位姿）摊进云：真机 17:39 趟 755 帧只成功 1 帧，兜底得 747 点而
+    // 首帧只有 4 个。与激光重放同在初值（实时）位姿系。env JMW_FC_GBAFAIL_REPLAY=1
+    // 回到旧重放（对照臂；重放代码保留不动）
+    static const bool sGbaFailReplay = [] {
+        const char* e = std::getenv("JMW_FC_GBAFAIL_REPLAY");
+        return e != nullptr && e[0] == '1';
+    }();
+    const bool gbaSolved = gba.success && !out_.gbaMarkers.empty();
+    const bool liveSummary = posesRejected || (!gbaSolved && !sGbaFailReplay);
+    const char* liveWhy = posesRejected ? "验收门拒绝后的兜底"
+                                        : "GBA 失败兜底（261211 起同口径，不再体素重放）";
+    if (cb) cb(50, liveSummary ? "marker 实时位姿逐 id 汇总"
+                               : gbaSolved ? "marker BA 最优解" : "marker 重融合兜底");
     size_t markerFuseFails = 0;
-    if (posesRejected) {
+    if (liveSummary) {
         const auto live = summarizeMarkersWithLivePoses(snap.obs);
         out_.markerCloud.clear();
         out_.markerCloud.reserve(live.size());
@@ -843,16 +855,16 @@ Scanner::Result GlobalOptimObject::runLocked(FrameObsAccumulator& obsAcc,
         }
         JMW_LOG_INFO("07-GlobalOptim",
             "[GlobalOptim] marker 终版云=实时位姿逐 id 汇总 {} 点（观测 {} 条；观测到中位点距离 "
-            "中位 {:.3f}mm 最大 {:.3f}mm；链断匿名观测 {} 条不入）——验收门拒绝后的兜底，"
+            "中位 {:.3f}mm 最大 {:.3f}mm；链断匿名观测 {} 条不入）——{}，"
             "与终版激光同在实时位姿系",
             live.size(),
             std::accumulate(live.begin(), live.end(), size_t{0},
                             [](size_t s, const LiveMarkerPoint& m) { return s + m.obsCount; }),
-            spreadP50, spreadMax, anonObs);
+            spreadP50, spreadMax, anonObs, liveWhy);
         if (live.empty())
             JMW_LOG_WARN("07-GlobalOptim",
-                "[GlobalOptim] 验收门拒绝且无带编号的标志点观测——终版标志点云为空");
-    } else if (gba.success && !out_.gbaMarkers.empty()) {
+                "[GlobalOptim] {}且无带编号的标志点观测——终版标志点云为空", liveWhy);
+    } else if (gbaSolved) {
         // 按共视数降序拷贝：链断重锚的重复 id 中观测多者（id 可信）先入列——
         // 后续近距合并保留先到者，即保留可信 id 的 BA 位置
         auto byCovis = out_.gbaMarkers;

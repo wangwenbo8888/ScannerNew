@@ -414,12 +414,75 @@ TEST(GlobalOptimObjectTest, GbaFailFallback) {
     for (int i = 0; i < 2; ++i)                    // 位姿 = 初值（逐元素一致）
         for (int k = 0; k < 9; ++k)
             EXPECT_DOUBLE_EQ(out.poses[i].R[k], scene.Rinit[i](k / 3, k % 3));
-    // 沿初值重融合非空——漂移初值下同点观测散落异体素（不去重属如实结果，
-    // 仅断非空；GBA 成功路径的去重对拍见 GbaCorrectsDriftAndRefuses）
-    EXPECT_GE(out.markerCloud.size(), 4u);
+    // 标志点按 id 汇总：初值位姿下每个 id 一个点（261211 起 GBA 失败不再体素重放——原
+    // 「漂移初值下同点观测散落异体素」的重放结果作废；逐 id 与匿名不入的细测见
+    // GbaFailSummarizesMarkersPerIdAndSkipsAnonymous）
+    EXPECT_EQ(out.markerCloud.size(), 4u);
     EXPECT_EQ(out.quality, Scanner::QualityFlag::Degraded);
     EXPECT_TRUE(ev.hasCode(1605));                 // GBA 失败 Fault 上报
     EXPECT_EQ(sf.freezes, (std::vector<bool>{true, false}));   // 冻结/解冻成对
+}
+
+// ============================================================================
+// 261211：GBA 失败兜底——标志点同样按 id 汇总，匿名观测不入云。
+// 背景：真机 17:39 趟跟踪整趟失败 → GBA 无有效观测 → 原 5mm 体素重放把 755 帧的
+// 逐帧观测（含链断匿名观测、位姿全是首帧的死位姿）摊进云：747 个「标志点」而首帧
+// 只有 4 个。261206 只把「验收门拒绝」改成按 id 汇总；本用例锁住「GBA 失败」同口径。
+// ============================================================================
+TEST(GlobalOptimObjectTest, GbaFailSummarizesMarkersPerIdAndSkipsAnonymous) {
+    FrameObsAccumulator acc(1 << 20);
+    const double X[3][3] = {{0.0, 0.0, 400.0}, {60.0, 0.0, 400.0}, {0.0, 60.0, 400.0}};
+    for (int i = 0; i < 3; ++i) {
+        FrameObs fo;
+        fo.frameId = static_cast<uint64_t>(i);
+        for (int k = 0; k < 9; ++k) fo.R_init[k] = (k % 4 == 0) ? 1.0 : 0.0;   // 初值位姿＝单位
+        for (int k = 0; k < 3; ++k) fo.t_init[k] = 0.0;
+        for (int k = 0; k < 3; ++k) {
+            MarkerObs mo;
+            mo.xyz[0] = X[k][0] + 0.02 * i;
+            mo.xyz[1] = X[k][1] - 0.01 * i;
+            mo.xyz[2] = X[k][2];
+            mo.globalId = k;
+            fo.markerObs.push_back(mo);
+        }
+        for (int a = 0; a < 2; ++a) {                // 链断匿名观测：离带编号点 >100mm
+            MarkerObs mo;
+            mo.xyz[0] = 500.0 + 10.0 * a;
+            mo.xyz[1] = 0.0;
+            mo.xyz[2] = 400.0;
+            mo.globalId = -1;
+            fo.markerObs.push_back(mo);
+        }
+        acc.push(std::move(fo), {});
+    }
+
+    GlobalOptimObject obj;
+    FakeSceneFeed sf;
+    FakeCloudRepo repo;
+    EventCollector ev;
+    PipelineDeps deps;
+    deps.eventBus = &ev.bus;
+    deps.sceneFeed = &sf;
+    deps.cloudRepo = &repo;
+    ASSERT_TRUE(obj.configure(deps).success);
+    obj.attachTestGba([](const calib::GlobalBAInput&, const calib::GlobalBAParams&) {
+        calib::GlobalBAResult r;
+        r.success = false;
+        r.message = "synthetic gba failure";
+        return r;
+    });
+
+    CancelToken cancel;
+    auto res = obj.run(acc, nullptr, cancel);
+    ASSERT_TRUE(res.success) << res.message;
+    EXPECT_TRUE(res.isDegraded());
+
+    const auto& out = obj.output();
+    ASSERT_FALSE(out.gbaSuccess);
+    ASSERT_EQ(out.markerCloud.size(), 3u) << "id 0/1/2 各一个；匿名观测不入云";
+    for (const auto& p : out.markerCloud)
+        EXPECT_LT(p.x, 400.0) << "匿名观测的位置（x≥500）不应出现在终版云";
+    EXPECT_TRUE(ev.hasCode(1605));
 }
 
 // ============================================================================
