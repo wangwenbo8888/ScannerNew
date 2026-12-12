@@ -7,8 +7,10 @@
 #include <cmath>
 #include <condition_variable>
 #include <cstdio>
+#include <map>
 #include <mutex>
 #include <random>
+#include <set>
 #include <string>
 #include <thread>
 #include <vector>
@@ -485,5 +487,151 @@ TEST(LiveMeshEngineTest, ViewAngleAndRescanProbe) {
                 static_cast<long long>(t1.size() / 3) - static_cast<long long>(t0.size() / 3), rms);
         EXPECT_GE(static_cast<double>(t1.size() / 3), static_cast<double>(t0.size() / 3) * 0.98)
             << c.name << " 换视角重扫打穿了已有面片";
+    }
+}
+
+// 261212 小孔拓扑诊断：统计闭合网格内部的“边界边”（仅被 1 个三角面共享的边），
+// 排除外轮廓最大边界环后，其余连通边界环即为肉眼可见的“内部小孔”。
+TEST(LiveMeshEngineTest, InspectInternalHolesOnDenseSurfaces) {
+    auto countHoles = [](const std::vector<float>& v, const std::vector<uint32_t>& t,
+                         const char* label) {
+        // 顶点量化合并（0.01mm）后统计无向边出现次数
+        std::map<std::array<int, 3>, int> vmap;
+        std::vector<int> vid(v.size() / 3);
+        for (size_t i = 0; i < vid.size(); ++i) {
+            std::array<int, 3> q = {
+                static_cast<int>(std::llround(v[3 * i + 0] * 100.0)),
+                static_cast<int>(std::llround(v[3 * i + 1] * 100.0)),
+                static_cast<int>(std::llround(v[3 * i + 2] * 100.0))};
+            auto [it, ins] = vmap.emplace(q, static_cast<int>(vmap.size()));
+            vid[i] = it->second;
+        }
+        std::map<std::pair<int, int>, int> edgeCnt;
+        for (size_t i = 0; i + 2 < t.size(); i += 3) {
+            int a = vid[t[i]], b = vid[t[i + 1]], c = vid[t[i + 2]];
+            if (a == b || b == c || c == a) continue;
+            auto addE = [&](int u, int w) {
+                if (u > w) std::swap(u, w);
+                ++edgeCnt[{u, w}];
+            };
+            addE(a, b); addE(b, c); addE(c, a);
+        }
+        // 收集所有边界边（出现次数 == 1），按连通分量统计孔数与大小
+        std::map<int, std::vector<int>> adj;
+        size_t boundaryEdges = 0, nonManifoldEdges = 0;
+        for (const auto& [e, cnt] : edgeCnt) {
+            if (cnt == 1) {
+                ++boundaryEdges;
+                adj[e.first].push_back(e.second);
+                adj[e.second].push_back(e.first);
+            } else if (cnt > 2) {
+                ++nonManifoldEdges;
+            }
+        }
+        std::vector<std::pair<size_t, std::array<double, 3>>> comps;
+        std::vector<std::array<double, 3>> vpos(vmap.size());
+        for (const auto& [q, id] : vmap) {
+            vpos[id] = {q[0] * 0.01, q[1] * 0.01, q[2] * 0.01};
+        }
+        std::set<int> vis;
+        for (const auto& [u, _] : adj) {
+            if (vis.count(u)) continue;
+            std::vector<int> q = {u};
+            vis.insert(u);
+            size_t degSum = 0;
+            double sx = 0, sy = 0, sz = 0;
+            for (size_t qi = 0; qi < q.size(); ++qi) {
+                int x = q[qi];
+                degSum += adj[x].size();
+                sx += vpos[x][0]; sy += vpos[x][1]; sz += vpos[x][2];
+                for (int y : adj[x]) {
+                    if (vis.insert(y).second) q.push_back(y);
+                }
+            }
+            const double inv = 1.0 / static_cast<double>(q.size());
+            comps.push_back({degSum / 2, {sx * inv, sy * inv, sz * inv}});
+        }
+        std::sort(comps.begin(), comps.end(),
+                  [](const auto& a, const auto& b) { return a.first > b.first; });
+        // 最大环是外轮廓，其余为内部小孔
+        const size_t nHoles = comps.size() > 1 ? comps.size() - 1 : 0;
+        size_t holeEdges = 0;
+        for (size_t k = 1; k < comps.size(); ++k) holeEdges += comps[k].first;
+        fprintf(stderr,
+                "[HoleCheck] %-26s tris=%5zu bndEdges=%4zu nonManif=%3zu | "
+                "外轮廓边=%zu | 内部小孔=%zu 个(总边=%zu)",
+                label, t.size() / 3, boundaryEdges, nonManifoldEdges,
+                comps.empty() ? 0 : comps[0].first, nHoles, holeEdges);
+        if (nHoles > 0) {
+            fprintf(stderr, " 前3孔:");
+            for (size_t k = 1; k < std::min<size_t>(comps.size(), 4); ++k) {
+                const auto& c = comps[k].second;
+                const double rxy = std::hypot(c[0], c[1]);
+                fprintf(stderr, " [e=%zu r=%.1f z=%.1f]", comps[k].first, rxy, c[2]);
+            }
+        }
+        fprintf(stderr, "\n");
+    };
+
+    const float grid = 1.0f;
+    const double R[9] = {1, 0, 0, 0, 1, 0, 0, 0, 1};
+    // 1. 密采半球 (R=20mm)：分别测试不同视角方向
+    {
+        const auto pts = makeHemisphereFrame(20.0, 300.0, 80, 180);
+        LiveMeshGpuBuilder b(grid);
+        ASSERT_TRUE(b.healthy());
+        const double T[3] = {0, 0, 0};
+        ASSERT_TRUE(b.feedFrame(pts.data(), static_cast<int>(pts.size() / 3), R, T));
+        std::vector<float> v; std::vector<uint32_t> t;
+        ASSERT_TRUE(b.finish(v, t));
+        countHoles(v, t, "密采半球 R=20mm(单帧)");
+    }
+    // 1b. 同一个平行线 s=0.5mm，合并为 1 帧 vs 逐线 80 帧
+    {
+        const auto lines = makeScanLines(20.0, 300.0, 0.5, 0.2);
+        std::vector<float> merged;
+        for (const auto& l : lines) merged.insert(merged.end(), l.begin(), l.end());
+        LiveMeshGpuBuilder b(grid);
+        ASSERT_TRUE(b.healthy());
+        const double T[3] = {0, 0, 0};
+        ASSERT_TRUE(b.feedFrame(merged.data(), static_cast<int>(merged.size() / 3), R, T));
+        std::vector<float> v; std::vector<uint32_t> t;
+        ASSERT_TRUE(b.finish(v, t));
+        countHoles(v, t, "半球平行线s=0.5(合并1帧)");
+    }
+    // 2. 45° 倾斜平板（真实表面倾斜，相机正看 Z）
+    for (double deg : {0.0, 25.0, 45.0, 60.0}) {
+        const double rad = deg * 3.14159265358979323846 / 180.0;
+        std::vector<float> pts;
+        for (int iy = -80; iy <= 80; ++iy)
+            for (int ix = -80; ix <= 80; ++ix) {
+                const double u = ix * 0.25, w = iy * 0.25;
+                pts.push_back(static_cast<float>(u * std::cos(rad)));
+                pts.push_back(static_cast<float>(w));
+                pts.push_back(static_cast<float>(300.3 + u * std::sin(rad)));
+            }
+        LiveMeshGpuBuilder b(grid);
+        ASSERT_TRUE(b.healthy());
+        const double T[3] = {0, 0, 0};
+        ASSERT_TRUE(b.feedFrame(pts.data(), static_cast<int>(pts.size() / 3), R, T));
+        std::vector<float> v; std::vector<uint32_t> t;
+        ASSERT_TRUE(b.finish(v, t));
+        char buf[64];
+        std::snprintf(buf, sizeof(buf), "密采斜平板 %.0f°", deg);
+        countHoles(v, t, buf);
+    }
+    // 3. 平行扫描线（间距 1.0 / 1.5 / 2.0mm）在半球上
+    for (double s : {0.5, 1.0, 1.5, 2.0}) {
+        LiveMeshGpuBuilder b(grid);
+        ASSERT_TRUE(b.healthy());
+        const double T[3] = {0, 0, 0};
+        for (const auto& line : makeScanLines(20.0, 300.0, s, 0.2)) {
+            ASSERT_TRUE(b.feedFrame(line.data(), static_cast<int>(line.size() / 3), R, T));
+        }
+        std::vector<float> v; std::vector<uint32_t> t;
+        ASSERT_TRUE(b.finish(v, t));
+        char buf[64];
+        std::snprintf(buf, sizeof(buf), "半球平行线 s=%.1fmm", s);
+        countHoles(v, t, buf);
     }
 }
