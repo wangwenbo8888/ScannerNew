@@ -6,6 +6,7 @@
 #include "fc_executor.h"
 #include "cuda_census.h"
 #include "jmw_logging.h"   // 261103 FC-EPAIR 探针（聚合日志）
+#include "pipelines/globaloptim/zg_mesh_ply.h"   // 261212 Z4 在线 TSDF 网格写出
 
 #include <algorithm>
 #include <chrono>
@@ -372,6 +373,8 @@ FiveChainExecutor::FiveChainExecutor(Harness& h, int firstIdx, int totalCycles,
             lmV5_ = false;   // D8：缺节不启用，回退 V4/V3
             fprintf(stderr, "[fc] JMW_LMV5 默认开但配置缺 laser_match_scan_v5 节"
                             "——V5 不启用（fail-safe）\n");
+        } else if (j5.contains("enabled") && j5["enabled"].is_boolean() && !j5["enabled"].get<bool>()) {
+            lmV5_ = false;   // 261212 配置显式关闭 V5（默认关＝保持现役 V3 零回归）
         } else {
             v5p = calib::LaserMatchScanParamsV5::fromJson(j5);
         }
@@ -411,6 +414,65 @@ FiveChainExecutor::FiveChainExecutor(Harness& h, int firstIdx, int totalCycles,
     }
     if (const char* e = getenv("JMW_FC_LINEPLANE")) linePlaneGateMm_ = atoi(e);
     reconCpu_ = std::make_unique<calib::LaserReconstructCpu>(reconP_);
+    // —— 261212 自 zg_chain 沙盒移植：Z1 三维化 / Z3 质量门 / Z4 在线 TSDF 融合 ——
+    {
+        const auto& jTri = h_.cfg_.opParams("zg_triangulate");
+        if (jTri.is_object() && jTri.value("enabled", false)) {
+            if (!h_.calib_.P1.empty() && !h_.calib_.P2.empty()) {
+                zgTriBase_ = zg::ZgTriangulateParams::fromJson(
+                    jTri, zg::paramsFromCalib(h_.calib_.P1, h_.calib_.P2));
+                zgTriOn_ = (zgTriBase_.f > 0.0 && zgTriBase_.b_mm > 0.0);
+                JMW_LOG_INFO("07-FiveChain",
+                    "[FC-ZG] Z1 三维化（zg_triangulate）已启用: f={:.2f} b={:.3f}mm "
+                    "depth=({:.1f},{:.1f}) x=[{:.0f},{:.0f}] y=[{:.0f},{:.0f}] tempCoef={:.4f}‰",
+                    zgTriBase_.f, zgTriBase_.b_mm, zgTriBase_.depth_lo, zgTriBase_.depth_hi,
+                    zgTriBase_.x_lo, zgTriBase_.x_hi, zgTriBase_.y_lo, zgTriBase_.y_hi,
+                    zgTriBase_.temp_coef_per_mille);
+            } else {
+                JMW_LOG_WARN("07-FiveChain",
+                    "[FC-ZG] zg_triangulate.enabled=true 但 P1/P2 为空，回退现役 laser_reconstruct");
+            }
+        }
+    }
+    {
+        const auto& jGate = h_.cfg_.opParams("zg_dispatch_gate");
+        if (jGate.is_object() && jGate.value("enabled", false)) {
+            zgGateOn_ = true;
+            zgGateMinMarkers_ = jGate.value("minMarkers", 4);
+            zgGateRmsMm_ = jGate.value("rmsGateMm", 2.0);
+            zgGateRmsMult_ = jGate.value("rmsMultiplier", 2);
+            JMW_LOG_INFO("07-FiveChain",
+                "[FC-ZG] Z3 质量门（zg_dispatch_gate）已启用: minMarkers={} rms<={:.2f}mm (base={}×{})",
+                zgGateMinMarkers_, zgGateRmsMm_ * zgGateRmsMult_, zgGateRmsMm_, zgGateRmsMult_);
+        }
+    }
+    {
+        const auto& jPf = h_.cfg_.opParams("zg_online_fusion");
+        if (jPf.is_object() && jPf.value("enabled", false)) {
+            vfm::Options opt;
+            opt.grid_size = jPf.value("gridMm", 0.5f);
+            opt.engine = jPf.value("engine", std::string("gpu"));
+            opt.avg_fuse = jPf.value("avgFuse", true);
+            opt.per_frame_vote = jPf.value("perFrameVote", true);
+            zgOnlineExportOnStop_ = jPf.value("exportPlyOnStop", true);
+            zgOnlineOutPath_ = jPf.value("outPath", std::string("artifacts/zg_online_tsdf.ply"));
+            try {
+                zgOnlinePf_ = std::make_unique<ZGAPI_PointFusion>();
+                zgOnlinePf_->Initialize(opt);
+                zgOnlineFuseOn_ = true;
+                JMW_LOG_INFO("07-FiveChain",
+                    "[FC-ZG] Z4 在线 TSDF 融合（zg_online_fusion）已启用: engine={} grid={}mm "
+                    "avgFuse={} perFrameVote={} exportOnStop={} out={}",
+                    opt.engine, opt.grid_size, opt.avg_fuse, opt.per_frame_vote,
+                    zgOnlineExportOnStop_, zgOnlineOutPath_);
+            } catch (const std::exception& e) {
+                JMW_LOG_WARN("07-FiveChain",
+                    "[FC-ZG] zg_online_fusion 初始化失败（已降级关闭）: {}", e.what());
+                zgOnlinePf_.reset();
+                zgOnlineFuseOn_ = false;
+            }
+        }
+    }
     // 261031 口径统一：CMTT uR 偏置模型注册（离线拟合产物——FitUrbiasModel
     // 测试消费 checkpoint 生成 config/urbias.json；env JMW_FC_URBIAS=wx,wy,wz
     // 优先）。匹配期逐点补偿（ω 一阶旋转→v 向 CMOS 偏移→dZ），激光深度
@@ -493,9 +555,19 @@ FiveChainExecutor::FiveChainExecutor(Harness& h, int firstIdx, int totalCycles,
 
     // —— 【全GPU链2】默认关（2026-10-27 对齐仓内"默认关+env实验臂"惯例；
     // FG/SP 四轮 ABAB 已证分体更优 80-85 vs 67-73）；JMW_FC_FULLGPU=1 开整体版实验臂 ——
+    // 【261212】整体版臂不走后段 V5/V4、也不走 CPU 三维化（Z1 zg_triangulate）——
+    // 配置显式启用了 V5 或 Z1 时强制回分体路径，否则两项新算法被环境变量静默绕过
+    // （真机实证：Z1 累计 kept=0、V5 一次未跑）。
     {
         const char* fg = getenv("JMW_FC_FULLGPU");
         fullGpu_ = (fg != nullptr && fg[0] == '1');
+        if (fullGpu_ && (lmV5_ || lmV4_ || zgTriOn_)) {
+            JMW_LOG_WARN("07-FiveChain",
+                "[fc] JMW_FC_FULLGPU=1 但已启用 V5/V4 后段或 Z1 三维化"
+                "——整体版臂关闭，走分体路径（lmV5={} lmV4={} zgTri={}）",
+                lmV5_ ? 1 : 0, lmV4_ ? 1 : 0, zgTriOn_ ? 1 : 0);
+            fullGpu_ = false;
+        }
     }
     // 261206 T/V 相位自纠偏启用条件：T/V 两表齐备且不是同一张（单表回退模式下换表无意义）
     tvRetryOn_ = h_.tableFor(0) && h_.tableFor(1) && h_.tableFor(0) != h_.tableFor(1);
@@ -639,6 +711,35 @@ FiveChainExecutor::~FiveChainExecutor() {
         return static_cast<double>(t - tStop0) / 1000000.0;
     };
     stopAll();
+    // 261212 Z1/Z3/Z4 停机摘要＋Z4 在线 TSDF 网格落盘（仅启用时执行）
+    if (zgTriOn_) {
+        JMW_LOG_INFO("07-FiveChain",
+            "[FC-ZG] Z1 三维化累计: kept={} depthOut={} xyOut={}",
+            zgTriKept_.load(), zgTriDepthOut_.load(), zgTriXyOut_.load());
+    }
+    if (zgGateOn_) {
+        JMW_LOG_INFO("07-FiveChain",
+            "[FC-ZG] Z3 质量门累计拦截={} 帧", zgGateBlocked_.load());
+    }
+    if (zgOnlineFuseOn_ && zgOnlinePf_) {
+        const long long nf = zgOnlineFusedFrames_.load();
+        if (zgOnlineExportOnStop_ && nf > 0) {
+            const int nt = zgOnlinePf_->Reconstruct(nullptr);
+            const int nv = zgOnlinePf_->GetVerticesNum();
+            if (nt > 0 && nv > 0 && zgOnlinePf_->GetVertexs() && zgOnlinePf_->GetTriangleIndices()) {
+                const bool ok = Scanner::pipeline::writeZgMeshBinaryPly(
+                    zgOnlineOutPath_, zgOnlinePf_->GetVertexs(), static_cast<size_t>(nv),
+                    zgOnlinePf_->GetTriangleIndices(), static_cast<size_t>(nt), true);
+                JMW_LOG_INFO("07-FiveChain",
+                    "[FC-ZG] Z4 在线 TSDF 停机构网: 融合帧={} 顶点={} 三角={} 导出{}({})",
+                    nf, nv, nt, ok ? "成功" : "失败", zgOnlineOutPath_);
+            } else {
+                JMW_LOG_INFO("07-FiveChain",
+                    "[FC-ZG] Z4 在线 TSDF 停机构网: 融合帧={} 输出 0 三角", nf);
+            }
+        }
+        zgOnlinePf_.reset();
+    }
     const long long tSync0 = steadyNs();
     if (tSync0 - tStop0 > 200000000LL)
         JMW_LOG_WARN("07-FiveChain", "[FC-STOP] stopAll（关通道＋join 全线程）耗时 {:.0f} ms",
@@ -1597,22 +1698,35 @@ bool FiveChainExecutor::trySubmit1aBig_(FcJob* j) {
     cudaError_t cerr = cudaStreamBeginCapture(cs, cudaStreamCaptureModeThreadLocal);
     bool bodyOk = (cerr == cudaSuccess);
     if (bodyOk) {
-        sepL->EmitPipelineBody(gL, gS_);
-        sepR->EmitPipelineBody(gR, gS_);
-        auto shellL = sepL->MakeShell();
-        auto shellR = sepR->MakeShell();
-        lmaskRingL_[static_cast<size_t>(ls)].create(shellL.d_laserMask->size(), CV_8UC1);
-        lmaskRingR_[static_cast<size_t>(ls)].create(shellR.d_laserMask->size(), CV_8UC1);
-        shellL.d_laserMask->copyTo(lmaskRingL_[static_cast<size_t>(ls)], gS_);
-        shellR.d_laserMask->copyTo(lmaskRingR_[static_cast<size_t>(ls)], gS_);
-        gpuMaskRleBothWindowed(*shellL.d_markingPointMask, *shellR.d_markingPointMask,
-                               dRleRingL_[static_cast<size_t>(rs)],
-                               dRleRingR_[static_cast<size_t>(rs)], rleCap_, rleWin_,
-                               const_cast<int*>(cur.cnt), const_cast<int*>(cur.runs),
-                               gS_);
+        // 【261212 P14 根修】捕获窗内 GpuMat::copyTo 等可能因他线程 CUDA 活动抛 cv::Exception；
+        // 原码无 try/catch → 异常逃出 chain1aLoop 线程直接 std::terminate 崩！接住后仍走下方
+        // cudaStreamEndCapture 干净退捕并回退 legacy 路径（幂等零丢帧）。
+        try {
+            sepL->EmitPipelineBody(gL, gS_);
+            sepR->EmitPipelineBody(gR, gS_);
+            auto shellL = sepL->MakeShell();
+            auto shellR = sepR->MakeShell();
+            lmaskRingL_[static_cast<size_t>(ls)].create(shellL.d_laserMask->size(), CV_8UC1);
+            lmaskRingR_[static_cast<size_t>(ls)].create(shellR.d_laserMask->size(), CV_8UC1);
+            shellL.d_laserMask->copyTo(lmaskRingL_[static_cast<size_t>(ls)], gS_);
+            shellR.d_laserMask->copyTo(lmaskRingR_[static_cast<size_t>(ls)], gS_);
+            gpuMaskRleBothWindowed(*shellL.d_markingPointMask, *shellR.d_markingPointMask,
+                                   dRleRingL_[static_cast<size_t>(rs)],
+                                   dRleRingR_[static_cast<size_t>(rs)], rleCap_, rleWin_,
+                                   const_cast<int*>(cur.cnt), const_cast<int*>(cur.runs),
+                                   gS_);
+        } catch (const std::exception& e) {
+            bodyOk = false;
+            JMW_LOG_WARN("07-FiveChain",
+                "[fc:1abig] 捕获窗异常（退回常规路径，不崩）: {}", e.what());
+        } catch (...) {
+            bodyOk = false;
+            JMW_LOG_WARN("07-FiveChain",
+                "[fc:1abig] 捕获窗未知异常（退回常规路径，不崩）");
+        }
     }
     cudaGraph_t g = nullptr;
-    const cudaError_t eerr = cudaStreamEndCapture(cs, &g);
+    const cudaError_t eerr = (cerr == cudaSuccess) ? cudaStreamEndCapture(cs, &g) : cerr;
     if (!bodyOk || eerr != cudaSuccess || !g) {
         if (g) cudaGraphDestroy(g);
         cudaGetLastError();
@@ -2284,14 +2398,46 @@ void FiveChainExecutor::chain2Loop() {
                         j->idx, static_cast<double>(steadyNs() - ewT0) / 1e6, s);
             if (s >= 0) {   // 【R3-F5】stop 路径 -1＝跳过重建与归还
                 j->eSlot = s;
-                j->eCount = calib::LaserReconstructCpu::ReconstructInto(
-                    ml, mr,
-                    cr.matched_line_ids.ptr<int>(),
-                    cr.matchedCount, h_.calib_.Q,
-                    reconP_.minDepth, reconP_.maxDepth,
-                    eBlocks_[static_cast<size_t>(s)], idsScratch.data(), eCapPts_);
-                if (cr.matchedCount > eCapPts_)
-                    eTruncPts_.fetch_add(cr.matchedCount - eCapPts_);
+                if (zgTriOn_) {
+                    // 261212 Z1 三维化（operators.zg_triangulate.enabled=true）：
+                    // ZG 内联三角化（含基线温补＋深度/XY 带通）→ z 取反转回产线 OpenCV 相机系
+                    zg::ZgTriangulateParams tp = zgTriBase_;
+                    if (j->prod.metaValid && j->prod.temperature > -100.0 && j->prod.temperature < 150.0) {
+                        tp.temp_c = j->prod.temperature;
+                    }
+                    const cv::Mat mL(1, cr.matchedCount, CV_32FC2, const_cast<cv::Point2f*>(ml));
+                    const cv::Mat mR(1, cr.matchedCount, CV_32FC2, const_cast<cv::Point2f*>(mr));
+                    const cv::Mat mIds = !cr.matched_line_ids.empty()
+                        ? cv::Mat(1, cr.matchedCount, CV_32SC1,
+                                  const_cast<int*>(cr.matched_line_ids.ptr<int>()))
+                        : cv::Mat();
+                    zg::ZgTriangulateStats tst;
+                    const auto zpts = zg::triangulateZg(mL, mR, mIds, cr.matchedCount, tp, tst);
+                    zgTriKept_.fetch_add(tst.n_kept, std::memory_order_relaxed);
+                    zgTriDepthOut_.fetch_add(tst.n_depth_out, std::memory_order_relaxed);
+                    zgTriXyOut_.fetch_add(tst.n_xy_out, std::memory_order_relaxed);
+                    const int nOut = std::min<int>(static_cast<int>(zpts.size()), eCapPts_);
+                    float* dst = eBlocks_[static_cast<size_t>(s)];
+                    for (int qi = 0; qi < nOut; ++qi) {
+                        dst[3 * qi + 0] = zpts[static_cast<size_t>(qi)].x;
+                        dst[3 * qi + 1] = zpts[static_cast<size_t>(qi)].y;
+                        dst[3 * qi + 2] = -zpts[static_cast<size_t>(qi)].z;  // ZG → OpenCV
+                        idsScratch[static_cast<size_t>(qi)] =
+                            static_cast<int>(zpts[static_cast<size_t>(qi)].status & 0xFFu);
+                    }
+                    j->eCount = nOut;
+                    if (static_cast<int>(zpts.size()) > eCapPts_)
+                        eTruncPts_.fetch_add(static_cast<int>(zpts.size()) - eCapPts_);
+                } else {
+                    j->eCount = calib::LaserReconstructCpu::ReconstructInto(
+                        ml, mr,
+                        cr.matched_line_ids.ptr<int>(),
+                        cr.matchedCount, h_.calib_.Q,
+                        reconP_.minDepth, reconP_.maxDepth,
+                        eBlocks_[static_cast<size_t>(s)], idsScratch.data(), eCapPts_);
+                    if (cr.matchedCount > eCapPts_)
+                        eTruncPts_.fetch_add(cr.matchedCount - eCapPts_);
+                }
                 applyLaserQualityGates_(j, s, idsScratch.data());
                 j->prod.laserPoints3D = j->eCount;
                 // 【probe v2】命中帧激光 3D 快照（E 块锁页宿主直拷——门后口径；
@@ -2944,10 +3090,48 @@ void FiveChainExecutor::fuseLoop() {
                 }
             }
             // 【P5】holdSkip 演练：全部帧按 hold 处理（零上传弃 E 路径验证）
+            bool zgGatePass = true;
+            if (zgGateOn_ && (rs == "flow" || rs == "fuse")) {
+                const double rmsLimit = zgGateRmsMm_ * static_cast<double>(zgGateRmsMult_);
+                const bool okMatched = (j->prod.regMatched >= zgGateMinMarkers_);
+                const bool okRms = (j->prod.flowRmseDiag < 0.0 || j->prod.flowRmseDiag <= rmsLimit);
+                if (!okMatched || !okRms) {
+                    zgGatePass = false;
+                    zgGateBlocked_.fetch_add(1, std::memory_order_relaxed);
+                }
+            }
             const bool fused = h_.cfg_.fivechain.holdSkip == 0
                                && (rs == "first" || rs == "flow" || rs == "fuse")
+                               && zgGatePass
                                && j->eCount > 0 && j->eSlot >= 0;
             if (fused) {
+                // 261212 实时三角面预览异步抄送（满丢不反压；未注册＝零开销）
+                if (liveMeshSink_) {
+                    liveMeshSink_(j->idx, eBlocks_[static_cast<size_t>(j->eSlot)],
+                                  j->eCount, j->prod.R, j->prod.T);
+                }
+                // 261212 Z4 在线 TSDF 融合旁路（operators.zg_online_fusion.enabled=true）
+                if (zgOnlineFuseOn_ && zgOnlinePf_) {
+                    const float* eb = eBlocks_[static_cast<size_t>(j->eSlot)];
+                    const int np = j->eCount;
+                    zgOnlinePtsBuf_.resize(static_cast<size_t>(np) * 3);
+                    for (int qi = 0; qi < np; ++qi) {
+                        zgOnlinePtsBuf_[3 * qi + 0] = eb[3 * qi + 0];
+                        zgOnlinePtsBuf_[3 * qi + 1] = eb[3 * qi + 1];
+                        zgOnlinePtsBuf_[3 * qi + 2] = -eb[3 * qi + 2];  // OpenCV → ZG
+                    }
+                    double Rz[9], tz[3];
+                    zg::conjugatePoseToZg(j->prod.R, j->prod.T, Rz, tz);
+                    const double pose16[16] = {
+                        Rz[0], Rz[1], Rz[2], tz[0],
+                        Rz[3], Rz[4], Rz[5], tz[1],
+                        Rz[6], Rz[7], Rz[8], tz[2],
+                        0.0,   0.0,   0.0,   1.0
+                    };
+                    if (zgOnlinePf_->InsertFrames(zgOnlinePtsBuf_.data(), np, pose16) > 0) {
+                        zgOnlineFusedFrames_.fetch_add(1, std::memory_order_relaxed);
+                    }
+                }
                 const long long t0 = steadyNs();
                 h_.timeBegin();
                 // 【P0-b】滞后记账：先落地上一帧的 Finish（同步近似零等待——
@@ -3201,6 +3385,14 @@ void FiveChainExecutor::fillGapFrames_(CycleProducts& cur, int curIdx) {
         Scanner::pipeline::fc::fcInterpPose(lastRegR_, lastRegT_, R1, T1, al[i], R, T);
         const int n = static_cast<int>(frames[i].xyz.size() / 3);
         if (!fusePointsNow_(frames[i].xyz.data(), n, R, T)) break;
+        // 261212 P18：断档补帧同步抄送给实时三角面预览（补回 ~30% 遗漏帧，消除扫过缺片）
+        if (liveMeshSink_ && n > 0) {
+            const double R9[9] = {R(0,0), R(0,1), R(0,2),
+                                  R(1,0), R(1,1), R(1,2),
+                                  R(2,0), R(2,1), R(2,2)};
+            const double T3[3] = {T[0], T[1], T[2]};
+            liveMeshSink_(frames[i].idx, frames[i].xyz.data(), n, R9, T3);
+        }
         ++okFrames;
         okPts += n;
         // 重放原料：该帧在观测累加器里改用插值位姿并计入重放（关闭会话时全局优化把它当

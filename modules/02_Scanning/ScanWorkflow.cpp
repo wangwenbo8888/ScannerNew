@@ -484,6 +484,15 @@ void ScanWorkflow::runFinalBA() {
         if (pipeline_) {
             goCfg.laserPoseVoxelGate = pipeline_->laserPoseVoxelGate();
             goCfg.laserPoseVoxelInflateMax = pipeline_->laserPoseVoxelInflateMax();
+            // 261212 自 zg_chain 沙盒移植：BA 后逐帧体检 ＋ Z6 原版融合复刻重放构网
+            goCfg.frameHealth = pipeline_->gbaFrameHealthConfig();
+            goCfg.zgOrigFusionEnabled = pipeline_->zgOrigFusionEnabled();
+            goCfg.zgOrigFusionCfg = pipeline_->zgOrigFusionConfig();
+            if (pipeline_->zgOrigFusionFollowUiRes() && goCfg.laserVoxelSizeMm >= 0.05f) {
+                goCfg.zgOrigFusionCfg.grid = static_cast<double>(goCfg.laserVoxelSizeMm);
+            }
+            goCfg.zgOrigFusionOutPath = pipeline_->zgOrigFusionOutPath();
+            goCfg.zgOrigFusionMaxFrames = pipeline_->zgOrigFusionMaxFrames();
         }
         sp::GlobalOptimObject go(goCfg);
         // 261206 激光编辑排除（按来源帧）：被删融合点所在体素格里的原料点不参与重放——
@@ -671,6 +680,16 @@ void ScanWorkflow::runFinalBA() {
                     "[终局遍] 终版激光法线数 {} 与点数×3 {} 不齐——不设（显示不带着色）",
                     finalNrm.size(), finalLaser.size());
             }
+        }
+        // 261212 Z6 原版复刻构网成品直接推主界面 3D 视图显示
+        if (ctx_ && ctx_->sceneFeed() && !out.zgOrigVertsOcv.empty() && !out.zgOrigTrisOcv.empty()) {
+            ctx_->sceneFeed()->notifyFreeze(false);
+            auto vPtr = std::make_shared<std::vector<float>>(out.zgOrigVertsOcv);
+            auto tPtr = std::make_shared<std::vector<uint32_t>>(out.zgOrigTrisOcv);
+            ctx_->sceneFeed()->pushFinalMesh(std::move(vPtr), std::move(tPtr));
+            JMW_LOG_INFO("02-ScanWorkflow",
+                "[终局遍] Z6 原版复刻成品网格推 3D 显示: 顶点={} 三角={}（落盘 {}）",
+                out.zgOrigMeshVerts, out.zgOrigMeshTris, out.zgOrigMeshPath);
         }
         // —— L4 产物仓库持久化（260920：优化后位姿＋GBA 标志点＋会话元信息
         //    落盘——隔天离线重优化/后处理重跑可用；仓目录=exe 旁 artifacts/）

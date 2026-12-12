@@ -21,7 +21,9 @@
 #include "core/common/calib_result_types.h"       // calib::LaserPlaneMapTempTable
 #include "pipelines/IPipelineObject.h"
 #include "pipelines/PipelineEventSink.h"
-#include "pipelines/globaloptim/laser_edit_exclusion.h"   // 261206 LaserEditLedger（已定案的删除账）
+#include "pipelines/globaloptim/gba_frame_health.h"
+#include "pipelines/globaloptim/laser_edit_exclusion.h"
+#include "zfo/zfo_api.h"   // 261206 LaserEditLedger（已定案的删除账）
 #include "pipelines/scan/FrameObsAccumulator.h"
 #include "pipelines/scan/ScanTypes.h"
 #include "sched/FrameResultQueue.h"
@@ -70,6 +72,14 @@ public:
     /// laserPoseVoxelInflateMax，start() 读入；02 装配 GlobalOptimObject 时取用）
     bool   laserPoseVoxelGate() const { return laserPoseVoxelGate_; }
     double laserPoseVoxelInflateMax() const { return laserPoseVoxelInflateMax_; }
+    /// 261212 自 zg_chain 沙盒移植：BA 后逐帧体检配置（config global_ba.replayFrameHealthGate*）
+    GbaFrameHealthConfig gbaFrameHealthConfig() const { return gbaFrameHealth_; }
+    /// 261212 自 zg_chain 沙盒移植：Z6 原版融合复刻重放构网配置（config zg_orig_fusion.*）
+    bool zgOrigFusionEnabled() const { return zgOrigFusionEnabled_; }
+    bool zgOrigFusionFollowUiRes() const { return zgOrigFusionFollowUiRes_; }
+    zfo::OrigFusionConfig zgOrigFusionConfig() const { return zgOrigFusionCfg_; }
+    std::string zgOrigFusionOutPath() const { return zgOrigFusionOutPath_; }
+    int zgOrigFusionMaxFrames() const { return zgOrigFusionMaxFrames_; }
     /// 261206 会话内续采（config session_resume.keepChainAlive，start() 读入）：true＝M 停采
     /// 为链保活暂停、M 启采原链续跑（pause()/resume()）；缺省 false＝原行为（停采即停链）
     bool resumeKeepAlive() const { return resumeKeepAlive_; }
@@ -132,6 +142,12 @@ private:
     bool fcOpsLoaded_ = false;
     bool   laserPoseVoxelGate_ = false;            // 261206 config global_ba.laserPoseVoxelGate（缺省关＝原行为）
     double laserPoseVoxelInflateMax_ = 0.05;       // 261206 允许的融合格数膨胀率上限
+    GbaFrameHealthConfig gbaFrameHealth_{};        // 261212 config global_ba.replayFrameHealthGate*
+    bool   zgOrigFusionEnabled_ = false;           // 261212 config zg_orig_fusion.enabled（缺省关）
+    bool   zgOrigFusionFollowUiRes_ = true;        // 261212 格长跟随界面点云分辨率档（0.25/0.5/1.0mm）
+    zfo::OrigFusionConfig zgOrigFusionCfg_{};      // 261212 config zg_orig_fusion 参数
+    std::string zgOrigFusionOutPath_ = "artifacts/zg_orig_fusion_mesh.ply";
+    int    zgOrigFusionMaxFrames_ = 300;           // 261212 均匀抽帧上限（0＝不限）
     bool   resumeKeepAlive_ = false;               // 261206 config session_resume.keepChainAlive（缺省关＝停采即停链）
 
     // —— 运行时观测 ——

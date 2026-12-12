@@ -19,9 +19,12 @@
 #include <osg/Camera>
 
 #include <array>       // 261120 R3-B1：RenderStats 帧间隔直方图（std::array 值拷贝）
+#include <atomic>
 #include <chrono>
 #include <fstream>
 #include <functional>
+#include <memory>
+#include <mutex>
 #include <string>
 #include <vector>
 #include <cstdint>
@@ -58,6 +61,22 @@ public:
     /// 261017 最近一次 loadMesh 的三角面数（失败清 0；非索引网格＝顶点数/3）
     /// ——工程树「三角面 001」计数显示用
     size_t lastMeshTriangleCount() const { return m_lastMeshTriangles; }
+
+    // 261212 自 zg_chain 沙盒移植：实时三角面预览（显卡直连顶点流 / Host 回退）
+    void updateLiveMeshDirect(const void* dVerts, int nv, int nt, long long gen,
+                              bool bboxValid, const double bbox[6],
+                              std::shared_ptr<std::mutex> devLock,
+                              std::shared_ptr<std::atomic<bool>> devAlive,
+                              std::function<void()> onDirectFailed);
+    void updateLiveMeshHost(const std::vector<float>& verts,
+                            const std::vector<uint32_t>& tris,
+                            bool bboxValid, const double bbox[6]);
+    void clearLiveMesh();
+    void setLiveMeshVisible(bool visible);
+    void setLaserCloudVisible(bool visible);
+    /// 261212 直接从内存顶点/索引加载成品三角网格（Z6 原版复刻构网收工自动上屏）
+    void loadMeshFromMemory(const std::vector<float>& verts,
+                            const std::vector<uint32_t>& tris);
 
     // LeadScan 移植：加载标志点（点精灵版——无法线数据时的回退）
     void loadMarkerPoints(const std::vector<osg::Vec3>& markers,
@@ -600,6 +619,24 @@ private:
     bool m_laserVisible = true;                     // 激光点显示开关（右键菜单；NodeMask 0=隐藏）
     osg::ref_ptr<osg::Geode> m_meshGeode;           // 261121 网格叶节点（loadMesh 产物；新载换旧＋右键可隐藏）
     bool m_meshVisible = true;                      // 261121 网格显示开关（右键菜单）
+    osg::ref_ptr<osg::Geode> m_liveMeshGeode;       // 261212 实时三角面预览叶节点（GPU 直连 / Host 回退）
+    osg::ref_ptr<osg::Drawable> m_liveMeshDirect;   // 261212 显卡直连 Drawable（LiveMeshDrawable）
+    osg::ref_ptr<osg::Program> m_liveMeshProg;      // 261212 双面头灯面片着色器（dFdx/dFdy 法线）
+    bool m_liveMeshFramed = false;                  // 261212 实时三角面首次有效包围盒取景标志
+    // 261212 实时三角面编辑态（圈选先隐藏、Ctrl+Z 撤销恢复、确认/关会话后随底层点云真删）
+    std::vector<float> m_liveEditVerts;
+    std::vector<uint32_t> m_liveEditTris;
+    std::vector<uint8_t> m_liveEditTriAlive;
+    osg::ref_ptr<osg::Geometry> m_liveEditGeom;
+    osg::ref_ptr<osg::DrawElementsUInt> m_liveEditDe;
+    struct LiveTriUndoEntry {
+        uint64_t actionId = 0;
+        std::vector<uint32_t> triIndices;
+    };
+    std::vector<LiveTriUndoEntry> m_liveTriUndo;
+    size_t hideLiveMeshTrisInLasso(const osg::Vec2Array* poly, uint64_t actionId);
+    void rebuildLiveEditIndices();
+    void clearLiveEditState();
     size_t m_lastMeshTriangles = 0;                 // 261017 最近导入网格三角面数（树计数用）
     size_t m_laserSoftDeleted = 0;                  // 261018 软删计数（统计栏即时扣减口径）
     QPoint m_rightPressGlobalPos;                   // 右键按下位置（拖拽阈值判定）

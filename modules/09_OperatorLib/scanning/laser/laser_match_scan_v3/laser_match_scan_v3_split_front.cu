@@ -1521,16 +1521,26 @@ void LaserMatchScanCudaV3::Impl::executeFrontGraph(
     // —— 捕获（暖机 ≥2：摊平 growOnly/scan_temp/pinned 惰性分配——捕获区禁分配）——
     if (!fgFrontDisabled_ && ++fgFrontWarm_ >= 2) {
         cudaStreamSynchronize(cs);       // mask_sep 铁规：捕获前排空本流
-        cudaError_t cerr = cudaStreamBeginCapture(cs, cudaStreamCaptureModeThreadLocal);
+        const cudaError_t berr = cudaStreamBeginCapture(cs, cudaStreamCaptureModeThreadLocal);
+        cudaError_t cerr = berr;
+        cudaGraph_t g = nullptr;
         LaserMatchSplitFrontV3 capOut{};
-        if (cerr == cudaSuccess) {
+        if (berr == cudaSuccess) {
             executeFrontDeferred(d_left_points_cap, d_left_line_ids_cap, d_leftCount,
                                  d_right_points_cap, d_right_line_ids_cap, d_rightCount,
                                  stream, capOut);
-            cerr = capOut.success ? cudaSuccess : cudaErrorUnknown;
+            // 【261212 P7 根修】只要 BeginCapture 成功，无论捕获体成败都必须无条件调用
+            // EndCapture 退出捕获态！原码在 !capOut.success 时跳过了 EndCapture，导致
+            // 1b 流永久卡死在失效捕获态，此后全趟数千帧报 operation failed due to a
+            // previous error during capture、融合云冻死在第 2 帧。
+            const cudaError_t eerr = cudaStreamEndCapture(cs, &g);
+            if (capOut.success && eerr == cudaSuccess && g != nullptr) {
+                cerr = cudaSuccess;
+            } else {
+                if (g != nullptr) { cudaGraphDestroy(g); g = nullptr; }
+                cerr = (eerr != cudaSuccess) ? eerr : cudaErrorUnknown;
+            }
         }
-        cudaGraph_t g = nullptr;
-        if (cerr == cudaSuccess) cerr = cudaStreamEndCapture(cs, &g);
         cudaGraphExec_t ge = nullptr;
         if (cerr == cudaSuccess && g != nullptr)
             cerr = cudaGraphInstantiate(&ge, g, nullptr, nullptr, 0);

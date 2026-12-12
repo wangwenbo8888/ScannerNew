@@ -198,6 +198,45 @@ Scanner::Result ScanPipeline::start() {
                 "global_ba.laserPoseVoxelGate；膨胀率上限 {:.0f}%）",
                 laserPoseVoxelGate_ ? "开" : "关", 100.0 * laserPoseVoxelInflateMax_);
         }
+        // 261212 自 zg_chain 沙盒移植：BA 后逐帧体检（config global_ba.replayFrameHealthGate*）
+        {
+            gbaFrameHealth_ = GbaFrameHealthConfig{};
+            if (fcOpsLoaded_ && fcOpsJson_.contains("global_ba")
+                && fcOpsJson_.at("global_ba").is_object()) {
+                const auto& g = fcOpsJson_.at("global_ba");
+                gbaFrameHealth_.enabled = g.value("replayFrameHealthGate", false);
+                gbaFrameHealth_.replayResidMm = g.value("replayResidMm", 2.0);
+                gbaFrameHealth_.replayMinObs = g.value("replayMinObs", 0);
+                gbaFrameHealth_.maxQuarantineFrac = g.value("maxQuarantineFrac", 0.5);
+            }
+            JMW_LOG_INFO("07-ScanPipeline",
+                "[ScanPipeline] BA 后逐帧体检：{}（RMS<={:.2f}mm 观测>={} 率帽={:.0f}%）",
+                gbaFrameHealth_.enabled ? "开" : "关",
+                gbaFrameHealth_.replayResidMm, gbaFrameHealth_.replayMinObs,
+                100.0 * gbaFrameHealth_.maxQuarantineFrac);
+        }
+        // 261212 自 zg_chain 沙盒移植：Z6 原版融合复刻重放构网（config zg_orig_fusion.*）
+        {
+            zgOrigFusionEnabled_ = false;
+            zgOrigFusionFollowUiRes_ = true;
+            zgOrigFusionCfg_ = zfo::OrigFusionConfig{};
+            zgOrigFusionOutPath_ = "artifacts/zg_orig_fusion_mesh.ply";
+            zgOrigFusionMaxFrames_ = 300;
+            if (fcOpsLoaded_ && fcOpsJson_.contains("zg_orig_fusion")
+                && fcOpsJson_.at("zg_orig_fusion").is_object()) {
+                const auto& zj = fcOpsJson_.at("zg_orig_fusion");
+                zgOrigFusionEnabled_ = zj.value("enabled", false);
+                zgOrigFusionFollowUiRes_ = zj.value("followUiResolution", true);
+                zgOrigFusionCfg_ = zfo::OrigFusionConfig::fromJson(zj);
+                zgOrigFusionOutPath_ = zj.value("outPath", zgOrigFusionOutPath_);
+                zgOrigFusionMaxFrames_ = zj.value("maxFrames", zgOrigFusionMaxFrames_);
+            }
+            JMW_LOG_INFO("07-ScanPipeline",
+                "[ScanPipeline] Z6 原版融合复刻重放构网：{}（grid={}mm windowScale={} maxFrames={} out={}）",
+                zgOrigFusionEnabled_ ? "开" : "关",
+                zgOrigFusionCfg_.grid, zgOrigFusionCfg_.windowScale,
+                zgOrigFusionMaxFrames_, zgOrigFusionOutPath_);
+        }
         // 261206 会话内续采（config session_resume.keepChainAlive，缺省关＝原行为「M 停采即
         // 停链」）：开＝M 停采为链保活暂停（地图／发号／融合云／观测保留、在飞帧排空后全量
         // 推送），M 启采原链续跑——首帧起只认对地图的配准，成功一次后恢复帧间光流

@@ -30,6 +30,14 @@ struct GlobalOptimOutput {
     bool cancelled = false;          // 取消退出（GBA 后/重融合帧间检查点）
     size_t frameCount = 0;           // 参与本轮的观测帧数
     Scanner::QualityFlag quality = Scanner::QualityFlag::Normal;
+    // 261212 自 zg_chain 沙盒移植：BA 后逐帧体检隔离数 ＋ 原版融合复刻重放构网产出
+    size_t healthQuarantinedFrames = 0;
+    bool zgOrigMeshGenerated = false;
+    std::string zgOrigMeshPath;
+    size_t zgOrigMeshVerts = 0;
+    size_t zgOrigMeshTris = 0;
+    std::vector<float> zgOrigVertsOcv;      // OpenCV 世界系顶点（3*nv，供关闭会话后直接上屏）
+    std::vector<uint32_t> zgOrigTrisOcv;    // OpenCV 世界系三角索引（3*nt，绕序已对齐）
 
 #ifdef JMW_BUILD_CUDA
     // 激光重放累积器设备上下文（模数：laserReplayed 时有效）——外部渲染器指针：

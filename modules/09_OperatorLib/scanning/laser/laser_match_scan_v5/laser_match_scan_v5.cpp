@@ -50,6 +50,20 @@ constexpr int kCardCap = 32;         // 每点卡上限（每 lid 就近单卡�
 // roundf 半值远离零语义的 MSVC 内联等价（|x|<2^22 按位一致；同值拷贝——勿漂移）
 inline int froundAwayI(float x) { return static_cast<int>(x >= 0.0f ? x + 0.5f : x - 0.5f); }
 
+// ──【⑰·line_clean】方案常量＋小窗工具（261212 自 zg_chain 沙盒同步）──
+constexpr int kLcHalf = 2;             // Hampel 半窗（win=5；截断于 run 边界）
+constexpr int kLcMinRun = 5;           // 最短 run（与⑪ n<5 同界——统计不成立跳过）
+constexpr float kLcSigmaFloor = 0.3f;  // σ̂ 下限（防 MAD 坍缩→门过紧误杀数值噪声）
+
+inline void lcSortSmall(float* v, int n) {
+    for (int a = 1; a < n; ++a) {
+        const float key = v[a];
+        int b = a - 1;
+        while (b >= 0 && v[b] > key) { v[b + 1] = v[b]; --b; }
+        v[b + 1] = key;
+    }
+}
+
 using BitRows = std::vector<unsigned long long>;    // kRowWords 位图
 
 // 行位图判交（首个公共字即返回——段数溢出病理下的早退保险）
@@ -107,6 +121,13 @@ struct LaserMatchScanSplitCpuV5::Impl {
     std::vector<int> dropWhy_;               // seg：DropWhy
     std::vector<unsigned char> cleanSkip_;   // N：残差清洗点级跳过（补丁⑪）
     std::vector<unsigned char> gateSkip_;    // N：【D″】逐点残差门跳过（与 cleanSkip_ 独立）
+    // 【⑰·line_clean】线连续性清洗（容量跨帧复用）
+    std::vector<unsigned char> lcSkip_;
+    std::vector<int> lcCnt_, lcStart_, lcCursor_;
+    std::vector<int> lcIdx_;
+    std::vector<float> lcR_;
+    std::vector<unsigned char> lcMark_;
+    std::vector<float> lcWin_;
 
     // 【D″】三阶段分桶（0=大, 1=中, 2=小；big<=0 时全部归 0＝坍缩单阶段）
     // 口径＝segCarded_（有卡点数，与⑬一致）。1 点段已在入口丢弃，不进任何阶段。
@@ -131,9 +152,9 @@ struct LaserMatchScanSplitCpuV5::Impl {
     std::vector<float> medTmp_;   // ⑪ nth_element 拷贝——语义必需不可省：dev 按原收集序读 medBuf_
     std::vector<double> devTmp_;  // ⑪ dev（resize 后全覆写）
     std::vector<std::vector<float>> lidResBig_ =
-        std::vector<std::vector<float>>(26);   // τ 收集：逐线号大段 |res| 桶
+        std::vector<std::vector<float>>(V3_MAX_LIDS + 1);   // τ 收集：逐线号大段 |res| 桶（1..V3_MAX_LIDS）
     std::vector<std::vector<float>> lidResMid_ =
-        std::vector<std::vector<float>>(26);   // τ 收集：逐线号中段桶
+        std::vector<std::vector<float>>(V3_MAX_LIDS + 1);   // τ 收集：逐线号中段桶（1..V3_MAX_LIDS）
     std::vector<float> allBigTmp_;             // τ 全局大段池（clear 复用）
     std::vector<double> valsTmp_;              // τ 全局中位池
     std::vector<float> medOutTmp_;             // 输出中位拷贝（与 medTmp_ 生命周期不相交）
@@ -679,10 +700,10 @@ LaserMatchScanCpuResultV5 LaserMatchScanSplitCpuV5::Impl::process(
         cleanSkip_.assign(static_cast<size_t>(leftCount), 0);
         int cleanDropped = 0;
         double resGateTau = -1.0;                     // 全局兜底（诊断/结果字段用）
-        std::vector<double> tauTable;                 // [0..25]：逐线号 τ（-1=无来源；空表=res_gate 关）
+        std::vector<double> tauTable;                 // [0..V3_MAX_LIDS]：逐线号 τ（-1=无来源；空表=res_gate 关）
         if (vp.res_gate) {
-            tauTable.assign(26, -1.0);
-            // 【步①】收集桶成员化（52 个 vector 跨帧保容量，clear 复用）
+            tauTable.assign(V3_MAX_LIDS + 1, -1.0);
+            // 【步①】收集桶成员化（跨帧保容量，clear 复用）
             for (auto& v : lidResBig_) v.clear();
             for (auto& v : lidResMid_) v.clear();
         }
@@ -692,6 +713,7 @@ LaserMatchScanCpuResultV5 LaserMatchScanSplitCpuV5::Impl::process(
                 const int wl = winner_[static_cast<size_t>(s)];
                 const int st = stageOf(s);
                 const bool forTau = vp.res_gate &&
+                                    wl >= 1 && wl <= V3_MAX_LIDS &&
                                     dropWhy_[static_cast<size_t>(s)] == kDropNone &&
                                     st <= 1;          // τ 只收大段/中段
                 std::vector<float>* const tauDst =
@@ -765,10 +787,10 @@ LaserMatchScanCpuResultV5 LaserMatchScanSplitCpuV5::Impl::process(
             double globalMed = -1.0;
             {
                 allBigTmp_.clear();
-                for (int l = 1; l <= 25; ++l)
+                for (int l = 1; l <= V3_MAX_LIDS; ++l)
                     allBigTmp_.insert(allBigTmp_.end(), lidResBig_[l].begin(), lidResBig_[l].end());
                 if (allBigTmp_.empty())
-                    for (int l = 1; l <= 25; ++l)
+                    for (int l = 1; l <= V3_MAX_LIDS; ++l)
                         allBigTmp_.insert(allBigTmp_.end(), lidResMid_[l].begin(), lidResMid_[l].end());
                 if (!allBigTmp_.empty()) {
                     std::nth_element(allBigTmp_.begin(),
@@ -777,7 +799,7 @@ LaserMatchScanCpuResultV5 LaserMatchScanSplitCpuV5::Impl::process(
                     globalMed = allBigTmp_[allBigTmp_.size() / 2];
                 }
             }
-            for (int l = 1; l <= 25; ++l) {
+            for (int l = 1; l <= V3_MAX_LIDS; ++l) {
                 auto& src = !lidResBig_[l].empty() ? lidResBig_[l] : lidResMid_[l];
                 if (src.empty()) continue;
                 std::nth_element(src.begin(),
@@ -799,10 +821,10 @@ LaserMatchScanCpuResultV5 LaserMatchScanSplitCpuV5::Impl::process(
                 tauTable[l] = localTau;
             }
             // 落位填充：没有 τ 的线号 → 左右邻居 → 全局
-            for (int l = 1; l <= 25; ++l) {
+            for (int l = 1; l <= V3_MAX_LIDS; ++l) {
                 if (tauTable[l] > 0) continue;
-                for (int off = 1; off <= 24 && tauTable[l] <= 0; ++off) {
-                    if (l + off <= 25 && tauTable[l + off] > 0) {
+                for (int off = 1; off < V3_MAX_LIDS && tauTable[l] <= 0; ++off) {
+                    if (l + off <= V3_MAX_LIDS && tauTable[l + off] > 0) {
                         tauTable[l] = tauTable[l + off]; break;
                     }
                     if (l - off >= 1 && tauTable[l - off] > 0) {
@@ -818,7 +840,7 @@ LaserMatchScanCpuResultV5 LaserMatchScanSplitCpuV5::Impl::process(
             // 全局 τ（诊断用：有值的线号的中位）
             {
                 valsTmp_.clear();
-                for (int l = 1; l <= 25; ++l)
+                for (int l = 1; l <= V3_MAX_LIDS; ++l)
                     if (tauTable[l] > 0) valsTmp_.push_back(tauTable[l]);
                 if (!valsTmp_.empty()) {
                     std::nth_element(valsTmp_.begin(),
@@ -843,7 +865,7 @@ LaserMatchScanCpuResultV5 LaserMatchScanSplitCpuV5::Impl::process(
             if (dropWhy_[static_cast<size_t>(s)] != kDropNone) continue;
             const int wl = winner_[static_cast<size_t>(s)];
             // (a) 逐点门：该线号 τ 有效且赢家卡 ≤4 的段（≥5 走⑪自适应清洗）
-            if (vp.res_gate && wl >= 1 && wl <= 25 &&
+            if (vp.res_gate && wl >= 1 && wl <= V3_MAX_LIDS &&
                 static_cast<size_t>(wl) < tauTable.size()) {
                 const double tauL = tauTable[static_cast<size_t>(wl)];
                 if (tauL > 0) {                       // 该线号无 τ → 门关放行
@@ -885,6 +907,122 @@ LaserMatchScanCpuResultV5 LaserMatchScanSplitCpuV5::Impl::process(
         result.survivorDroppedSegCount = survivorDropped;
         fmtBd("gate");
 
+        // ──【⑰·line_clean】线连续性清洗（趟B 后·幸存口径；默认关）──
+        lcSkip_.assign(static_cast<size_t>(leftCount), 0);
+        int lcDrop = 0, lcFb = 0;
+        if (vp.line_clean) {
+            lcWin_.resize(static_cast<size_t>(2 * kLcHalf + 1));
+            constexpr int kLcBuckets = V3_MAX_LIDS + 1;
+            auto lcAlive = [&](int pi) {
+                if (wcIdx_[static_cast<size_t>(pi)] == 255) return false;
+                if (cleanSkip_[static_cast<size_t>(pi)]) return false;
+                if (gateSkip_[static_cast<size_t>(pi)]) return false;
+                return true;
+            };
+            lcCnt_.assign(static_cast<size_t>(kLcBuckets), 0);
+            for (int s = 0; s < segCount; ++s) {
+                if (winner_[static_cast<size_t>(s)] < 1) continue;
+                if (dropWhy_[static_cast<size_t>(s)] != kDropNone) continue;
+                const int wl = winner_[static_cast<size_t>(s)];
+                for (int p = segStart_[static_cast<size_t>(s)];
+                     p < segStart_[static_cast<size_t>(s) + 1]; ++p) {
+                    const int pi = segPtsFlat_[static_cast<size_t>(p)];
+                    if (lcAlive(pi)) ++lcCnt_[static_cast<size_t>(wl)];
+                }
+            }
+            lcStart_.resize(static_cast<size_t>(kLcBuckets) + 1);
+            lcStart_[0] = 0;
+            for (int l = 0; l < kLcBuckets; ++l)
+                lcStart_[static_cast<size_t>(l) + 1] =
+                    lcStart_[static_cast<size_t>(l)] + lcCnt_[static_cast<size_t>(l)];
+            lcIdx_.resize(static_cast<size_t>(lcStart_[static_cast<size_t>(kLcBuckets)]));
+            lcCursor_.resize(static_cast<size_t>(kLcBuckets));
+            for (int l = 0; l < kLcBuckets; ++l)
+                lcCursor_[static_cast<size_t>(l)] = lcStart_[static_cast<size_t>(l)];
+            for (int s = 0; s < segCount; ++s) {
+                if (winner_[static_cast<size_t>(s)] < 1) continue;
+                if (dropWhy_[static_cast<size_t>(s)] != kDropNone) continue;
+                const int wl = winner_[static_cast<size_t>(s)];
+                for (int p = segStart_[static_cast<size_t>(s)];
+                     p < segStart_[static_cast<size_t>(s) + 1]; ++p) {
+                    const int pi = segPtsFlat_[static_cast<size_t>(p)];
+                    if (lcAlive(pi))
+                        lcIdx_[static_cast<size_t>(
+                            lcCursor_[static_cast<size_t>(wl)]++)] = pi;
+                }
+            }
+            for (int l = 1; l < kLcBuckets; ++l) {
+                const int st = lcStart_[static_cast<size_t>(l)];
+                const int en = lcStart_[static_cast<size_t>(l) + 1];
+                const int n = en - st;
+                if (n <= 0) continue;
+                std::sort(lcIdx_.begin() + st, lcIdx_.begin() + en,
+                          [this](int a, int b) {
+                              const int ra = ptRow_[static_cast<size_t>(a)];
+                              const int rb = ptRow_[static_cast<size_t>(b)];
+                              return (ra != rb) ? (ra < rb) : (a < b);
+                          });
+                lcR_.resize(static_cast<size_t>(n));
+                lcMark_.assign(static_cast<size_t>(n), 0);
+                for (int q = 0; q < n; ++q) {
+                    const size_t c = static_cast<size_t>(
+                        f.cardPtr[static_cast<size_t>(lcIdx_[static_cast<size_t>(st + q)])] +
+                        wcIdx_[static_cast<size_t>(lcIdx_[static_cast<size_t>(st + q)])]);
+                    lcR_[static_cast<size_t>(q)] = cres[c];
+                }
+                int runBeg = 0;
+                for (int i1 = 1; i1 <= n; ++i1) {
+                    const bool cut =
+                        (i1 == n) ||
+                        (ptRow_[static_cast<size_t>(lcIdx_[static_cast<size_t>(st + i1)])] -
+                             ptRow_[static_cast<size_t>(
+                                 lcIdx_[static_cast<size_t>(st + i1 - 1)])] >
+                         vp.line_clean_gap_rows);
+                    if (!cut) continue;
+                    if (i1 - runBeg >= kLcMinRun) {
+                        for (int j = runBeg; j < i1; ++j) {
+                            const int lo = std::max(runBeg, j - kLcHalf);
+                            const int hi = std::min(i1 - 1, j + kLcHalf);
+                            const int wn = hi - lo + 1;
+                            for (int q = lo; q <= hi; ++q)
+                                lcWin_[static_cast<size_t>(q - lo)] =
+                                    lcR_[static_cast<size_t>(q)];
+                            lcSortSmall(lcWin_.data(), wn);
+                            const float med = lcWin_[static_cast<size_t>(wn / 2)];
+                            for (int q = lo; q <= hi; ++q)
+                                lcWin_[static_cast<size_t>(q - lo)] =
+                                    std::fabs(lcR_[static_cast<size_t>(q)] - med);
+                            lcSortSmall(lcWin_.data(), wn);
+                            const float sig = std::max(
+                                1.4826f * lcWin_[static_cast<size_t>(wn / 2)],
+                                kLcSigmaFloor);
+                            if (std::fabs(lcR_[static_cast<size_t>(j)] - med) >
+                                vp.line_clean_k * sig)
+                                lcMark_[static_cast<size_t>(j)] = 1;
+                        }
+                    }
+                    runBeg = i1;
+                }
+                int markCnt = 0;
+                for (int q = 0; q < n; ++q) markCnt += lcMark_[static_cast<size_t>(q)];
+                if (markCnt > 0 &&
+                    static_cast<float>(markCnt) >
+                        vp.line_clean_cap_ratio * static_cast<float>(n)) {
+                    ++lcFb;
+                } else {
+                    for (int q = 0; q < n; ++q)
+                        if (lcMark_[static_cast<size_t>(q)]) {
+                            lcSkip_[static_cast<size_t>(
+                                lcIdx_[static_cast<size_t>(st + q)])] = 1;
+                            ++lcDrop;
+                        }
+                }
+            }
+        }
+        result.lineCleanDroppedPts = lcDrop;
+        result.lineCleanFallbackLines = lcFb;
+        fmtBd("linec");
+
         // ── 收集（第7步后保留段取赢家卡；V4 同语义）＋补丁⑫残差输出 ──
         outLeft_.clear(); outRight_.clear(); outLid_.clear(); outTrack_.clear();
         resOut_.clear();
@@ -901,6 +1039,7 @@ LaserMatchScanCpuResultV5 LaserMatchScanSplitCpuV5::Impl::process(
             const int w = winner_[static_cast<size_t>(seg)];
             if (cleanSkip_[static_cast<size_t>(i)]) continue;   // 补丁⑪（已计数）
             if (gateSkip_[static_cast<size_t>(i)]) continue;    // 【D″】逐点门（已计数）
+            if (lcSkip_[static_cast<size_t>(i)]) continue;      // 【⑰】线连续性剔（已计数）
             // 【步②】查 wcIdx（== 原卡扫描的首个未掩蔽赢家卡；255＝无）
             const unsigned char wc8 = wcIdx_[static_cast<size_t>(i)];
             if (wc8 == 255) { ++noWinnerCard; continue; }   // 保留段无赢家卡（V4 静默口径）

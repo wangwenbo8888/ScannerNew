@@ -37,6 +37,8 @@
 #include <opencv2/core/cuda.hpp>
 
 #include "harness.h"
+#include "zg/triangulate/zg_triangulate.h"                         // 261212 Z1 ZG 三维化
+#include "vf/vf_api.h"                                             // 261212 Z4 ZG 在线 TSDF 融合
 // 【V5 回迁接线 261115】激光匹配后段 V4/V5（消费 v3 前段产物；JMW_LMV5 默认开，
 // =0 退回 v4/v3；V5>V4>V3；缺 laser_match_scan_v5 节不启用 D8 fail-safe）
 #include "scanning/laser/laser_match_scan_v4/laser_match_scan_v4.h"
@@ -532,6 +534,34 @@ private:
     std::atomic<size_t> zLinePruned_{0};      // 飞线剪枝点累计（chain2 统计）
     int linePlaneGateMm_ = 0;                 // 飞线门（0=关；config/env）
     std::unique_ptr<calib::LaserReconstructCpu> reconCpu_;
+
+    // —— 261212 自 zg_chain 沙盒移植（均默认关＝零回归，由 config/fivechain_operators.json 控）——
+    // ① Z1 三维化（operators.zg_triangulate）：内联三角化＋基线温补＋深度/XY 带通
+    bool zgTriOn_ = false;
+    zg::ZgTriangulateParams zgTriBase_{};
+    std::atomic<long long> zgTriKept_{0};
+    std::atomic<long long> zgTriDepthOut_{0};
+    std::atomic<long long> zgTriXyOut_{0};
+    // ② Z3 质量门（operators.zg_dispatch_gate）：按 matched≥minMarkers && rms≤rmsGate*mult 过滤入融合帧
+    bool zgGateOn_ = false;
+    int zgGateMinMarkers_ = 4;
+    double zgGateRmsMm_ = 2.0;
+    int zgGateRmsMult_ = 2;
+    std::atomic<long long> zgGateBlocked_{0};
+    // ③ Z4 在线 TSDF 融合（operators.zg_online_fusion）：ZGAPI_PointFusion（GPU/CPU），旁路融合＋停机导出网格
+    bool zgOnlineFuseOn_ = false;
+    bool zgOnlineExportOnStop_ = true;
+    std::string zgOnlineOutPath_ = "artifacts/zg_online_tsdf.ply";
+    std::unique_ptr<ZGAPI_PointFusion> zgOnlinePf_;
+    std::vector<float> zgOnlinePtsBuf_;
+    std::atomic<long long> zgOnlineFusedFrames_{0};
+    // ④ 实时三角面预览抄送回调（批次 4 挂接；空＝零开销；入参 OpenCV 相机系 xyz 交错浮点＋点数＋OpenCV R/T）
+    using LiveMeshFrameSink = std::function<void(int frameIdx, const float* xyzCamOcv, int nPts,
+                                                 const double R[9], const double T[3])>;
+    LiveMeshFrameSink liveMeshSink_;
+public:
+    void setLiveMeshSink(LiveMeshFrameSink sink) { liveMeshSink_ = std::move(sink); }
+private:
 
     // —— 【全GPU链2】整体版 GPU 匹配＋GPU 重建（本沙箱主实验；JMW_FC_FULLGPU=0
     //    回退分体旧路径——单 exe A/B）——

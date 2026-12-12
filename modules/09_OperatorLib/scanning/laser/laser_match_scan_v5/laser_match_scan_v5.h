@@ -85,6 +85,13 @@ struct LaserMatchScanParamsV5 {
     float res_clean_thresh = 1.0f;    //   自适应门基准（×1.5，钳 [0.4,1.2]px——ZG LineFilter 同构）
     bool res_output = true;           // 补丁⑫：逐点带符号残差输出（默认开，零成本）
     float no_support_warn_ratio = 0.30f;  // D1：无支持段占比超此值告警"建议重新校准"
+    // —— 补丁⑰·line_clean（线连续性清洗；261212 自 zg_chain 沙盒同步）——
+    // 与⑪/D″分层独立 OR：⑪管对表错配（大幅），⑰管线内高频抖动。基准＝线内
+    // 相对形貌（赢家卡残差序列 r(idx) 的滑窗 Hampel），对温漂机制性免疫。
+    bool line_clean = false;          // 总开关（默认关＝零回归）
+    float line_clean_k = 3.5f;        // 剔门 ×σ̂
+    int line_clean_gap_rows = 3;      // gap 断缝阈：相邻行号差＞此值切 run
+    float line_clean_cap_ratio = 0.05f;  // 单线剔点率帽：超出→该线本帧全撤（故障安全）
 
     void validate() const {
         v3.validate();   // v3 全量校验在前
@@ -127,6 +134,15 @@ struct LaserMatchScanParamsV5 {
         if (no_support_warn_ratio <= 0.0f || no_support_warn_ratio > 1.0f)
             throw std::invalid_argument(
                 "LaserMatchScanParamsV5::no_support_warn_ratio must be in (0,1]");
+        if (line_clean_k <= 0.0f)
+            throw std::invalid_argument(
+                "LaserMatchScanParamsV5::line_clean_k must be > 0");
+        if (line_clean_gap_rows < 1)
+            throw std::invalid_argument(
+                "LaserMatchScanParamsV5::line_clean_gap_rows must be >= 1");
+        if (line_clean_cap_ratio <= 0.0f || line_clean_cap_ratio > 1.0f)
+            throw std::invalid_argument(
+                "LaserMatchScanParamsV5::line_clean_cap_ratio must be in (0,1]");
     }
 
     nlohmann::json toJson() const {
@@ -151,6 +167,10 @@ struct LaserMatchScanParamsV5 {
         j["res_clean_thresh"] = res_clean_thresh;
         j["res_output"] = res_output;
         j["no_support_warn_ratio"] = no_support_warn_ratio;
+        j["line_clean"] = line_clean;
+        j["line_clean_k"] = line_clean_k;
+        j["line_clean_gap_rows"] = line_clean_gap_rows;
+        j["line_clean_cap_ratio"] = line_clean_cap_ratio;
         return j;
     }
 
@@ -177,6 +197,10 @@ struct LaserMatchScanParamsV5 {
         p.res_clean_thresh = j.value("res_clean_thresh", p.res_clean_thresh);
         p.res_output = j.value("res_output", p.res_output);
         p.no_support_warn_ratio = j.value("no_support_warn_ratio", p.no_support_warn_ratio);
+        p.line_clean = j.value("line_clean", p.line_clean);
+        p.line_clean_k = j.value("line_clean_k", p.line_clean_k);
+        p.line_clean_gap_rows = j.value("line_clean_gap_rows", p.line_clean_gap_rows);
+        p.line_clean_cap_ratio = j.value("line_clean_cap_ratio", p.line_clean_cap_ratio);
         p.validate();
         return p;
     }
@@ -208,6 +232,9 @@ struct LaserMatchScanCpuResultV5 : public LaserMatchScanCpuResultV3 {
     float resMedianPx = -1.0f;        // 输出对带符号残差中位（px；无输出对＝-1）
     // ── 补丁⑫：输出对带符号残差流（>0＝实际右点在表预测右侧＝表预测偏低）──
     std::vector<float> matched_res;   // 与 matched_* 同序同长；res_output=false 时为空
+    // ── 补丁⑰·line_clean 诊断（机制关恒 0）──
+    int lineCleanDroppedPts = 0;      // 净剔点数（率帽撤销后实际生效）
+    int lineCleanFallbackLines = 0;   // 率帽回退线数（该线本帧全撤——故障安全）
 };
 
 // ============================================================================

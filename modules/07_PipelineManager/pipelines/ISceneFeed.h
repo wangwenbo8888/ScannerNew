@@ -3,7 +3,11 @@
 #pragma once
 
 #include "base/types.h"
+#include <atomic>
 #include <cstdint>
+#include <functional>
+#include <memory>
+#include <mutex>
 #include <vector>
 
 namespace Scanner::pipeline {
@@ -24,6 +28,25 @@ struct CloudViewHandle {
     const float* hostLaserNormal = nullptr;
 };  // 句柄式，实施期细化
 
+/// 261212 自 zg_chain 沙盒移植：实时三角面预览句柄（显卡直连顶点流或 Host 回退网格）
+struct LiveMeshHandle {
+    bool direct = false;              // true＝显存直连顶点流；false＝Host 顶点＋索引
+    const void* dVerts = nullptr;     // 显卡顶点流指针（direct==true 时有效，nv=3*nt）
+    int nv = 0;
+    int nt = 0;
+    long long gen = 0;
+    std::shared_ptr<const std::vector<float>> verts;
+    std::shared_ptr<const std::vector<uint32_t>> tris;
+    bool bboxValid = false;
+    double bbox[6] = {0, 0, 0, 0, 0, 0};
+    bool showBackdropPoints = true;
+    // 显存生命期护栏：渲染侧在 D2D 拷贝期间持 deviceLock 并检查 *deviceAlive
+    std::shared_ptr<std::mutex> deviceLock;
+    std::shared_ptr<std::atomic<bool>> deviceAlive;
+    // 直连失败回调（通知引擎线程改走 Host 路径）
+    std::function<void()> onDirectFailed;
+};
+
 class ISceneFeed {
 public:
     virtual ~ISceneFeed() = default;
@@ -38,6 +61,16 @@ public:
     /// ——UI 第一人称视角跟随（所见即扫描仪所见，用户口径 261115）。采集线程
     /// 直调零拷贝读；默认 no-op 兼容测试实现。03 侧自节流/避让拖拽。
     virtual void notifyScannerPose(const double R[9], const double T[3]) { (void)R; (void)T; }
+    /// 261212 实时三角面预览通道（GPU 实时构网＋显卡直连显示；默认 no-op 兼容测试）
+    virtual void pushLiveMesh(LiveMeshHandle mesh) { (void)mesh; }
+    virtual void clearLiveMesh() {}
+    /// 261212 暂停编辑态隐藏实时三角面、续采恢复显示（避免实体三角面挡住点云编辑）
+    virtual void setLiveMeshVisible(bool visible) { (void)visible; }
+    /// 261212 收工成品三角网格推送（Z6 原版复刻构网产物直接上屏；默认 no-op 兼容测试）
+    virtual void pushFinalMesh(std::shared_ptr<const std::vector<float>> verts,
+                               std::shared_ptr<const std::vector<uint32_t>> tris) {
+        (void)verts; (void)tris;
+    }
 };
 
 } // namespace Scanner::pipeline

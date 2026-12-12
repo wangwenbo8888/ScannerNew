@@ -17,6 +17,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <vector>
+#include "LassoMask.h"   // 261212 P12：套索多边 O(1) 掩码查表（与 collectLassoHits 同源）
 
 #include <opencv2/core.hpp>
 
@@ -155,6 +156,19 @@ inline size_t lassoSelectProjected(const std::vector<float>& xyz, const LassoPro
     const double* m = proj.mvp;
     const double* v = proj.viewGL;
     const double kx = proj.vpW * 0.5, ky = proj.vpH * 0.5;
+    // 261212 P12：套索 Catmull-Rom 细分后边数常达 1000~3000，逐点射线法 O(N·E) 在数百万点上
+    // 卡数秒；边数 > 16 且视口有效时与 collectLassoHits 统一改走 LassoMask 栅格化 O(1) 查表
+    //（+半屏平移与 collectLassoHits 居中屏幕坐标同口径）。
+    const bool useMask = (nEdges > 16 && proj.vpW >= 16.0 && proj.vpH >= 16.0);
+    LassoMask mask;
+    if (useMask) {
+        std::vector<double> mx(nEdges), my(nEdges);
+        for (size_t i = 0; i < nEdges; ++i) {
+            mx[i] = px[i] + kx;
+            my[i] = py[i] + ky;
+        }
+        buildLassoMask(mx, my, static_cast<int>(proj.vpW), static_cast<int>(proj.vpH), 2, mask);
+    }
     const size_t n = xyz.size() / 3;
     for (size_t i = 0; i < n; ++i) {
         const double x = xyz[3 * i], y = xyz[3 * i + 1], z = xyz[3 * i + 2];
@@ -167,10 +181,14 @@ inline size_t lassoSelectProjected(const std::vector<float>& xyz, const LassoPro
         const double sy = (cy / cw) * ky;
         if (!(sx >= minX && sx <= maxX && sy >= minY && sy <= maxY)) continue;
         bool inside = false;
-        for (size_t a = 0, b = nEdges - 1; a < nEdges; b = a++) {
-            if ((py[a] > sy) != (py[b] > sy) &&
-                (sx < (px[b] - px[a]) * (sy - py[a]) / (py[b] - py[a]) + px[a]))
-                inside = !inside;
+        if (useMask) {
+            inside = mask.lookup(sx + kx, sy + ky);
+        } else {
+            for (size_t a = 0, b = nEdges - 1; a < nEdges; b = a++) {
+                if ((py[a] > sy) != (py[b] > sy) &&
+                    (sx < (px[b] - px[a]) * (sy - py[a]) / (py[b] - py[a]) + px[a]))
+                    inside = !inside;
+            }
         }
         if (!inside) continue;
         outIdx.push_back(static_cast<uint32_t>(i));

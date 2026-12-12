@@ -1079,4 +1079,98 @@ TEST(LaserMatchV5, V5ResGateOffPassesThrough) {
     EXPECT_LT(r.resGateTauPx, 0.0f);            // 无 τ 表
 }
 
+// 19. V5LineCleanParamsAndSingleSpike — 261212 同步补丁⑰：默认关零变化；开时剔单点高频毛刺
+TEST(LaserMatchV5, V5LineCleanParamsAndSingleSpike) {
+    LaserMatchScanParamsV5 p0 = BaseP5();
+    EXPECT_FALSE(p0.line_clean);
+    p0.line_clean = true;
+    p0.line_clean_k = 3.5f;
+    p0.line_clean_gap_rows = 3;
+    p0.line_clean_cap_ratio = 0.05f;
+    const auto j = p0.toJson();
+    const auto p1 = LaserMatchScanParamsV5::fromJson(j);
+    EXPECT_TRUE(p1.line_clean);
+    EXPECT_FLOAT_EQ(p1.line_clean_k, 3.5f);
+    EXPECT_EQ(p1.line_clean_gap_rows, 3);
+    EXPECT_FLOAT_EQ(p1.line_clean_cap_ratio, 0.05f);
+
+    // 40 连续行（row 100..139），全线残差 0.1px，仅第 20 行毛刺 2.5px（1/40=2.5% < 5% 率帽）
+    std::vector<std::pair<int, std::vector<SynthEntry>>> rows;
+    std::vector<cv::Point2f> leftPts, rightPts;
+    std::vector<int> trk;
+    for (int i = 0; i < 40; ++i) {
+        const int r = 100 + i;
+        const float xL = 200.0f;
+        const float uR = 150.0f;
+        const float delta = (i == 20) ? 2.5f : 0.1f;
+        rows.push_back({r, {{xL, uR, 1}}});
+        leftPts.emplace_back(xL, RowY(r));
+        rightPts.emplace_back(uR + delta, RowY(r));
+        trk.push_back(1);
+    }
+    auto table = MakeTableFromRows(rows);
+    LaserMatchScanParamsV5 pOn = BaseP5();
+    pOn.v3.match_threshold = 4.0f;
+    pOn.line_clean = true;
+    pOn.line_clean_k = 3.5f;
+    pOn.line_clean_gap_rows = 3;
+    pOn.line_clean_cap_ratio = 0.05f;
+
+    calib::LaserMatchScanSplitGpuV3 gpu(pOn.v3);
+    ASSERT_TRUE(gpu.SetTempTable(table));
+    gpu.SetCurrentTemperature(25.0);
+    gpu.SetEmitCardRes(true);
+    LaserMatchSplitFrontV3 front = RunFront(&gpu, leftPts, trk, rightPts);
+    ASSERT_TRUE(front.success) << front.message;
+
+    // 关：40 点全留
+    LaserMatchScanParamsV5 pOff = pOn;
+    pOff.line_clean = false;
+    calib::LaserMatchScanSplitCpuV5 vOff(pOff);
+    const auto rOff = vOff.Execute(front);
+    ASSERT_TRUE(rOff.success);
+    EXPECT_EQ(rOff.lineCleanDroppedPts, 0);
+    EXPECT_EQ(rOff.matchedCount, 40);
+
+    // 开：精准剔掉 1 个毛刺点
+    calib::LaserMatchScanSplitCpuV5 vOn(pOn);
+    const auto rOn = vOn.Execute(front);
+    ASSERT_TRUE(rOn.success);
+    EXPECT_EQ(rOn.lineCleanDroppedPts, 1);
+    EXPECT_EQ(rOn.lineCleanFallbackLines, 0);
+    EXPECT_EQ(rOn.matchedCount, 39);
+}
+
+// 20. V5HighLineIdAbove25NoCrash — 261212 真机崩溃回归（P6）：lid 26..32 且 res_gate=true 不越界
+TEST(LaserMatchV5, V5HighLineIdAbove25NoCrash) {
+    std::vector<std::pair<int, std::vector<SynthEntry>>> rows;
+    std::vector<cv::Point2f> leftPts, rightPts;
+    std::vector<int> trk;
+    for (int i = 0; i < 65; ++i) {
+        const int r = 100 + i;
+        const float xL = 200.0f;
+        const float uR = 150.0f;
+        rows.push_back({r, {{xL, uR, 28}}});  // lid=28 (>25，原 lidResBig_(26) 必越界崩)
+        leftPts.emplace_back(xL, RowY(r));
+        rightPts.emplace_back(uR + 0.1f, RowY(r));
+        trk.push_back(1);
+    }
+    auto table = MakeTableFromRows(rows);
+    LaserMatchScanParamsV5 p = BaseP5();
+    p.res_gate = true;
+    p.res_clean = true;
+    p.line_clean = true;
+    calib::LaserMatchScanSplitGpuV3 gpu(p.v3);
+    ASSERT_TRUE(gpu.SetTempTable(table));
+    gpu.SetCurrentTemperature(25.0);
+    gpu.SetEmitCardRes(true);
+    LaserMatchSplitFrontV3 front = RunFront(&gpu, leftPts, trk, rightPts);
+    ASSERT_TRUE(front.success) << front.message;
+
+    calib::LaserMatchScanSplitCpuV5 v5(p);
+    const auto res = v5.Execute(front);
+    ASSERT_TRUE(res.success) << res.message;
+    EXPECT_EQ(res.matchedCount, 65);
+}
+
 } // namespace

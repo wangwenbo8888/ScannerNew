@@ -135,6 +135,10 @@ target_compile_definitions(LeadScannerK2 PRIVATE
     NOMINMAX
     _CRT_SECURE_NO_WARNINGS
 )
+if(BUILD_CUDA)
+    target_link_libraries(LeadScannerK2 PRIVATE LiveMeshEngine opengl32)
+    target_compile_definitions(LeadScannerK2 PRIVATE JMW_BUILD_LIVE_MESH=1)
+endif()
 
 # ============================================================================
 # Copy DLLs to output directory via batch script (handles Debug/Release)

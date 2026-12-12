@@ -7,7 +7,10 @@
 //   激光缓存降级=不重放（Degraded 近似）；取消=检查点安全退出。
 // ============================================================================
 #include "pipelines/globaloptim/GlobalOptimObject.h"
-#include "pipelines/globaloptim/marker_live_summary.h"   // 被拒绝的优化位姿下标志点按 id 汇总
+#include "pipelines/globaloptim/marker_live_summary.h"
+#include "pipelines/globaloptim/zg_mesh_ply.h"
+#include "zg/zg_types.h"
+#include "zfo/zfo_inputs.h"   // 261212 P17：Z6 喂帧前按扫描线串点（否则 98% 点被阶段 2 判无邻点丢弃）   // 被拒绝的优化位姿下标志点按 id 汇总
 #include <cuda_runtime.h>   // cudaMemcpy（终版激光 host 下载）
 
 #include <algorithm>
@@ -1090,12 +1093,71 @@ Scanner::Result GlobalOptimObject::runLocked(FrameObsAccumulator& obsAcc,
             const size_t editPosCount = laserEditExclusions_.size();
             size_t editDroppedPts = 0, editDroppedFrames = 0, editEmptyFrames = 0;
             std::vector<float> keptXyz;
+            // 261212 BA 后逐帧体检（operators.global_ba.replayFrameHealthGate，默认关）：
+            // 对 GBA 有效时的每帧按优化位姿＋全局标志点算一遍三维残差，残差超门或观测不足的帧不进重放
+            GbaFrameHealthResult healthRes;
+            if (cfg_.frameHealth.enabled && gba.success && !out_.gbaMarkers.empty()) {
+                healthRes = evaluateGbaFrameHealth(snap.obs, out_.poses, out_.gbaMarkers, cfg_.frameHealth);
+                out_.healthQuarantinedFrames = healthRes.quarantinedCount;
+                if (healthRes.trippedFailsafe) {
+                    JMW_LOG_WARN("07-GlobalOptim",
+                        "[GlobalOptim] BA 后逐帧体检触发故障安全率帽: 拟隔离 {}/{} 帧超上限 {:.0f}% "
+                        "（RMS>{:.2f}mm 或观测<{}，总体 RMSE={:.4f}mm）→ 自动撤销隔离，保留全部帧重放",
+                        healthRes.rawQuarantinedCount, healthRes.evaluatedFrames,
+                        100.0 * cfg_.frameHealth.maxQuarantineFrac,
+                        cfg_.frameHealth.replayResidMm, cfg_.frameHealth.replayMinObs,
+                        healthRes.rmse3dMm);
+                } else {
+                    JMW_LOG_INFO("07-GlobalOptim",
+                        "[GlobalOptim] BA 后逐帧体检: 隔离 {}/{} 帧（RMS>{:.2f}mm 或观测<{}，总体 RMSE={:.4f}mm）",
+                        healthRes.quarantinedCount, healthRes.evaluatedFrames,
+                        cfg_.frameHealth.replayResidMm, cfg_.frameHealth.replayMinObs,
+                        healthRes.rmse3dMm);
+                }
+            }
+            // 261212 Z6 原版融合复刻重放构网（operators.zg_orig_fusion.enabled，默认关）
+            std::unique_ptr<zfo::ZGOrigFusion> zgOrigEng;
+            std::vector<zfo::Pnf> zgOrigPnfBuf;
+            size_t zgOrigFedFrames = 0;
+            size_t zgOrigEligibleSeen = 0;
+            size_t zgOrigStride = 1;
+            if (cfg_.zgOrigFusionEnabled) {
+                // 预统计候选有效激光帧数：超 maxFrames 时均匀抽帧，防止长会话 5000+ 帧 CPU 重放卡半小时
+                if (cfg_.zgOrigFusionMaxFrames > 0) {
+                    size_t elig = 0;
+                    for (size_t i = 0; i < snap.obs.size(); ++i) {
+                        if (i < healthRes.quarantined.size() && healthRes.quarantined[i]) continue;
+                        const size_t sl = snap.obs[i].laserCacheSlot;
+                        if (sl == FrameObs::kNoLaserSlot || sl >= snap.laserFrames.size()) continue;
+                        if (snap.obs[i].laserFuse == 0) continue;
+                        ++elig;
+                    }
+                    const size_t cap = static_cast<size_t>(cfg_.zgOrigFusionMaxFrames);
+                    if (elig > cap) zgOrigStride = (elig + cap - 1) / cap;
+                }
+                try {
+                    zgOrigEng = std::make_unique<zfo::ZGOrigFusion>(cfg_.zgOrigFusionCfg);
+                    JMW_LOG_INFO("07-GlobalOptim",
+                        "[GlobalOptim] Z6 原版融合复刻（ZGOrigFusion）已启用: grid={}mm windowScale={} "
+                        "threads={} stride={} (maxFrames={}) out={}",
+                        cfg_.zgOrigFusionCfg.grid, cfg_.zgOrigFusionCfg.windowScale,
+                        cfg_.zgOrigFusionCfg.threads, zgOrigStride, cfg_.zgOrigFusionMaxFrames,
+                        cfg_.zgOrigFusionOutPath);
+                } catch (const std::exception& e) {
+                    JMW_LOG_WARN("07-GlobalOptim",
+                        "[GlobalOptim] ZGOrigFusion 构造失败（跳过）: {}", e.what());
+                    zgOrigEng.reset();
+                }
+            }
             for (size_t i = 0; i < snap.obs.size(); ++i) {
                 if (cancel.cancelled()) break;     // 帧间检查点
                 if (cb && (i % 64) == 0)           // 261017 逐段进度（70→84%）
                     cb(70 + static_cast<int>(14.0 * static_cast<double>(i) /
                                              static_cast<double>(snap.obs.size())),
                        "laser 重融合重放");
+                if (i < healthRes.quarantined.size() && healthRes.quarantined[i]) {
+                    continue;                      // 261212 BA 后逐帧体检隔离帧
+                }
                 const size_t slot = snap.obs[i].laserCacheSlot;
                 if (slot == FrameObs::kNoLaserSlot) continue;   // 本帧无激光（A 帧/空帧）
                 if (slot >= snap.laserFrames.size()) continue;  // 防御（契约不会发生）
@@ -1153,6 +1215,78 @@ Scanner::Result GlobalOptimObject::runLocked(FrameObsAccumulator& obsAcc,
                     ++laserFuseFails;
                     JMW_LOG_WARN("07-GlobalOptim",
                         "[GlobalOptim] 激光重放融合未知异常（slot={}，计失败续跑）", slot);
+                }
+                // 261212 Z6 原版融合复刻同步灌帧（OpenCV → ZG 坐标共轭，z 取反；
+                // P17 根修：按扫描线串点 OrderAlongScanLines 后再灌入，满足阶段 2 ≤2mm 相邻点契约）
+                if (zgOrigEng && !xyzIn->empty() && ((zgOrigEligibleSeen++ % zgOrigStride) == 0)) {
+                    const size_t np = xyzIn->size() / 3;
+                    const float* src = xyzIn->data();
+                    std::vector<float> xyzZg(np * 3);
+                    for (size_t qi = 0; qi < np; ++qi) {
+                        xyzZg[3 * qi + 0] = src[3 * qi + 0];
+                        xyzZg[3 * qi + 1] = src[3 * qi + 1];
+                        xyzZg[3 * qi + 2] = -src[3 * qi + 2];
+                    }
+                    std::vector<int> scanOrder;
+                    zfo::OrderAlongScanLines(xyzZg.data(), static_cast<int>(np), scanOrder, 1.5f);
+                    zgOrigPnfBuf.resize(np);
+                    for (size_t qi = 0; qi < np; ++qi) {
+                        const size_t oi = static_cast<size_t>(scanOrder[qi]);
+                        auto& pf = zgOrigPnfBuf[qi];
+                        pf.x = xyzZg[3 * oi + 0];
+                        pf.y = xyzZg[3 * oi + 1];
+                        pf.z = xyzZg[3 * oi + 2];
+                        pf.nx = 0.0f; pf.ny = 0.0f; pf.nz = 0.0f;
+                        pf.status = 0x0101u;
+                    }
+                    double Rz[9], tz[3];
+                    zg::conjugatePoseToZg(out_.poses[i].R, tUse, Rz, tz);
+                    const double pose16[16] = {
+                        Rz[0], Rz[1], Rz[2], tz[0],
+                        Rz[3], Rz[4], Rz[5], tz[1],
+                        Rz[6], Rz[7], Rz[8], tz[2],
+                        0.0,   0.0,   0.0,   1.0
+                    };
+                    if (zgOrigEng->InsertFrames(zgOrigPnfBuf.data(), static_cast<int>(np), pose16)) {
+                        ++zgOrigFedFrames;
+                    }
+                }
+            }
+            // 261212 Z6 原版融合复刻构网与 PLY 导出
+            if (zgOrigEng && !cancel.cancelled() && zgOrigFedFrames > 0) {
+                if (cb) cb(88, "Z6 原版复刻构网");
+                zfo::MeshOut zmesh;
+                std::string zerr;
+                if (zgOrigEng->Reconstruct(zmesh, &zerr) && !zmesh.v.empty() && !zmesh.tri.empty()) {
+                    const size_t nv = zmesh.v.size() / 3;
+                    const size_t nt = zmesh.tri.size() / 3;
+                    const bool wrOk = writeZgMeshBinaryPly(
+                        cfg_.zgOrigFusionOutPath, zmesh.v.data(), nv,
+                        zmesh.tri.data(), nt, true);
+                    out_.zgOrigMeshGenerated = wrOk;
+                    out_.zgOrigMeshPath = cfg_.zgOrigFusionOutPath;
+                    out_.zgOrigMeshVerts = nv;
+                    out_.zgOrigMeshTris = nt;
+                    // 同步保留 OpenCV 世界系网格副本供关闭会话后直接推送 3D 视图显示
+                    out_.zgOrigVertsOcv.resize(nv * 3);
+                    for (size_t vi = 0; vi < nv; ++vi) {
+                        out_.zgOrigVertsOcv[vi * 3 + 0] = zmesh.v[vi * 3 + 0];
+                        out_.zgOrigVertsOcv[vi * 3 + 1] = zmesh.v[vi * 3 + 1];
+                        out_.zgOrigVertsOcv[vi * 3 + 2] = -zmesh.v[vi * 3 + 2];
+                    }
+                    out_.zgOrigTrisOcv.resize(nt * 3);
+                    for (size_t ti = 0; ti < nt; ++ti) {
+                        out_.zgOrigTrisOcv[ti * 3 + 0] = zmesh.tri[ti * 3 + 0];
+                        out_.zgOrigTrisOcv[ti * 3 + 1] = zmesh.tri[ti * 3 + 2];
+                        out_.zgOrigTrisOcv[ti * 3 + 2] = zmesh.tri[ti * 3 + 1];
+                    }
+                    JMW_LOG_INFO("07-GlobalOptim",
+                        "[GlobalOptim] Z6 原版融合复刻构网完成: 帧={} 顶点={} 三角={} 导出{}({})",
+                        zgOrigFedFrames, nv, nt, wrOk ? "成功" : "失败", cfg_.zgOrigFusionOutPath);
+                } else {
+                    JMW_LOG_WARN("07-GlobalOptim",
+                        "[GlobalOptim] Z6 原版融合复刻构网未产网格: 帧={} err={}",
+                        zgOrigFedFrames, zerr);
                 }
             }
             if (hasEditExcl)

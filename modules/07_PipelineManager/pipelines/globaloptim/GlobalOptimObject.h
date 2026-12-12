@@ -40,11 +40,13 @@
 #include "pipelines/PipelineEventSink.h"
 #include "pipelines/calibcompute/CalibComputeTypes.h"        // ProgressCb/CancelToken
 #include "pipelines/globaloptim/GlobalOptimTypes.h"
+#include "pipelines/globaloptim/gba_frame_health.h"
 #include "pipelines/globaloptim/gba_pose_gate.h"
 #include "pipelines/globaloptim/laser_edit_exclusion.h"
 #include "pipelines/globaloptim/laser_pose_consistency.h"
 #include "pipelines/scan/FrameObsAccumulator.h"
 #include "scanning/global_optim/global_ba_cpu.h"   // calib::GlobalBAParams（baParamsOf 返回类型）
+#include "zfo/zfo_api.h"                           // 261212 Z6 原版 PointFusion 复刻引擎
 
 namespace Scanner::pipeline {
 
@@ -113,6 +115,13 @@ public:
         //    （02 装配时注入）。见 laser_pose_consistency.h
         bool   laserPoseVoxelGate = false;
         double laserPoseVoxelInflateMax = 0.05;
+        // ── 261212 自 zg_chain 沙盒移植：BA 后逐帧体检（隔离坏残差/少观测帧不进重放）──
+        GbaFrameHealthConfig frameHealth;
+        // ── 261212 自 zg_chain 沙盒移植：Z6 原版融合复刻重放构网（ZGOrigFusion）──
+        bool zgOrigFusionEnabled = false;
+        zfo::OrigFusionConfig zgOrigFusionCfg{};
+        std::string zgOrigFusionOutPath = "artifacts/zg_orig_fusion_mesh.ply";
+        int zgOrigFusionMaxFrames = 300;   // 均匀抽帧上限（0＝不限；长会话防 CPU 重放耗时数十分钟）
     };
 
     /// GBA 执行函数（测试注入假 09 适配；空=真 GlobalBundleAdjustmentCPU::Execute）

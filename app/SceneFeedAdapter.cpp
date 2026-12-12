@@ -15,11 +15,17 @@
 
 Q_DECLARE_METATYPE(std::vector<cv::Point3f>)
 Q_DECLARE_METATYPE(std::vector<cv::Vec3f>)
+Q_DECLARE_METATYPE(Scanner::pipeline::LiveMeshHandle)
+Q_DECLARE_METATYPE(std::shared_ptr<const std::vector<float>>)
+Q_DECLARE_METATYPE(std::shared_ptr<const std::vector<uint32_t>>)
 
 SceneFeedAdapter::SceneFeedAdapter(QObject* parent) : QObject(parent) {
     // queued signal 跨线程传自定义类型须注册（一次性）
     qRegisterMetaType<std::vector<cv::Point3f>>("std::vector<cv::Point3f>");
     qRegisterMetaType<std::vector<cv::Vec3f>>("std::vector<cv::Vec3f>");
+    qRegisterMetaType<Scanner::pipeline::LiveMeshHandle>("Scanner::pipeline::LiveMeshHandle");
+    qRegisterMetaType<std::shared_ptr<const std::vector<float>>>("std::shared_ptr<const std::vector<float>>");
+    qRegisterMetaType<std::shared_ptr<const std::vector<uint32_t>>>("std::shared_ptr<const std::vector<uint32_t>>");
 }
 
 void SceneFeedAdapter::pushPostureView(const Scanner::Pose& /*live*/,
@@ -112,4 +118,23 @@ void SceneFeedAdapter::notifyFreeze(bool frozen) {
     const bool was = frozen_.exchange(frozen, std::memory_order_acq_rel);
     if (was != frozen)
         emit freezeChanged(frozen);               // queued → UI（可挂状态条提示）
+}
+
+void SceneFeedAdapter::pushLiveMesh(Scanner::pipeline::LiveMeshHandle mesh) {
+    if (frozen_.load(std::memory_order_acquire)) return;
+    emit liveMeshUpdated(std::move(mesh));
+}
+
+void SceneFeedAdapter::clearLiveMesh() {
+    emit liveMeshCleared();
+}
+
+void SceneFeedAdapter::setLiveMeshVisible(bool visible) {
+    emit liveMeshVisibilityChanged(visible);
+}
+
+void SceneFeedAdapter::pushFinalMesh(std::shared_ptr<const std::vector<float>> verts,
+                                     std::shared_ptr<const std::vector<uint32_t>> tris) {
+    if (!verts || !tris || verts->empty() || tris->empty()) return;
+    emit finalMeshReady(std::move(verts), std::move(tris));
 }

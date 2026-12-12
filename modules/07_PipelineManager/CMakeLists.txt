@@ -58,7 +58,7 @@ if(BUILD_CUDA)
     # CUDAToolkit v12.6 pin/守卫已上移根 CMakeLists（enable_language 后、任何消费方之前，
     # 原 P1-T1 模块内块于 T31 清偿）；此处仅消费其缓存结果（REQUIRED 保证未找到即失败）
     find_package(CUDAToolkit REQUIRED)
-    target_link_libraries(PipelineManager PUBLIC CUDA::cudart)
+    target_link_libraries(PipelineManager PUBLIC CUDA::cudart LiveMeshEngine)
     target_compile_definitions(PipelineManager PUBLIC JMW_BUILD_CUDA=1)
     # 261103 集成重放：CUDA API 协作探查（cuda_census——JMW_CENSUS=1 运行时
     # 开关；CUPTI 头/库随 CUDA 12.6 extras，与沙盒 fullgpu 同法接线；运行时

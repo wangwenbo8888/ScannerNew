@@ -2,6 +2,11 @@
 #include "file_io.h"
 #include "RenderSanity.h"
 #include "LassoMask.h"   // 261118 P2-13：圈选多边形栅格化掩码
+#ifdef JMW_BUILD_LIVE_MESH
+#include "live_mesh_api.h"
+#include <windows.h>
+#include <GL/gl.h>
+#endif
 
 #include <chrono>
 #include <cstring>
@@ -22,6 +27,7 @@
 #include <osg/LightModel>
 #include <osgDB/ReadFile>
 #include <osg/LineWidth>
+#include <osg/PolygonOffset>
 #include <osg/BlendFunc>
 #include <osg/Program>
 #include <osg/Shader>
@@ -37,6 +43,7 @@
 #include <QImage>
 #include <QPainter>
 #include <QFont>
+#include <QOpenGLContext>
 
 #include <algorithm>
 #include <limits>
@@ -105,6 +112,7 @@ OSGWidget::~OSGWidget()
     m_streamTimer->stop();
     if (m_streamFile.is_open())
         m_streamFile.close();
+    clearLiveMesh();
 }
 
 // 261108 需求：点大小随用户体素分辨率（密度档）——voxel×6px（0.5mm→3px
@@ -183,6 +191,7 @@ void OSGWidget::clearScene(){
     m_pendingCloudDel.clear();
     m_laserSoftDeleted = 0;
     m_laserChunks.clear();
+    clearLiveMesh();
     m_streamCamDiag = -1.0f;   // 261120 R3-B4：流式取景门复位（新加载首批必取景）
     noteRenderActivity();   // 261120 R3-B2：清场＝显示内容变化（空闲跳帧期立即 blank）
     update();
@@ -771,6 +780,7 @@ void OSGWidget::loadCloudSnapshot(uint64_t version,
     if (m_pcbGeode && m_pcbGeode->getNumParents() > 0)
         m_root->removeChild(m_pcbGeode.get());
     m_pcbGeode = geode;
+    m_pcbGeode->setNodeMask(m_laserVisible ? ~0u : 0u);  // 261212 P15：仓库快照重载承袭激光点显隐开关，不强行蹦出点云
     // 261030 修「只隐藏部分激光点」：仓库快照层随激光开关（终版云也是激光点
     // ——关会话后 cloudTimer 灌入此层，原不吃开关）
     geode->setNodeMask(m_laserVisible ? ~0u : 0u);
@@ -1618,11 +1628,11 @@ void OSGWidget::contextMenuEvent(QContextMenuEvent *event)
     QAction* actLaser = menu.addAction(QStringLiteral("显示激光点"));
     actLaser->setCheckable(true);
     actLaser->setChecked(m_laserVisible);
-    // 261121 网格开关（后处理回显/导入网格的显隐；无网格时置灰）
+    // 261121 网格开关（后处理回显/导入网格/实时三角面的显隐；无网格时置灰）
     QAction* actMesh = menu.addAction(QStringLiteral("显示mesh"));
     actMesh->setCheckable(true);
     actMesh->setChecked(m_meshVisible);
-    actMesh->setEnabled(m_meshGeode.valid());
+    actMesh->setEnabled(m_meshGeode.valid() || m_liveMeshGeode.valid());
 
     QAction* chosen = menu.exec(event->globalPos());
     if (chosen == actMarkers)
@@ -1641,12 +1651,15 @@ void OSGWidget::setMarkerPointsVisible(bool visible)
     update();
 }
 
-// 261121 网格显示开关（右键菜单；NodeMask 0=隐藏）
+// 261121 网格显示开关（右键菜单；NodeMask 0=隐藏；261212 同步控制实时三角面与成品网格）
 void OSGWidget::setMeshVisible(bool visible)
 {
     m_meshVisible = visible;
     if (m_meshGeode.valid())
         m_meshGeode->setNodeMask(visible ? ~0u : 0u);
+    if (m_liveMeshGeode.valid())
+        m_liveMeshGeode->setNodeMask(visible ? ~0u : 0u);
+    noteRenderActivity();
     update();
 }
 
@@ -1677,6 +1690,7 @@ void OSGWidget::enterLassoMode(LassoTool tool)
 {
     clearHighlight();
     m_lassoMode = true;
+    // 261212 P11 选 B：编辑/删除时保持显示当前三角面（绝不蹦出点云），圈选直接隐藏相关三角面
     m_lassoToolType = tool;                   // Polyline=逐点落子 / Lasso=按住拖拽
     m_lassoDragging = false;
     m_hasLassoWidgetPos = false;
@@ -2547,30 +2561,33 @@ void OSGWidget::deletePointsInPolyline() {
                  shownHits, m_lassoFirstLayer, m_lassoTargets, regionAll.size());
     if (m_lassoFirstLayer) filterLassoFirstLayer(hits);
     applyLassoDelete(hits);
+    // 261212 P11 选 B：编辑时直接对着实时三角面隐藏圈内三角（支持 Ctrl+Z 撤销恢复；
+    // 底层对应激光点已随 regionAll 进入删除账本，确认/关闭会话后一并真删）
+    const uint64_t actId = (!m_deleteHistory.empty() && m_deleteHistory.back().actionId == m_deleteActionSeq)
+                               ? m_deleteActionSeq
+                               : ++m_deleteActionSeq;
+    const size_t hiddenLiveTris = hideLiveMeshTrisInLasso(poly, actId);
     // 补删通知：深度过滤后仍在圈内的全量点下标（含上了屏的——它们在视图撤销历史里，
     // 并入同批不影响语义，撤销时一并恢复）
-    if (!regionAll.empty() && m_lassoRegionSink) {
+    if ((!regionAll.empty() && m_lassoRegionSink) || hiddenLiveTris > 0) {
         std::vector<uint32_t> regionKept;
         for (const auto& h : hits)
             if (h.geom == nullptr) regionKept.push_back(h.vi);
-        // 圈内只有未上屏的隐藏点（显示点零命中）时撤销账本里没有本次动作的条目——app 按
-        // 账本收敛隐藏点批次，会把它当场作废（＝没删）。补一条无几何的占位条目，让本次
-        // 动作在账本里「活着」：撤销时随组弹出，隐藏点与显示点同样可恢复
-        if (!regionKept.empty() &&
-            (m_deleteHistory.empty() || m_deleteHistory.back().actionId != m_deleteActionSeq)) {
+        if ((!regionKept.empty() || hiddenLiveTris > 0) &&
+            (m_deleteHistory.empty() || m_deleteHistory.back().actionId != actId)) {
             DeleteEntry placeholder;
             placeholder.geom = nullptr;
-            placeholder.actionId = m_deleteActionSeq;
+            placeholder.actionId = actId;
             m_deleteHistory.push_back(std::move(placeholder));
             JMW_LOG_WARN("03-OSGWidget",
-                         "[deletePointsInPolyline] 本次圈选无显示点命中、仅补删隐藏点 {} 个——记占位撤销条目（动作号 {}）",
-                         regionKept.size(), m_deleteActionSeq);
+                         "[deletePointsInPolyline] 记占位撤销条目（补删隐藏点 {} 个／隐藏三角面 {} 个，动作号 {}）",
+                         regionKept.size(), hiddenLiveTris, actId);
         }
-        if (!regionKept.empty())
-            m_lassoRegionSink(m_deleteActionSeq, regionKept);
+        if (!regionKept.empty() && m_lassoRegionSink)
+            m_lassoRegionSink(actId, regionKept);
         JMW_LOG_WARN("03-OSGWidget",
-                     "[deletePointsInPolyline] 圈内全量点 {} 个→深度过滤后补删 {} 个，动作号 {}",
-                     regionAll.size(), regionKept.size(), m_deleteActionSeq);
+                     "[deletePointsInPolyline] 圈内全量点 {} 个→补删 {} 个｜实时三角面隐藏 {} 个，动作号 {}",
+                     regionAll.size(), regionKept.size(), hiddenLiveTris, actId);
     }
     clearHighlight();   // 261018 删除后清高亮残留条目（防后续误恢复/吞高亮）
     update();
@@ -2745,6 +2762,23 @@ void OSGWidget::undoDelete()
     };
     purge(m_pendingMarkerDel, undoMarkerIdx);
     purge(m_pendingCloudDel, undoCloudIdx);
+    // 261212 P11 选 B：若本次撤销动作曾隐藏过实时三角面，同步恢复这些三角面的显示
+    bool restoredTris = false;
+    while (!m_liveTriUndo.empty() && m_liveTriUndo.back().actionId == actionId) {
+        const auto& u = m_liveTriUndo.back();
+        for (uint32_t ti : u.triIndices) {
+            if (ti < m_liveEditTriAlive.size()) {
+                m_liveEditTriAlive[ti] = 1;
+                restoredTris = true;
+            }
+        }
+        m_liveTriUndo.pop_back();
+    }
+    if (restoredTris) {
+        rebuildLiveEditIndices();
+        noteRenderActivity();
+        update();
+    }
 }
 
 // 261205 关闭会话＝激光删除定案：清空激光撤销历史与待物理化下标账本（标志点账本
@@ -2754,6 +2788,7 @@ void OSGWidget::forgetDeleteHistory() {
                  m_deleteHistory.size(), m_pendingCloudDel.size());
     m_deleteHistory.clear();
     m_pendingCloudDel.clear();
+    m_liveTriUndo.clear();
     m_laserSoftDeleted = 0;
 }
 // ---- 圈选命中收集（高亮/删除共用；含栏3 对象类型过滤与视图向深度）----
@@ -3999,5 +4034,645 @@ void OSGWidget::autoFitCamera()
     setCameraTargetSmooth(eye, center, up, 250.0, "autofit");
     // 261118 P0-1：裸 m_viewer->frame() 删除（护栏旁路＋双帧）。视角由平滑
     // 目标管线逐帧趋近，update() 自然上屏
+    update();
+}
+
+// ============================================================================
+// 261212 自 zg_chain 沙盒移植：实时三角面预览（显卡直连 Drawable ＋ Host 回退）
+// ----------------------------------------------------------------------------
+// 同步修复了沙盒里排查出的三处显示缺陷：
+//   1. 每帧传入精确世界系包围盒 setExtent + dirtyBound()，保证视锥裁剪与取景正确；
+//   2. 显式关闭固定管线 GL_LIGHTING 并配双面头灯面片着色器（dFdx/dFdy 法线，零额外法线缓冲）；
+//   3. 跨线程显存指针受 deviceLock + deviceAlive 保护，停机/出错安全释放并自动回退 Host 路径。
+// ============================================================================
+namespace {
+
+osg::ref_ptr<osg::Program> createLiveMeshHeadlightProgram() {
+    // 注意：#version 必须是第一行首字符（不能有前导换行或空格，否则驱动拒绝编译着色器）
+    static const char* kVert =
+        "#version 120\n"
+        "varying vec3 vEyePos;\n"
+        "void main() {\n"
+        "    vec4 ep = gl_ModelViewMatrix * gl_Vertex;\n"
+        "    vEyePos = ep.xyz;\n"
+        "    gl_Position = gl_ProjectionMatrix * ep;\n"
+        "}\n";
+    static const char* kFrag =
+        "#version 120\n"
+        "varying vec3 vEyePos;\n"
+        "void main() {\n"
+        "    vec3 dx = dFdx(vEyePos);\n"
+        "    vec3 dy = dFdy(vEyePos);\n"
+        "    vec3 n = cross(dx, dy);\n"
+        "    float len = length(n);\n"
+        "    float shade = 0.65;\n"
+        "    if (len > 1e-8) {\n"
+        "        n /= len;\n"
+        "        vec3 viewDir = normalize(-vEyePos);\n"
+        "        shade = 0.28 + 0.72 * abs(dot(n, viewDir));\n"
+        "    }\n"
+        "    vec3 baseColor = vec3(0.48, 0.72, 0.92);\n"
+        "    gl_FragColor = vec4(baseColor * shade, 1.0);\n"
+        "}\n";
+    osg::ref_ptr<osg::Program> prog = new osg::Program;
+    prog->addShader(new osg::Shader(osg::Shader::VERTEX, kVert));
+    prog->addShader(new osg::Shader(osg::Shader::FRAGMENT, kFrag));
+    return prog;
+}
+
+#ifdef JMW_BUILD_LIVE_MESH
+using PFN_LiveGlGenBuffers = void(APIENTRY*)(int, unsigned int*);
+using PFN_LiveGlBindBuffer = void(APIENTRY*)(unsigned int, unsigned int);
+using PFN_LiveGlBufferData = void(APIENTRY*)(unsigned int, ptrdiff_t, const void*, unsigned int);
+using PFN_LiveGlDeleteBuffers = void(APIENTRY*)(int, const unsigned int*);
+using PFN_LiveGlGetBufferSubData = void(APIENTRY*)(unsigned int, ptrdiff_t, ptrdiff_t, void*);
+
+struct LiveGlFns {
+    PFN_LiveGlGenBuffers genBuffers = nullptr;
+    PFN_LiveGlBindBuffer bindBuffer = nullptr;
+    PFN_LiveGlBufferData bufferData = nullptr;
+    PFN_LiveGlDeleteBuffers deleteBuffers = nullptr;
+    PFN_LiveGlGetBufferSubData getBufferSubData = nullptr;
+    bool load() {
+        if (genBuffers) return true;
+        genBuffers = reinterpret_cast<PFN_LiveGlGenBuffers>(wglGetProcAddress("glGenBuffers"));
+        bindBuffer = reinterpret_cast<PFN_LiveGlBindBuffer>(wglGetProcAddress("glBindBuffer"));
+        bufferData = reinterpret_cast<PFN_LiveGlBufferData>(wglGetProcAddress("glBufferData"));
+        deleteBuffers = reinterpret_cast<PFN_LiveGlDeleteBuffers>(wglGetProcAddress("glDeleteBuffers"));
+        getBufferSubData = reinterpret_cast<PFN_LiveGlGetBufferSubData>(wglGetProcAddress("glGetBufferSubData"));
+        return genBuffers && bindBuffer && bufferData && deleteBuffers;
+    }
+};
+
+class LiveMeshDrawable : public osg::Drawable {
+public:
+    LiveMeshDrawable() {
+        setSupportsDisplayList(false);
+        setUseVertexBufferObjects(false);
+    }
+
+    ~LiveMeshDrawable() override {
+        releaseInteropAndVbo();
+    }
+
+    void setPending(const void* dVerts, int nv, int nt, long long gen,
+                    std::shared_ptr<std::mutex> devLock,
+                    std::shared_ptr<std::atomic<bool>> devAlive,
+                    std::function<void()> onDirectFailed) {
+        std::lock_guard<std::mutex> lk(mtx_);
+        pendVerts_ = dVerts;
+        pendNv_ = nv;
+        pendNt_ = nt;
+        pendGen_ = gen;
+        devLock_ = std::move(devLock);
+        devAlive_ = std::move(devAlive);
+        onDirectFailed_ = std::move(onDirectFailed);
+    }
+
+    void setExtent(const double bb[6]) {
+        {
+            std::lock_guard<std::mutex> lk(mtx_);
+            for (int k = 0; k < 6; ++k) bb_[k] = bb[k];
+            bbValid_ = true;
+        }
+        dirtyBound();
+    }
+
+    void releaseInteropAndVbo() {
+        interop_.release();
+        if (vbo_ != 0 && gl_.deleteBuffers) {
+            gl_.deleteBuffers(1, &vbo_);
+            vbo_ = 0;
+            vboBytes_ = 0;
+        }
+        drawnNv_ = 0;
+        drawnGen_ = 0;
+    }
+
+    /// 261212 P11 选 B：编辑期把当前 GL VBO 顶点流一次性回读到 Host（须在 GL 上下文激活时调用）
+    bool readbackSoup(std::vector<float>& outVerts) const {
+        outVerts.clear();
+        if (vbo_ == 0 || drawnNv_ <= 0 || !gl_.load() || !gl_.getBufferSubData) return false;
+        const size_t bytes = static_cast<size_t>(drawnNv_) * 3 * sizeof(float);
+        if (bytes > vboBytes_) return false;
+        constexpr unsigned int kGlArrayBuffer = 0x8892;
+        outVerts.resize(static_cast<size_t>(drawnNv_) * 3);
+        gl_.bindBuffer(kGlArrayBuffer, vbo_);
+        gl_.getBufferSubData(kGlArrayBuffer, 0, static_cast<ptrdiff_t>(bytes), outVerts.data());
+        gl_.bindBuffer(kGlArrayBuffer, 0);
+        return true;
+    }
+
+    void releaseGLObjects(osg::State* state) const override {
+        const_cast<LiveMeshDrawable*>(this)->releaseInteropAndVbo();
+        osg::Drawable::releaseGLObjects(state);
+    }
+
+    osg::BoundingSphere computeBound() const override {
+        osg::BoundingSphere bs;
+        std::lock_guard<std::mutex> lk(mtx_);
+        if (bbValid_) {
+            const osg::Vec3 c(static_cast<float>((bb_[0] + bb_[3]) * 0.5),
+                              static_cast<float>((bb_[1] + bb_[4]) * 0.5),
+                              static_cast<float>((bb_[2] + bb_[5]) * 0.5));
+            const osg::Vec3 d(static_cast<float>(bb_[3] - bb_[0]),
+                              static_cast<float>(bb_[4] - bb_[1]),
+                              static_cast<float>(bb_[5] - bb_[2]));
+            bs.center() = c;
+            bs.radius() = std::max(1.0f, d.length() * 0.5f);
+        }
+        return bs;
+    }
+
+    void drawImplementation(osg::RenderInfo& renderInfo) const override {
+        if (failed_) return;
+        // 261212 修复 P1：直接调裸 GL 缓冲/顶点数组前先清空 OSG State 缓存，画完后
+        // 标脏 OSG 顶点数组状态并 push/pop 客户机状态——彻底杜绝污染后续标志点/圈选/网格绘制
+        osg::State* st = renderInfo.getState();
+        if (st) {
+            st->disableAllVertexArrays();
+            st->unbindVertexBufferObject();
+            st->unbindElementBufferObject();
+        }
+        glPushClientAttrib(GL_CLIENT_VERTEX_ARRAY_BIT);
+        drawCore();
+        glPopClientAttrib();
+        if (st) {
+            st->dirtyAllVertexArrays();
+        }
+    }
+
+    void drawCore() const {
+        if (!gl_.load()) {
+            triggerFail("GL 1.5 buffer functions unavailable");
+            return;
+        }
+
+        const void* dv = nullptr;
+        int nv = 0, nt = 0;
+        long long gen = 0;
+        std::shared_ptr<std::mutex> devLock;
+        std::shared_ptr<std::atomic<bool>> devAlive;
+        {
+            std::lock_guard<std::mutex> lk(mtx_);
+            dv = pendVerts_;
+            nv = pendNv_;
+            nt = pendNt_;
+            gen = pendGen_;
+            devLock = devLock_;
+            devAlive = devAlive_;
+        }
+
+        if (gen != drawnGen_) {
+            if (nt > 0 && nv > 0 && dv != nullptr) {
+                const size_t needBytes = static_cast<size_t>(nv) * 3 * sizeof(float);
+                if (!ensureVbo(needBytes)) return;
+                bool copied = false;
+                if (devLock && devAlive) {
+                    std::lock_guard<std::mutex> dlk(*devLock);
+                    if (devAlive->load(std::memory_order_acquire)) {
+                        copied = interop_.copyDeviceToVbo(vbo_, vboBytes_, dv, needBytes);
+                    } else {
+                        return;  // 会话已停，不再访问设备指针
+                    }
+                } else {
+                    copied = interop_.copyDeviceToVbo(vbo_, vboBytes_, dv, needBytes);
+                }
+                if (!copied) {
+                    const char* detail = interop_.lastError();
+                    triggerFail((detail && detail[0]) ? detail : "CUDA-GL copyDeviceToVbo failed");
+                    return;
+                }
+                drawnNv_ = nv;
+            } else {
+                drawnNv_ = 0;
+            }
+            drawnGen_ = gen;
+        }
+
+        if (vbo_ != 0 && drawnNv_ > 0) {
+            constexpr unsigned int kGlArrayBuffer = 0x8892;
+            glEnableClientState(GL_VERTEX_ARRAY);
+            gl_.bindBuffer(kGlArrayBuffer, vbo_);
+            glVertexPointer(3, GL_FLOAT, 12, nullptr);
+            glDrawArrays(GL_TRIANGLES, 0, drawnNv_);
+            gl_.bindBuffer(kGlArrayBuffer, 0);
+            glDisableClientState(GL_VERTEX_ARRAY);
+        }
+    }
+
+private:
+    bool ensureVbo(size_t needBytes) const {
+        constexpr unsigned int kGlArrayBuffer = 0x8892;
+        constexpr unsigned int kGlDynamicDraw = 0x88E8;
+        if (vbo_ != 0 && needBytes <= vboBytes_) return true;
+        interop_.release();
+        if (vbo_ != 0 && gl_.deleteBuffers) {
+            gl_.deleteBuffers(1, &vbo_);
+            vbo_ = 0;
+        }
+        vboBytes_ = needBytes * 2 + (1u << 20);
+        gl_.genBuffers(1, &vbo_);
+        if (vbo_ == 0) {
+            triggerFail("glGenBuffers failed");
+            return false;
+        }
+        while (glGetError() != GL_NO_ERROR) {}  // 清 OSG 先前留下的无关 GL 错误码
+        gl_.bindBuffer(kGlArrayBuffer, vbo_);
+        gl_.bufferData(kGlArrayBuffer, static_cast<ptrdiff_t>(vboBytes_), nullptr, kGlDynamicDraw);
+        gl_.bindBuffer(kGlArrayBuffer, 0);
+        if (glGetError() != GL_NO_ERROR) {
+            triggerFail("glBufferData error");
+            return false;
+        }
+        return true;
+    }
+
+    void triggerFail(const char* reason) const {
+        if (failed_) return;
+        failed_ = true;
+        JMW_LOG_WARN("03-OSGWidget",
+            "[OSGWidget][LiveMesh] 显卡直连失败（{}）→ 自动通知引擎切回 Host 渲染", reason);
+        std::function<void()> cb;
+        {
+            std::lock_guard<std::mutex> lk(mtx_);
+            cb = onDirectFailed_;
+        }
+        if (cb) cb();
+    }
+
+    mutable std::mutex mtx_;
+    const void* pendVerts_ = nullptr;
+    int pendNv_ = 0;
+    int pendNt_ = 0;
+    long long pendGen_ = 0;
+    std::shared_ptr<std::mutex> devLock_;
+    std::shared_ptr<std::atomic<bool>> devAlive_;
+    std::function<void()> onDirectFailed_;
+    double bb_[6] = {0, 0, 0, 0, 0, 0};
+    bool bbValid_ = false;
+
+    mutable LiveGlFns gl_;
+    mutable jmw::livemesh::LiveGlInterop interop_;
+    mutable unsigned int vbo_ = 0;
+    mutable size_t vboBytes_ = 0;
+    mutable int drawnNv_ = 0;
+    mutable long long drawnGen_ = 0;
+    mutable bool failed_ = false;
+};
+#endif  // JMW_BUILD_LIVE_MESH
+
+}  // namespace
+
+void OSGWidget::setLiveMeshVisible(bool visible)
+{
+    if (m_liveMeshGeode.valid()) {
+        m_liveMeshGeode->setNodeMask(visible ? ~0u : 0u);
+    }
+    if (!visible) {
+        // 暂停进入编辑态隐藏实时三角面时，确保激光点云可见供圈选删除
+        setLaserCloudVisible(true);
+    }
+    noteRenderActivity();
+    update();
+}
+
+void OSGWidget::setLaserCloudVisible(bool visible)
+{
+    setLaserPointsVisible(visible);
+    noteRenderActivity();
+}
+
+void OSGWidget::clearLiveEditState()
+{
+    m_liveEditVerts.clear();
+    m_liveEditTris.clear();
+    m_liveEditTriAlive.clear();
+    m_liveEditGeom = nullptr;
+    m_liveEditDe = nullptr;
+    m_liveTriUndo.clear();
+}
+
+void OSGWidget::rebuildLiveEditIndices()
+{
+    if (!m_liveEditDe.valid() || m_liveEditTris.empty()) return;
+    const size_t nt = m_liveEditTris.size() / 3;
+    std::vector<uint32_t> vis;
+    vis.reserve(m_liveEditTris.size());
+    size_t aliveCnt = 0;
+    for (size_t t = 0; t < nt; ++t) {
+        if (t < m_liveEditTriAlive.size() && m_liveEditTriAlive[t]) {
+            vis.push_back(m_liveEditTris[3 * t + 0]);
+            vis.push_back(m_liveEditTris[3 * t + 1]);
+            vis.push_back(m_liveEditTris[3 * t + 2]);
+            ++aliveCnt;
+        }
+    }
+    m_liveEditDe->assign(vis.begin(), vis.end());
+    m_liveEditDe->dirty();
+    if (m_liveEditGeom.valid()) m_liveEditGeom->dirtyBound();
+    m_lastMeshTriangles = aliveCnt;
+}
+
+size_t OSGWidget::hideLiveMeshTrisInLasso(const osg::Vec2Array* poly, uint64_t actionId)
+{
+    if (!poly || poly->size() < 3) return 0;
+    if (!(m_lassoTargets & LassoClouds)) return 0;
+    if (!m_liveMeshGeode.valid() || m_liveMeshGeode->getNodeMask() == 0u) return 0;
+
+    // 若当前是 GPU 直连 Drawable 且尚未转成可编辑缓冲，一次性从 GL VBO 回读顶点流
+#ifdef JMW_BUILD_LIVE_MESH
+    if (m_liveEditTris.empty() && m_liveMeshDirect.valid()) {
+        std::vector<float> soup;
+        if (context() && context()->isValid()) {
+            makeCurrent();
+            if (auto* d = dynamic_cast<LiveMeshDrawable*>(m_liveMeshDirect.get())) {
+                d->readbackSoup(soup);
+                if (!soup.empty()) d->releaseInteropAndVbo();
+            }
+            doneCurrent();
+        }
+        if (soup.size() >= 9) {
+            const size_t nv = soup.size() / 3;
+            const size_t nt = nv / 3;
+            m_liveMeshDirect = nullptr;
+            m_liveEditVerts = std::move(soup);
+            m_liveEditTris.resize(nt * 3);
+            for (size_t i = 0; i < nt * 3; ++i) m_liveEditTris[i] = static_cast<uint32_t>(i);
+            m_liveEditTriAlive.assign(nt, 1);
+
+            m_liveEditGeom = new osg::Geometry;
+            m_liveEditGeom->setUseDisplayList(false);
+            m_liveEditGeom->setUseVertexBufferObjects(true);
+            osg::ref_ptr<osg::Vec3Array> va = new osg::Vec3Array(nv);
+            for (size_t i = 0; i < nv; ++i) {
+                (*va)[i].set(m_liveEditVerts[3 * i + 0],
+                             m_liveEditVerts[3 * i + 1],
+                             m_liveEditVerts[3 * i + 2]);
+            }
+            m_liveEditGeom->setVertexArray(va.get());
+            m_liveEditDe = new osg::DrawElementsUInt(osg::PrimitiveSet::TRIANGLES, m_liveEditTris.size());
+            std::memcpy(&(*m_liveEditDe)[0], m_liveEditTris.data(), m_liveEditTris.size() * sizeof(uint32_t));
+            m_liveEditGeom->addPrimitiveSet(m_liveEditDe.get());
+            m_liveEditGeom->dirtyBound();
+            m_liveMeshGeode->removeDrawables(0, m_liveMeshGeode->getNumDrawables());
+            m_liveMeshGeode->addDrawable(m_liveEditGeom.get());
+        }
+    }
+#endif
+    if (m_liveEditVerts.empty() || m_liveEditTris.empty() || !m_liveEditDe.valid()) return 0;
+
+    // 建 LassoMask（与 collectLassoHits 同投影、同半屏平移，O(1) 毫秒级判完百万三角）
+    const size_t nEdges = poly->size();
+    const double vpw = m_hitTestVpw;
+    const double vph = m_hitTestVph;
+    if (!(vpw >= 16.0 && vph >= 16.0)) return 0;
+    const double ox = vpw * 0.5, oy = vph * 0.5;
+    std::vector<double> mx(nEdges), my(nEdges);
+    double minX = 1e30, minY = 1e30, maxX = -1e30, maxY = -1e30;
+    for (size_t i = 0; i < nEdges; ++i) {
+        const double px = (*poly)[i].x(), py = (*poly)[i].y();
+        if (px < minX) minX = px; if (px > maxX) maxX = px;
+        if (py < minY) minY = py; if (py > maxY) maxY = py;
+        mx[i] = px + ox;
+        my[i] = py + oy;
+    }
+    Scanner::render::LassoMask mask;
+    Scanner::render::buildLassoMask(mx, my, static_cast<int>(vpw), static_cast<int>(vph), 2, mask);
+
+    const osg::Matrix mvp = computeRenderingMVP(m_hitTestProj, m_hitTestView);
+    const double m00 = mvp(0,0), m01 = mvp(0,1), m02 = mvp(0,2), m03 = mvp(0,3);
+    const double m10 = mvp(1,0), m11 = mvp(1,1), m12 = mvp(1,2), m13 = mvp(1,3);
+    const double m30 = mvp(3,0), m31 = mvp(3,1), m32 = mvp(3,2), m33 = mvp(3,3);
+
+    auto ptInside = [&](float x, float y, float z) -> bool {
+        double cx = m00 * x + m01 * y + m02 * z + m03;
+        double cy = m10 * x + m11 * y + m12 * z + m13;
+        double cw = m30 * x + m31 * y + m32 * z + m33;
+        if (!(std::fabs(cw) > 1e-10)) return false;
+        if (cw < 0.0) { cx = -cx; cy = -cy; cw = -cw; }
+        const double sx = (cx / cw) * ox;
+        const double sy = (cy / cw) * oy;
+        if (!(sx >= minX && sx <= maxX && sy >= minY && sy <= maxY)) return false;
+        return mask.lookup(sx + ox, sy + oy);
+    };
+
+    const size_t nv = m_liveEditVerts.size() / 3;
+    const size_t nt = m_liveEditTris.size() / 3;
+    std::vector<uint32_t> newlyHidden;
+    newlyHidden.reserve(1024);
+    for (size_t t = 0; t < nt; ++t) {
+        if (!m_liveEditTriAlive[t]) continue;
+        const uint32_t i0 = m_liveEditTris[3 * t + 0];
+        const uint32_t i1 = m_liveEditTris[3 * t + 1];
+        const uint32_t i2 = m_liveEditTris[3 * t + 2];
+        if (i0 >= nv || i1 >= nv || i2 >= nv) continue;
+        const float x0 = m_liveEditVerts[3 * i0], y0 = m_liveEditVerts[3 * i0 + 1], z0 = m_liveEditVerts[3 * i0 + 2];
+        const float x1 = m_liveEditVerts[3 * i1], y1 = m_liveEditVerts[3 * i1 + 1], z1 = m_liveEditVerts[3 * i1 + 2];
+        const float x2 = m_liveEditVerts[3 * i2], y2 = m_liveEditVerts[3 * i2 + 1], z2 = m_liveEditVerts[3 * i2 + 2];
+        const float cx = (x0 + x1 + x2) * (1.0f / 3.0f);
+        const float cy = (y0 + y1 + y2) * (1.0f / 3.0f);
+        const float cz = (z0 + z1 + z2) * (1.0f / 3.0f);
+        if (ptInside(cx, cy, cz) || ptInside(x0, y0, z0) || ptInside(x1, y1, z1) || ptInside(x2, y2, z2)) {
+            m_liveEditTriAlive[t] = 0;
+            newlyHidden.push_back(static_cast<uint32_t>(t));
+        }
+    }
+    if (newlyHidden.empty()) return 0;
+
+    const size_t hiddenCnt = newlyHidden.size();
+    m_liveTriUndo.push_back(LiveTriUndoEntry{actionId, std::move(newlyHidden)});
+    rebuildLiveEditIndices();
+    noteRenderActivity();
+    update();
+    return hiddenCnt;
+}
+
+void OSGWidget::clearLiveMesh()
+{
+#ifdef JMW_BUILD_LIVE_MESH
+    if (m_liveMeshDirect.valid()) {
+        if (context() && context()->isValid()) {
+            makeCurrent();
+            if (auto* d = dynamic_cast<LiveMeshDrawable*>(m_liveMeshDirect.get())) {
+                d->releaseInteropAndVbo();
+            }
+            doneCurrent();
+        }
+        m_liveMeshDirect = nullptr;
+    }
+#endif
+    clearLiveEditState();
+    if (m_liveMeshGeode.valid()) {
+        if (m_root.valid()) m_root->removeChild(m_liveMeshGeode.get());
+        m_liveMeshGeode = nullptr;
+    }
+    m_liveMeshFramed = false;
+    noteRenderActivity();
+    update();
+}
+
+void OSGWidget::updateLiveMeshDirect(const void* dVerts, int nv, int nt, long long gen,
+                                     bool bboxValid, const double bbox[6],
+                                     std::shared_ptr<std::mutex> devLock,
+                                     std::shared_ptr<std::atomic<bool>> devAlive,
+                                     std::function<void()> onDirectFailed)
+{
+#ifdef JMW_BUILD_LIVE_MESH
+    if (!m_root.valid()) return;
+    clearLiveEditState();
+    if (!m_liveMeshGeode.valid()) {
+        m_liveMeshGeode = new osg::Geode;
+        auto* ss = m_liveMeshGeode->getOrCreateStateSet();
+        ss->setMode(GL_LIGHTING, osg::StateAttribute::OFF);
+        ss->setMode(GL_CULL_FACE, osg::StateAttribute::OFF);
+        ss->setMode(GL_DEPTH_TEST, osg::StateAttribute::ON);
+        // 261212 修复 P1：多边形深度偏移让实体三角面微退，贴面标志点圆盘与激光点浮于前方不被遮挡
+        ss->setAttributeAndModes(new osg::PolygonOffset(1.0f, 1.0f), osg::StateAttribute::ON);
+        ss->setMode(GL_POLYGON_OFFSET_FILL, osg::StateAttribute::ON);
+        if (!m_liveMeshProg.valid()) m_liveMeshProg = createLiveMeshHeadlightProgram();
+        if (m_liveMeshProg.valid()) ss->setAttributeAndModes(m_liveMeshProg.get(), osg::StateAttribute::ON);
+        m_liveMeshGeode->setNodeMask(m_meshVisible ? ~0u : 0u);
+        m_root->addChild(m_liveMeshGeode.get());
+    }
+    auto* d = dynamic_cast<LiveMeshDrawable*>(m_liveMeshDirect.get());
+    if (!d) {
+        m_liveMeshGeode->removeDrawables(0, m_liveMeshGeode->getNumDrawables());
+        d = new LiveMeshDrawable;
+        m_liveMeshDirect = d;
+        m_liveMeshGeode->addDrawable(d);
+    }
+    if (bboxValid && bbox) d->setExtent(bbox);
+    d->setPending(dVerts, nv, nt, gen, std::move(devLock), std::move(devAlive),
+                  std::move(onDirectFailed));
+    m_lastMeshTriangles = static_cast<size_t>(std::max(0, nt));
+    if (!m_liveMeshFramed && bboxValid && nt > 0) {
+        m_liveMeshFramed = true;
+        if (!m_userInteracting) autoFitCamera();
+    }
+    noteRenderActivity();
+    update();
+#else
+    (void)dVerts; (void)nv; (void)nt; (void)gen; (void)bboxValid; (void)bbox;
+    (void)devLock; (void)devAlive; (void)onDirectFailed;
+#endif
+}
+
+void OSGWidget::updateLiveMeshHost(const std::vector<float>& verts,
+                                   const std::vector<uint32_t>& tris,
+                                   bool bboxValid, const double bbox[6])
+{
+    if (!m_root.valid()) return;
+    clearLiveEditState();
+    if (!m_liveMeshGeode.valid()) {
+        m_liveMeshGeode = new osg::Geode;
+        auto* ss = m_liveMeshGeode->getOrCreateStateSet();
+        ss->setMode(GL_LIGHTING, osg::StateAttribute::OFF);
+        ss->setMode(GL_CULL_FACE, osg::StateAttribute::OFF);
+        ss->setMode(GL_DEPTH_TEST, osg::StateAttribute::ON);
+        // 261212 修复 P1：多边形深度偏移让实体三角面微退，贴面标志点圆盘与激光点浮于前方不被遮挡
+        ss->setAttributeAndModes(new osg::PolygonOffset(1.0f, 1.0f), osg::StateAttribute::ON);
+        ss->setMode(GL_POLYGON_OFFSET_FILL, osg::StateAttribute::ON);
+        if (!m_liveMeshProg.valid()) m_liveMeshProg = createLiveMeshHeadlightProgram();
+        if (m_liveMeshProg.valid()) ss->setAttributeAndModes(m_liveMeshProg.get(), osg::StateAttribute::ON);
+        m_liveMeshGeode->setNodeMask(m_meshVisible ? ~0u : 0u);
+        m_root->addChild(m_liveMeshGeode.get());
+    }
+#ifdef JMW_BUILD_LIVE_MESH
+    if (m_liveMeshDirect.valid()) {
+        if (context() && context()->isValid()) {
+            makeCurrent();
+            if (auto* d = dynamic_cast<LiveMeshDrawable*>(m_liveMeshDirect.get())) {
+                d->releaseInteropAndVbo();
+            }
+            doneCurrent();
+        }
+        m_liveMeshDirect = nullptr;
+    }
+#endif
+    m_liveMeshGeode->removeDrawables(0, m_liveMeshGeode->getNumDrawables());
+    const size_t nv = verts.size() / 3;
+    const size_t nt = tris.size() / 3;
+    if (nv > 0 && nt > 0) {
+        m_liveEditVerts = verts;
+        m_liveEditTris = tris;
+        m_liveEditTriAlive.assign(nt, 1);
+
+        m_liveEditGeom = new osg::Geometry;
+        m_liveEditGeom->setUseDisplayList(false);
+        m_liveEditGeom->setUseVertexBufferObjects(true);
+        osg::ref_ptr<osg::Vec3Array> va = new osg::Vec3Array(nv);
+        for (size_t i = 0; i < nv; ++i) {
+            (*va)[i].set(verts[3 * i + 0], verts[3 * i + 1], verts[3 * i + 2]);
+        }
+        m_liveEditGeom->setVertexArray(va.get());
+        m_liveEditDe = new osg::DrawElementsUInt(osg::PrimitiveSet::TRIANGLES, tris.size());
+        std::memcpy(&(*m_liveEditDe)[0], tris.data(), tris.size() * sizeof(uint32_t));
+        m_liveEditGeom->addPrimitiveSet(m_liveEditDe.get());
+        if (bboxValid && bbox) {
+            osg::BoundingBox obb(static_cast<float>(bbox[0]), static_cast<float>(bbox[1]),
+                                 static_cast<float>(bbox[2]), static_cast<float>(bbox[3]),
+                                 static_cast<float>(bbox[4]), static_cast<float>(bbox[5]));
+            m_liveEditGeom->setInitialBound(obb);
+        }
+        m_liveEditGeom->dirtyBound();
+        m_liveMeshGeode->addDrawable(m_liveEditGeom.get());
+    }
+    m_lastMeshTriangles = nt;
+    if (!m_liveMeshFramed && bboxValid && nt > 0) {
+        m_liveMeshFramed = true;
+        if (!m_userInteracting) autoFitCamera();
+    }
+    noteRenderActivity();
+    update();
+}
+
+void OSGWidget::loadMeshFromMemory(const std::vector<float>& verts,
+                                   const std::vector<uint32_t>& tris)
+{
+    if (!m_root.valid()) return;
+    const size_t nv = verts.size() / 3;
+    const size_t nt = tris.size() / 3;
+    if (nv == 0 || nt == 0) return;
+
+    clearLiveMesh();
+    if (m_meshGeode.valid()) {
+        m_root->removeChild(m_meshGeode.get());
+        m_meshGeode = nullptr;
+    }
+
+    osg::ref_ptr<osg::Geode> geode = new osg::Geode;
+    auto* ss = geode->getOrCreateStateSet();
+    ss->setMode(GL_LIGHTING, osg::StateAttribute::OFF);
+    ss->setMode(GL_CULL_FACE, osg::StateAttribute::OFF);
+    ss->setMode(GL_DEPTH_TEST, osg::StateAttribute::ON);
+    ss->setAttributeAndModes(new osg::PolygonOffset(1.0f, 1.0f), osg::StateAttribute::ON);
+    ss->setMode(GL_POLYGON_OFFSET_FILL, osg::StateAttribute::ON);
+    if (!m_liveMeshProg.valid()) m_liveMeshProg = createLiveMeshHeadlightProgram();
+    if (m_liveMeshProg.valid()) ss->setAttributeAndModes(m_liveMeshProg.get(), osg::StateAttribute::ON);
+
+    osg::ref_ptr<osg::Geometry> g = new osg::Geometry;
+    g->setUseDisplayList(false);
+    g->setUseVertexBufferObjects(true);
+    osg::ref_ptr<osg::Vec3Array> va = new osg::Vec3Array(nv);
+    for (size_t i = 0; i < nv; ++i) {
+        (*va)[i].set(verts[3 * i + 0], verts[3 * i + 1], verts[3 * i + 2]);
+    }
+    g->setVertexArray(va.get());
+    osg::ref_ptr<osg::DrawElementsUInt> de =
+        new osg::DrawElementsUInt(osg::PrimitiveSet::TRIANGLES, tris.size());
+    std::memcpy(&(*de)[0], tris.data(), tris.size() * sizeof(uint32_t));
+    g->addPrimitiveSet(de.get());
+    g->dirtyBound();
+    geode->addDrawable(g.get());
+    geode->setNodeMask(m_meshVisible ? ~0u : 0u);
+
+    m_meshGeode = geode;
+    m_root->addChild(m_meshGeode.get());
+    m_lastMeshTriangles = nt;
+    JMW_LOG_INFO("03-OSGWidget",
+        "[loadMeshFromMemory] Z6 成品网格上屏: 顶点={} 三角={}", nv, nt);
+    autoFitCamera();
+    noteRenderActivity();
     update();
 }

@@ -40,6 +40,7 @@
 #include "core/laser/undistort_cuda/undistort_points_cuda.h"
 #include "core/laser/epipolar_interp_dual/epipolar_interp_dual_cuda.h"
 #include "core/laser/flat_center/flat_center.h"
+#include "core/laser/laser_extract_zg/laser_extract_zg.h"
 #include "core/vision/ccl/region_analyze_cuda.h"
 // 标志点链算子（harness.h 的 MarkerOps 消费）
 #include "core/marker/image_split/image_split_cpu.h"
@@ -459,14 +460,23 @@ public:
         // 双实例纯选路零切换（flatRowL_/R_ 恒 scanAxis=1，flatL_/R_ 恒列模式）
         std::unique_ptr<calib::FlatCenterExtractor> flatRowL_;
         std::unique_ptr<calib::FlatCenterExtractor> flatRowR_;
+        // 261212 ZG 语义激光提取（operators.laser_extractor.mode="zg" 时装配，缺省 flat 零回归）
+        std::unique_ptr<calib::ZgLaserExtractor> zgL_;
+        std::unique_ptr<calib::ZgLaserExtractor> zgR_;
+        std::unique_ptr<calib::ZgLaserExtractor> zgFineL_;
+        std::unique_ptr<calib::ZgLaserExtractor> zgFineR_;
         // 双实例（沙盒 undistCudaL_/undistCudaR_ 语义）：离线＝构造期 L/R 参；
         // 实时＝每帧 SetParams（metaValid 分支）
         std::unique_ptr<calib::UndistortPointsCuda> undistGL_;
         std::unique_ptr<calib::UndistortPointsCuda> undistGR_;
         std::unique_ptr<calib::EpipolarInterpDualCuda> interpL_;
         std::unique_ptr<calib::EpipolarInterpDualCuda> interpR_;
+        // 261212 本帧 submitLaserFront 实际提交的延迟提取器种类：0=flat, 1=zg, 2=zgFine
+        int lastDeferredKind_ = 0;
     };
     LaserOps laserOps_;
+    // 261212 激光中心提取器选路（operators.laser_extractor.mode："flat" | "zg" | "steger"；默认 "flat"）
+    std::string extractorMode_ = "flat";
 
     // 沙盒激光链前段提交/收尾（v3 前段延迟执行；签名＝沙盒 6 参数全）
     int submitLaserFront(LaserOps& L, scr::CycleProductsCompat& p, bool record,

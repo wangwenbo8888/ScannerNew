@@ -63,7 +63,20 @@ public:
         emit scannerPoseUpdated(r, t);
     }
 
+    /// 261212 实时三角面预览通道（GPU 实时构网＋显卡直连显示）
+    void pushLiveMesh(Scanner::pipeline::LiveMeshHandle mesh) override;
+    void clearLiveMesh() override;
+    void setLiveMeshVisible(bool visible) override;
+    /// 261212 收工成品三角网格推送（Z6 原版复刻构网直接上屏）
+    void pushFinalMesh(std::shared_ptr<const std::vector<float>> verts,
+                       std::shared_ptr<const std::vector<uint32_t>> tris) override;
+
 signals:
+    void liveMeshUpdated(Scanner::pipeline::LiveMeshHandle mesh);
+    void liveMeshCleared();
+    void liveMeshVisibilityChanged(bool visible);
+    void finalMeshReady(std::shared_ptr<const std::vector<float>> verts,
+                        std::shared_ptr<const std::vector<uint32_t>> tris);
     // UI 线程消费（MainWindow 接 OSGWidget::loadMarkerPoints；metatype 在 cpp 注册）
     // normals 与 points 等长对齐（NaN 滤除同步）——定向圆盘渲染用（世界系固定朝向）
     void markerCloudUpdated(const std::vector<cv::Point3f>& points,

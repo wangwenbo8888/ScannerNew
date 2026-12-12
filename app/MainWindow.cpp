@@ -397,6 +397,39 @@ MainWindow::MainWindow(AppContext* appCtx, QWidget *parent) : QMainWindow(parent
                         if (!m_3dView || R.size() != 9 || T.size() != 3) return;
                         m_3dView->applyScannerPoseView(R.constData(), T.constData());
                     });
+            // 261212 自 zg_chain 沙盒移植：实时三角面预览（GPU 直连 / Host 回退）
+            connect(feed, &SceneFeedAdapter::liveMeshUpdated, this,
+                    [this](Scanner::pipeline::LiveMeshHandle mh) {
+                        if (!m_3dView) return;
+                        if (!mh.showBackdropPoints) m_3dView->setLaserCloudVisible(false);
+                        if (mh.direct) {
+                            m_3dView->updateLiveMeshDirect(
+                                mh.dVerts, mh.nv, mh.nt, mh.gen,
+                                mh.bboxValid, mh.bbox,
+                                std::move(mh.deviceLock), std::move(mh.deviceAlive),
+                                std::move(mh.onDirectFailed));
+                        } else if (mh.verts && mh.tris) {
+                            m_3dView->updateLiveMeshHost(*mh.verts, *mh.tris,
+                                                         mh.bboxValid, mh.bbox);
+                        }
+                    });
+            connect(feed, &SceneFeedAdapter::liveMeshCleared, this, [this] {
+                if (!m_3dView) return;
+                m_3dView->clearLiveMesh();
+                // 261212 P15：纯三角面模式下不自动打开激光点云，防止停机/全局优化期间蹦出点云；
+                // 用户若要看点云可随时在右键菜单勾选「显示激光点」
+            });
+            connect(feed, &SceneFeedAdapter::liveMeshVisibilityChanged, this,
+                    [this](bool visible) {
+                        if (!m_3dView) return;
+                        m_3dView->setLiveMeshVisible(visible);
+                    });
+            connect(feed, &SceneFeedAdapter::finalMeshReady, this,
+                    [this](std::shared_ptr<const std::vector<float>> verts,
+                           std::shared_ptr<const std::vector<uint32_t>> tris) {
+                        if (!m_3dView || !verts || !tris) return;
+                        m_3dView->loadMeshFromMemory(*verts, *tris);
+                    });
             connect(feed, &SceneFeedAdapter::laserCloudUpdated, this,
                     [this](const std::vector<cv::Point3f>& pts, const std::vector<cv::Vec3f>& nrm) {
                 JMW_LOG_INFO("app-MainWindow",

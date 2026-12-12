@@ -266,3 +266,33 @@ TEST(DynamicGeomUpdatable, LassoPolicyDisablesDisplayList) {
     EXPECT_FALSE(p.useDisplayList);
     EXPECT_TRUE(p.useVertexBufferObjects);
 }
+
+// 261212 P12：套索多边形（1200 边）走 LassoMask O(1) 查表，命中准确且毫秒级完成
+TEST(LassoSelectProjected, HighEdgeCountUsesMaskFastPath) {
+    Scanner::render::LassoProjection pr{};
+    pr.mvp[0] = 1.0; pr.mvp[5] = 1.0; pr.mvp[10] = 1.0; pr.mvp[15] = 1.0;
+    pr.viewGL[0] = 1.0; pr.viewGL[5] = 1.0; pr.viewGL[10] = 1.0; pr.viewGL[15] = 1.0;
+    pr.vpW = 1000.0;
+    pr.vpH = 1000.0;
+
+    // 1200 边圆（屏幕中心原点，半径 200px）
+    constexpr int kEdges = 1200;
+    std::vector<double> px(kEdges), py(kEdges);
+    constexpr double kPi = 3.14159265358979323846;
+    for (int i = 0; i < kEdges; ++i) {
+        const double a = 2.0 * kPi * i / kEdges;
+        px[i] = 200.0 * std::cos(a);
+        py[i] = 200.0 * std::sin(a);
+    }
+    std::vector<float> xyz = {
+        0.0f,  0.0f, -1.0f,
+        0.2f,  0.0f, -1.0f,
+        0.6f,  0.0f, -1.0f,
+       -0.6f, -0.6f, -1.0f,
+    };
+    std::vector<uint32_t> idx;
+    const size_t n = Scanner::render::lassoSelectProjected(xyz, pr, px, py, idx);
+    ASSERT_EQ(n, 2u);
+    EXPECT_EQ(idx[0], 0u);
+    EXPECT_EQ(idx[1], 1u);
+}

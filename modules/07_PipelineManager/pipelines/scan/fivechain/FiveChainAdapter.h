@@ -28,6 +28,8 @@
 #include "pipelines/globaloptim/laser_edit_exclusion.h"     // 261206 删除账（定案的删除带帧水位）
 #include <nlohmann/json.hpp>
 
+namespace jmw::livemesh { class LiveMeshSession; }
+
 namespace Scanner::data {
 class ICloudWarehouse;
 template<typename T> class SlotRing;
@@ -237,6 +239,10 @@ private:
     std::unique_ptr<calib::LaserMarkingSeparationCUDA> sepL_, sepR_;
     // 261107 mask 退休列表（组变换参＝重建实例——旧实例在此延寿至 stopRealtime）
     std::vector<std::unique_ptr<calib::LaserMarkingSeparationCUDA>> retiredSep_;
+    // 261212 实时三角面预览会话（config operators.live_mesh_preview.enabled=true 时启用）
+    std::unique_ptr<jmw::livemesh::LiveMeshSession> liveMeshSession_;
+    std::shared_ptr<std::mutex> liveMeshDevLock_;
+    std::shared_ptr<std::atomic<bool>> liveMeshDevAlive_;
     std::unique_ptr<calib::LaserCloudFuseCuda> fuse_;
     std::vector<cv::cuda::GpuMat> grayLanesL_, grayLanesR_;
 
