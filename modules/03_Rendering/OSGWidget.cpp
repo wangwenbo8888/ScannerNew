@@ -3119,6 +3119,13 @@ bool OSGWidget::loadMesh(const QString& filepath)
         ss->setMode(GL_DEPTH_TEST, osg::StateAttribute::ON);
         ss->setMode(GL_CULL_FACE, osg::StateAttribute::OFF);
     }
+    // 261212 已有模型（扫描/全局优化后进入后处理）时保留当前相机视角，不触发 250ms 旋转复位（「蹦一圈」）；
+    // 仅空场景（如文件导入网格先 clearScene）才自动取景。
+    const bool hadContent = m_meshGeode.valid() || m_liveMeshGeode.valid()
+        || (m_laserGeode.valid() && m_laserGeode->getNumDrawables() > 0)
+        || (m_cloudGeom.valid() && m_cloudGeom->getVertexArray() != nullptr
+            && m_cloudGeom->getVertexArray()->getNumElements() > 0);
+    clearLiveMesh();
     // 261121 网格成员化：新载换旧（多次 loadMesh 不再叠加）＋按当前开关应用可见性
     if (m_meshGeode.valid())
         m_root->removeChild(m_meshGeode);
@@ -3126,25 +3133,28 @@ bool OSGWidget::loadMesh(const QString& filepath)
     geode->setNodeMask(m_meshVisible ? ~0u : 0u);
     m_root->addChild(geode);
 
-    // 相机定位并锁定视图
-    osg::BoundingSphere bs = m_root->getBound();
-    if (bs.valid() && bs.radius() > 0 && m_viewer.valid()) {
-        double r = bs.radius();
-        osg::Vec3d c(bs.center());
-        osg::Vec3d eye(c.x(), c.y() - r * 3.0, c.z() + r * 0.5);
-        osg::Vec3d up(0, 0, 1);
+    // 仅空场景首次导入时自动取景；已有扫描/优化模型时原地替换、不甩动视角
+    if (!hadContent) {
+        osg::BoundingSphere bs = m_root->getBound();
+        if (bs.valid() && bs.radius() > 0 && m_viewer.valid()) {
+            double r = bs.radius();
+            osg::Vec3d c(bs.center());
+            osg::Vec3d eye(c.x(), c.y() - r * 3.0, c.z() + r * 0.5);
+            osg::Vec3d up(0, 0, 1);
 
-        double zNear = r * 0.1;
-        double zFar = r * 100.0;
-        const osg::GraphicsContext::Traits* traits = m_gw->getTraits();
-        double aspect = static_cast<double>(traits->width) / static_cast<double>(traits->height);
-        m_viewer->getCamera()->setProjectionMatrixAsPerspective(30.0, aspect, zNear, zFar);
-        m_userProjection = m_viewer->getCamera()->getProjectionMatrix();
+            double zNear = r * 0.1;
+            double zFar = r * 100.0;
+            const osg::GraphicsContext::Traits* traits = m_gw->getTraits();
+            double aspect = static_cast<double>(traits->width) / static_cast<double>(traits->height);
+            m_viewer->getCamera()->setProjectionMatrixAsPerspective(30.0, aspect, zNear, zFar);
+            m_userProjection = m_viewer->getCamera()->getProjectionMatrix();
 
-        m_viewLocked = false;
-        // 261120 R3-B5：瞬时落位退役（漏转站点）——loadMesh 导入路径同走平滑目标
-        setCameraTargetSmooth(eye, c, up, 250.0, "mesh");
+            m_viewLocked = false;
+            // 261120 R3-B5：瞬时落位退役（漏转站点）——loadMesh 导入路径同走平滑目标
+            setCameraTargetSmooth(eye, c, up, 250.0, "mesh");
+        }
     }
+    update();
 
     return true;
 }
@@ -4640,6 +4650,10 @@ void OSGWidget::loadMeshFromMemory(const std::vector<float>& verts,
     const size_t nt = tris.size() / 3;
     if (nv == 0 || nt == 0) return;
 
+    const bool hadContent = m_liveMeshGeode.valid() || m_meshGeode.valid()
+        || (m_laserGeode.valid() && m_laserGeode->getNumDrawables() > 0)
+        || (m_cloudGeom.valid() && m_cloudGeom->getVertexArray() != nullptr
+            && m_cloudGeom->getVertexArray()->getNumElements() > 0);
     clearLiveMesh();
     if (m_meshGeode.valid()) {
         m_root->removeChild(m_meshGeode.get());
@@ -4677,7 +4691,8 @@ void OSGWidget::loadMeshFromMemory(const std::vector<float>& verts,
     m_lastMeshTriangles = nt;
     JMW_LOG_INFO("03-OSGWidget",
         "[loadMeshFromMemory] Z6 成品网格上屏: 顶点={} 三角={}", nv, nt);
-    autoFitCamera();
+    // 261212 已有实时模型/网格时原地替换，不调用 autoFitCamera()（避免视角旋转「蹦一圈」）
+    if (!hadContent) autoFitCamera();
     noteRenderActivity();
     update();
 }

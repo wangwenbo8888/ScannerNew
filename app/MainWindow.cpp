@@ -2362,11 +2362,11 @@ void MainWindow::showVirtualKeypad(bool force) {
 
         applyVkeyMask();                           // 261129：按最近掩码渲染（未知＝全灰，等首个 119）
         updateVirtualKeypadStates();               // 状态标签
-        // 261017 用户口径：贴主窗口左缘垂直居中（repositionVkeyPad 跟随移动/缩放）
         m_vkeyPad->adjustSize();
-        repositionVkeyPad();
     }
     m_vkeyPad->show();
+    repositionVkeyPad();
+    QTimer::singleShot(0, this, [this]() { repositionVkeyPad(); });
     m_vkeyPad->raise();
     m_vkeyPad->activateWindow();
 }
@@ -2709,14 +2709,26 @@ void MainWindow::changeEvent(QEvent *event)
     }
 }
 
-// 261212 表盘跟随：改贴主窗口右缘垂直居中（避开左侧参数栏分辨率/亮度滑条与底部编辑工具栏；支持鼠标自由拖动）
+// 261212 表盘跟随：锚在 3D 视图区右下角（完全避开左侧项目/参数/系统信息统计栏与底部居中编辑工具栏；
+// show() 后再定位防 QDialog 自动居中覆盖；支持鼠标拖动任意挪动）
 void MainWindow::repositionVkeyPad()
 {
     if (!m_vkeyPad) return;
     if (m_vkeyPad->property("_userMoved").toBool()) return;
+    m_vkeyPad->adjustSize();
+    const int w = m_vkeyPad->width() > 0 ? m_vkeyPad->width() : m_vkeyPad->sizeHint().width();
+    const int h = m_vkeyPad->height() > 0 ? m_vkeyPad->height() : m_vkeyPad->sizeHint().height();
+    if (m_3dViewArea) {
+        const QPoint br = m_3dViewArea->mapToGlobal(m_3dViewArea->rect().bottomRight());
+        const QPoint tl = m_3dViewArea->mapToGlobal(m_3dViewArea->rect().topLeft());
+        const int x = std::max(tl.x() + 12, br.x() - w - 16);
+        const int y = std::max(tl.y() + 12, br.y() - h - 16);
+        m_vkeyPad->move(x, y);
+        return;
+    }
     const QRect g = geometry();
-    const int x = std::max(g.left() + 12, g.right() - m_vkeyPad->width() - 16);
-    const int y = g.top() + std::max(80, (g.height() - m_vkeyPad->height()) / 2);
+    const int x = std::max(g.left() + 12, g.right() - w - 16);
+    const int y = std::max(g.top() + 80, g.bottom() - h - 40);
     m_vkeyPad->move(x, y);
 }
 
