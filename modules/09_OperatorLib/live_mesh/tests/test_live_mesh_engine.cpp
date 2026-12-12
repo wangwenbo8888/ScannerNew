@@ -635,3 +635,73 @@ TEST(LiveMeshEngineTest, InspectInternalHolesOnDenseSurfaces) {
         countHoles(v, t, buf);
     }
 }
+
+// 261212 续采删除定案回归：删除左半边后继续扫描右半边，左半边旧三角面不得蹦回；
+// 重扫左半边则应正常重新长出新三角面。
+TEST(LiveMeshEngineTest, EraseRegionsRemovesDeletedHalfAndAllowsRescan) {
+    LiveMeshParams p;
+    p.enabled = true;
+    p.engine = "gpu";
+    p.gridMm = 1.0f;
+    p.directGl = false;  // Host 模式便于直接检查顶点分布
+
+    std::mutex m;
+    std::condition_variable cv;
+    std::shared_ptr<const LiveMeshUpdate> latest;
+    long long seenGen = 0;
+
+    LiveMeshSession sess(p, [&](std::shared_ptr<const LiveMeshUpdate> u) {
+        std::lock_guard<std::mutex> lk(m);
+        latest = std::move(u);
+        seenGen = latest ? latest->gen : seenGen;
+        cv.notify_all();
+    });
+    ASSERT_TRUE(sess.start());
+
+    auto waitNextGen = [&](long long prevGen) {
+        std::unique_lock<std::mutex> lk(m);
+        cv.wait_for(lk, std::chrono::seconds(5), [&] { return seenGen > prevGen; });
+        return latest;
+    };
+
+    // 1) 扫满整块 40x40mm 平板
+    std::vector<float> fullPts, leftPts, rightPts;
+    for (int iy = -80; iy <= 80; ++iy) {
+        for (int ix = -80; ix <= 80; ++ix) {
+            const float x = ix * 0.25f, y = iy * 0.25f, z = 300.3f;
+            fullPts.push_back(x); fullPts.push_back(y); fullPts.push_back(z);
+            if (x < 0.0f) { leftPts.push_back(x); leftPts.push_back(y); leftPts.push_back(z); }
+            else          { rightPts.push_back(x); rightPts.push_back(y); rightPts.push_back(z); }
+        }
+    }
+    const double R[9] = {1, 0, 0, 0, 1, 0, 0, 0, 1};
+    const double T[3] = {0, 0, 0};
+
+    long long g0 = seenGen;
+    sess.pushFrame(1, fullPts.data(), static_cast<int>(fullPts.size() / 3), R, T);
+    auto uFull = waitNextGen(g0);
+    ASSERT_TRUE(uFull != nullptr);
+    EXPECT_GE(uFull->nt, 3000) << "初始应满面 ~3362";
+
+    // 2) 模拟暂停删除左半边 → M 键续采删除定案
+    const size_t erased = sess.eraseRegions(leftPts.data(), leftPts.size() / 3, 0.75f);
+    EXPECT_GT(erased, 500u);
+    const long long ntAfterErase = sess.lastTriangles();
+    EXPECT_LT(ntAfterErase, 2000) << "删左半边后三角面应掉到约一半";
+
+    // 3) 续采只扫右半边：左半边旧三角面不得突然蹦回来
+    g0 = seenGen;
+    sess.pushFrame(2, rightPts.data(), static_cast<int>(rightPts.size() / 3), R, T);
+    auto uRight = waitNextGen(g0);
+    ASSERT_TRUE(uRight != nullptr);
+    EXPECT_LT(uRight->nt, 2000) << "续采右半边后左半边旧面蹦回来了！nt=" << uRight->nt;
+
+    // 4) 重扫左半边：被清空的区域应重新长出三角面
+    g0 = seenGen;
+    sess.pushFrame(3, leftPts.data(), static_cast<int>(leftPts.size() / 3), R, T);
+    auto uRescan = waitNextGen(g0);
+    ASSERT_TRUE(uRescan != nullptr);
+    EXPECT_GE(uRescan->nt, 3000) << "重扫左半边未能重新长出三角面！nt=" << uRescan->nt;
+
+    sess.stop();
+}

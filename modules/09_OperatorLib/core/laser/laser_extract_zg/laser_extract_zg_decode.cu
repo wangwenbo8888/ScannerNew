@@ -46,6 +46,21 @@ namespace {
 
 constexpr int kBlock = 256;
 constexpr int kMaxLineHeads = 100000;   // 与处理器 GetLineHeads 相同
+constexpr int kMaxRowBound = 4096;      // zgRow 为 12-bit (0..4095)，行桶上限 4096+1
+
+/// 261212 D3 重连预取的紧凑线几何（每线 48B 连续排布，消除单线程对 65536 点大表的随机跳跃读）
+struct ZgLineGeo {
+    int headY;
+    int tailY;
+    int len;
+    int _pad;
+    double headX;
+    double tailX;
+    float dxi;   // float(tailX - double(float(subX[pA])))
+    float dyi;   // float(tailY) - float(row(pA))
+    float dxj;   // float(subX[pB]) - float(subX[hi])
+    float dyj;   // float(row(pB)) - float(row(hi))
+};
 
 static_assert(sizeof(ZgPointRec) == 8 && sizeof(uint2) == 8,
               "ZgPointRec vs uint2 layout mismatch");
@@ -180,110 +195,162 @@ __global__ void zgDecodeOrder(const uint2* __restrict__ pts,
     }
 }
 
-// 首个线头行 >= r 的线下标（线已按线头行升序；二分）
-__device__ __forceinline__ int zgLowerBound(const uint2* __restrict__ pts,
-                                            const ZgHeadRec* __restrict__ line, int n,
-                                            int r) {
+// ————————————————————————————————————————————————————————————————————————
+// D2b 预取紧凑线几何 + 并行建行桶 rowBound[0..h]（精确等于 zgLowerBound(r)）
+// ————————————————————————————————————————————————————————————————————————
+__global__ void zgPrepLineGeo(const uint2* __restrict__ pts,
+                              const double* __restrict__ subX,
+                              const ZgHeadRec* __restrict__ line,
+                              const int* __restrict__ nLines,
+                              ZgLineGeo* __restrict__ geo) {
+    const int k = int(blockIdx.x * blockDim.x + threadIdx.x);
+    const int n = *nLines;
+    if (k >= n) return;
+    const ZgHeadRec r = line[k];
+    ZgLineGeo g;
+    const int hy = zgRow(pts[r.hi]);
+    const int ty = zgRow(pts[r.tail]);
+    const double hx = subX[r.hi];
+    const double tx = subX[r.tail];
+    g.headY = hy;
+    g.tailY = ty;
+    g.len = r.len;
+    g._pad = 0;
+    g.headX = hx;
+    g.tailX = tx;
+    // 与原 D3 逐字一致的 f32/f64 混序方向向量预计算
+    g.dxi = float(tx - double(float(subX[r.pA])));
+    g.dyi = float(ty) - float(zgRow(pts[r.pA]));
+    g.dxj = float(subX[r.pB]) - float(hx);
+    g.dyj = float(zgRow(pts[r.pB])) - float(hy);
+    geo[k] = g;
+}
+
+__global__ void zgBuildRowBounds(const ZgLineGeo* __restrict__ geo,
+                                 const int* __restrict__ nLines,
+                                 int h, int* __restrict__ rowBound) {
+    const int r = int(blockIdx.x * blockDim.x + threadIdx.x);
+    if (r > h || r > kMaxRowBound) return;
+    const int n = *nLines;
     int lo = 0, hi = n;
     while (lo < hi) {
         const int mid = (lo + hi) >> 1;
-        if (zgRow(pts[line[mid].hi]) < r) lo = mid + 1;
+        if (geo[mid].headY < r) lo = mid + 1;
         else hi = mid;
     }
-    return lo;
+    rowBound[r] = lo;
 }
 
 // ————————————————————————————————————————————————————————————————————————
-// D3 重连＋定位（单线程）——逐式照 DecodeChainsRaw
+// D3 重连＋定位（1 个 Warp = 32 线程协作）——外层 i=0..n-1 严格保序，内层
+// 候选区间 [rowBound[tailY+1], rowBound[end+1]) 32 线程并行筛选 + Warp 规约
+// 取 (min d, min j)，结果与处理器 DecodeChainsRaw 100% 逐位一致。
 // ————————————————————————————————————————————————————————————————————————
-__global__ void zgDecodeReconnect(const uint2* __restrict__ pts,
-                                  const double* __restrict__ subX,
-                                  const ZgHeadRec* __restrict__ line,
+__global__ void zgDecodeReconnect(const ZgLineGeo* __restrict__ geo,
+                                  const int* __restrict__ rowBound,
                                   const int* __restrict__ nLines,
                                   const int* __restrict__ stats, ZgDecodeParams prm,
                                   ZgDecodeScratch s, ZgDecodeHdr* __restrict__ hdr) {
+    const int lane = int(threadIdx.x);
     const int n = *nLines;
-    for (int k = 0; k < n; ++k) {
+    for (int k = lane; k < n; k += 32) {
         s.next[k] = -1;
         s.taken[k] = 0;
         s.prev[k] = -1;
     }
-    // —— 断线重连：线按序号升序；被接走的线仍照常充当接线者 ——
+    __syncwarp();
+
+    const int hLim = prm.h < kMaxRowBound ? prm.h : kMaxRowBound;
+    const int endCap = prm.h - prm.reconnectWindow - 1;
+    // —— 断线重连：外层按 i 升序严格串行；被接走的线仍照常充当接线者 ——
     for (int i = 0; i < n; ++i) {
-        if (line[i].len <= prm.minChainPoints) continue;   // 接线者须 > minChainPoints 点
-        const int tailY = zgRow(pts[line[i].tail]);
-        const double tailX = subX[line[i].tail];
-        const int endCap = prm.h - prm.reconnectWindow - 1;
+        const int lenI = geo[i].len;
+        if (lenI <= prm.minChainPoints) continue;   // 接线者须 > minChainPoints 点
+        const int tailY = geo[i].tailY;
         const int end = (tailY + prm.reconnectWindow) < endCap ? (tailY + prm.reconnectWindow)
                                                                 : endCap;
-        int bestD = 0, bestJ = -1;
-        for (int r = end; r > tailY; --r) {
-            const int d = r - tailY;
+        if (end <= tailY) continue;
+        int rLo = tailY + 1;
+        if (rLo < 0) rLo = 0;
+        if (rLo > hLim) rLo = hLim;
+        int rHi = end + 1;
+        if (rHi < 0) rHi = 0;
+        if (rHi > hLim) rHi = hLim;
+        const int kLo = rowBound[rLo];
+        const int kHi = rowBound[rHi];
+        if (kLo >= kHi) continue;
+
+        const double tailX = geo[i].tailX;
+        const float dxi = geo[i].dxi;
+        const float dyi = geo[i].dyi;
+        const float ni = sqrtf(__fadd_rn(__fmul_rn(dyi, dyi), __fmul_rn(dxi, dxi)));
+
+        unsigned long long bestCand = ~0ull;   // (d << 32) | j；越小越优
+        for (int j = kLo + lane; j < kHi; j += 32) {
+            if (s.taken[j]) continue;
+            const ZgLineGeo gj = geo[j];
+            if (gj.len <= prm.minChainPoints) continue;
+            const int d = gj.headY - tailY;
             const int dIdx = d < 1 ? 1 : (d > 6 ? 6 : d);
             const int thr = prm.gapLadder[dIdx - 1];
-            // 处理器的桶 bucket[r]＝线头行为 r 的线（升序）——这里即下标区间
-            // [lb(r), lb(r+1))
-            const int kLo = zgLowerBound(pts, line, n, r);
-            const int kHi = zgLowerBound(pts, line, n, r + 1);
-            for (int k = kLo; k < kHi; ++k) {
-                const int j = k;
-                if (s.taken[j]) continue;                  // 处理器：桶里该格已置 −1
-                if (line[j].len <= prm.minChainPoints) continue;   // 候选须 > minChainPoints 点
-                const double dxh = tailX - subX[line[j].hi];
-                const int gap = int(__dadd_rn(fabs(dxh), 0.5));
-                if (gap >= thr) continue;
-                if (gap > 4 || d > 4) {
-                    // 方向余弦：i 的尾十点对 j 的头十点（f32/f64 混序照搬处理器）
-                    const float dxi = float(tailX - double(float(subX[line[i].pA])));
-                    const float dyi = float(tailY) - float(zgRow(pts[line[i].pA]));
-                    const float dxj = float(subX[line[j].pB]) - float(subX[line[j].hi]);
-                    const float dyj = float(zgRow(pts[line[j].pB])) - float(zgRow(pts[line[j].hi]));
-                    const float ni = sqrtf(__fadd_rn(__fmul_rn(dyi, dyi), __fmul_rn(dxi, dxi)));
-                    const float nj = sqrtf(__fadd_rn(__fmul_rn(dyj, dyj), __fmul_rn(dxj, dxj)));
-                    const float cosv = __fdiv_rn(
-                        __fadd_rn(__fmul_rn(dyj, dyi), __fmul_rn(dxj, dxi)),
-                        __fmul_rn(nj, ni));
-                    if (!(double(cosv) > prm.cosGate)) continue;
-                }
-                // 取行距最近者；平局取序号小者
-                if (bestJ < 0 || d < bestD || (d == bestD && j < bestJ)) {
-                    bestD = d;
-                    bestJ = j;
-                }
+            const double dxh = tailX - gj.headX;
+            const int gap = int(__dadd_rn(fabs(dxh), 0.5));
+            if (gap >= thr) continue;
+            if (gap > 4 || d > 4) {
+                const float dxj = gj.dxj;
+                const float dyj = gj.dyj;
+                const float nj = sqrtf(__fadd_rn(__fmul_rn(dyj, dyj), __fmul_rn(dxj, dxj)));
+                const float cosv = __fdiv_rn(
+                    __fadd_rn(__fmul_rn(dyj, dyi), __fmul_rn(dxj, dxi)),
+                    __fmul_rn(nj, ni));
+                if (!(double(cosv) > prm.cosGate)) continue;
             }
+            const unsigned long long cand =
+                (static_cast<unsigned long long>(static_cast<unsigned>(d)) << 32)
+                | static_cast<unsigned long long>(static_cast<unsigned>(j));
+            if (cand < bestCand) bestCand = cand;
         }
-        if (bestJ >= 0) {
+        // Warp 内 5 步规约取最小 (d, j)
+        for (int off = 16; off > 0; off >>= 1) {
+            const unsigned long long other = __shfl_down_sync(0xFFFFFFFFu, bestCand, off);
+            if (other < bestCand) bestCand = other;
+        }
+        if (lane == 0 && bestCand != ~0ull) {
+            const int bestJ = int(bestCand & 0xFFFFFFFFull);
             s.next[i] = bestJ;
             s.taken[bestJ] = 1;
             s.prev[bestJ] = i;
         }
+        __syncwarp();
     }
-    // —— 拼接定位：存活线沿 next 链吸收 ——
-    int acc = 0, lineCount = 0;
-    for (int i = 0; i < n; ++i) {
-        if (s.taken[i]) continue;
-        s.finalOff[i] = acc;
-        int chain = 0;
-        for (int j = i; j >= 0; j = s.next[j]) chain += line[j].len;
-        acc += chain;
-        ++lineCount;
-    }
-    // 被接走的线，其接线者序号必更小（候选的线头行大于接线者的尾行）——正向一趟即可
-    for (int j = 0; j < n; ++j) {
-        if (!s.taken[j]) {
-            s.root[j] = j;
-            s.startIn[j] = 0;
-        } else {
-            const int p = s.prev[j];
-            s.root[j] = s.root[p];
-            s.startIn[j] = s.startIn[p] + line[p].len;
+
+    if (lane == 0) {
+        // —— 拼接定位：存活线沿 next 链吸收 ——
+        int acc = 0, lineCount = 0;
+        for (int i = 0; i < n; ++i) {
+            if (s.taken[i]) continue;
+            s.finalOff[i] = acc;
+            int chain = 0;
+            for (int j = i; j >= 0; j = s.next[j]) chain += geo[j].len;
+            acc += chain;
+            ++lineCount;
         }
+        for (int j = 0; j < n; ++j) {
+            if (!s.taken[j]) {
+                s.root[j] = j;
+                s.startIn[j] = 0;
+            } else {
+                const int p = s.prev[j];
+                s.root[j] = s.root[p];
+                s.startIn[j] = s.startIn[p] + geo[p].len;
+            }
+        }
+        hdr->total = acc;
+        hdr->lineCount = lineCount;
+        hdr->n = acc < prm.outCap ? acc : prm.outCap;
+        hdr->truncated = acc > prm.outCap ? 1 : 0;
+        for (int k = 0; k < 6; ++k) hdr->drops[k] = stats[1 + k];
     }
-    hdr->total = acc;
-    hdr->lineCount = lineCount;
-    hdr->n = acc < prm.outCap ? acc : prm.outCap;
-    hdr->truncated = acc > prm.outCap ? 1 : 0;
-    for (int k = 0; k < 6; ++k) hdr->drops[k] = stats[1 + k];
 }
 
 // ————————————————————————————————————————————————————————————————————————
@@ -377,7 +444,9 @@ size_t ZgDecodeScratchBytes(int headCap, int ptsCap) {
          + size_t(8) * up256(size_t(headCap) * sizeof(int))      // nLines/next/taken/prev/root/start/finalOff/lineOfSlot
          + up256(sizeof(unsigned))                               // overlap
          + size_t(2) * up256(size_t(ptsCap) * sizeof(int))       // slotOfPoint / indeg（每点一条）
-         + up256(size_t(ptsCap) * sizeof(unsigned long long));   // pos（每点一条）
+         + up256(size_t(ptsCap) * sizeof(unsigned long long))    // pos（每点一条）
+         + up256(size_t(headCap) * sizeof(ZgLineGeo))            // 261212 D3 紧凑线几何
+         + up256(size_t(kMaxRowBound + 1) * sizeof(int));        // 261212 D3 行桶 rowBound[0..4096]
 }
 
 ZgDecodeScratch ZgDecodeCarve(void* scratch, int headCap, int ptsCap) {
@@ -426,8 +495,18 @@ bool ZgLaunchDecode(cudaStream_t stream, const uint2* d_pts, const double* d_sub
         || d_hdr == nullptr)
         return false;
     const ZgDecodeScratch s = ZgDecodeCarve(scratch, headCap, ptsCap);
+    // 尾部追加的 D3 加速段（无需改头结构体 ZgDecodeScratch）
+    unsigned char* const tailPtr =
+        reinterpret_cast<unsigned char*>(s.pos)
+        + up256(size_t(ptsCap < 1 ? 1 : ptsCap) * sizeof(unsigned long long));
+    ZgLineGeo* const d_geo = reinterpret_cast<ZgLineGeo*>(tailPtr);
+    int* const d_rowBound = reinterpret_cast<int*>(
+        tailPtr + up256(size_t(headCap < 1 ? 1 : headCap) * sizeof(ZgLineGeo)));
+
     const int headBlocks = (headCap + kBlock - 1) / kBlock;
     const int ptsBlocks = (ptsCap + kBlock - 1) / kBlock;
+    const int hLim = prm.h < kMaxRowBound ? prm.h : kMaxRowBound;
+    const int rowBlocks = (hLim + 1 + kBlock - 1) / kBlock;
     zgDecodeMeasure<<<ptsBlocks, kBlock, 0, stream>>>(d_pts, d_headIdx, d_stats,
                                                       prm.walkGuard, headCap, ptsCap, prm.epoch,
                                                       s.headRec, s.nLines, s.lineOfSlot,
@@ -436,8 +515,10 @@ bool ZgLaunchDecode(cudaStream_t stream, const uint2* d_pts, const double* d_sub
                                                     prm.minChainPoints, prm.epoch, s.lineRec,
                                                     s.nLines, s.lineOfSlot, s.slotOfPoint,
                                                     s.indeg, s.pos, s.overlap);
-    zgDecodeReconnect<<<1, 1, 0, stream>>>(d_pts, d_subX, s.lineRec, s.nLines, d_stats, prm,
-                                           s, d_hdr);
+    zgPrepLineGeo<<<headBlocks, kBlock, 0, stream>>>(d_pts, d_subX, s.lineRec, s.nLines, d_geo);
+    zgBuildRowBounds<<<rowBlocks, kBlock, 0, stream>>>(d_geo, s.nLines, hLim, d_rowBound);
+    zgDecodeReconnect<<<1, 32, 0, stream>>>(d_geo, d_rowBound, s.nLines, d_stats, prm,
+                                            s, d_hdr);
     zgDecodeWriteScatter<<<ptsBlocks, kBlock, 0, stream>>>(d_pts, d_subX, s.lineRec, s.nLines,
                                                            d_stats, s, d_hdr, prm.epoch, s.pos,
                                                            d_out);

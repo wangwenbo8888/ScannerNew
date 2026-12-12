@@ -462,8 +462,24 @@ int FcHarnessCompat::submitLaserFront(LaserOps& L, scr::CycleProductsCompat& p,
         if (useZg) {
             auto& zL = (fineTube && L.zgFineL_) ? L.zgFineL_ : L.zgL_;
             auto& zR = (fineTube && L.zgFineR_) ? L.zgFineR_ : L.zgR_;
-            p.stegerL = zL->ExecuteDeferred(gL, *p.sepL.d_laserMask, ls);
-            p.stegerR = zR->ExecuteDeferred(gR, *p.sepR.d_laserMask, ls);
+            // 261212 ZG 左右目双流并行：左目走 ls，右目走独立非阻塞流 zgStreamR_，
+            // 事件前后汇合，下游去畸变/插值仍在 ls 上严格等两目完成（结果逐位不变）
+            if (!L.evZgFork_) {
+                cudaEventCreateWithFlags(&L.evZgFork_, cudaEventDisableTiming);
+                cudaEventCreateWithFlags(&L.evZgJoin_, cudaEventDisableTiming);
+            }
+            cudaStream_t rawRs = cv::cuda::StreamAccessor::getStream(L.zgStreamR_);
+            if (L.evZgFork_ && L.evZgJoin_) {
+                cudaEventRecord(L.evZgFork_, rawLs);
+                cudaStreamWaitEvent(rawRs, L.evZgFork_, 0);
+                p.stegerL = zL->ExecuteDeferred(gL, *p.sepL.d_laserMask, ls);
+                p.stegerR = zR->ExecuteDeferred(gR, *p.sepR.d_laserMask, L.zgStreamR_);
+                cudaEventRecord(L.evZgJoin_, rawRs);
+                cudaStreamWaitEvent(rawLs, L.evZgJoin_, 0);
+            } else {
+                p.stegerL = zL->ExecuteDeferred(gL, *p.sepL.d_laserMask, ls);
+                p.stegerR = zR->ExecuteDeferred(gR, *p.sepR.d_laserMask, ls);
+            }
             deferred = true;
             zgDeferred = true;
             L.lastDeferredKind_ = (fineTube && L.zgFineL_) ? 2 : 1;
@@ -623,6 +639,7 @@ void FcHarnessCompat::finishLaserFront(LaserOps& L, scr::CycleProductsCompat& p,
                                         bool record, int kind) {
     (void)record;
     if (kind == 0) return;
+    try {
     if (L.evTimingOk_ && L.evExt0_ && L.evExt1_ && L.evUnd1_ && L.evInt1_) {
         float ms1 = -1.f, ms2 = -1.f, ms3 = -1.f;
         if (cudaEventElapsedTime(&ms1, L.evExt0_, L.evExt1_) == cudaSuccess)
@@ -666,6 +683,11 @@ void FcHarnessCompat::finishLaserFront(LaserOps& L, scr::CycleProductsCompat& p,
             fail("epipolar_interp_dual", p,
                  p.interpL.message + " | " + p.interpR.message);
         }
+    }
+    } catch (const std::exception& e) {
+        fail("steger_fast", p, std::string("finishLaserFront 异常: ") + e.what());
+    } catch (...) {
+        fail("steger_fast", p, "finishLaserFront 未知异常");
     }
 }
 
@@ -734,12 +756,28 @@ bool fcStrictInlierOk(const std::vector<calib::EllipseFitCPUResult>& es, int idx
 
 void FcHarnessCompat::runMarkerChainCore(scr::CycleProductsCompat& p,
                                            std::unique_ptr<MarkerOps>& ops) {
+    auto keepRoi = [&](const auto& c) -> bool {
+        if (!cclRoiPreFilter_) return true;
+        const int w = c.boundingBoxWidth;
+        const int h = c.boundingBoxHeight;
+        if (w < cclRoiMinExtent_ || h < cclRoiMinExtent_) return false;
+        if (w > cclRoiMaxExtent_ || h > cclRoiMaxExtent_) return false;
+        const int mx = (w > h) ? w : h;
+        const int mn = (w < h) ? w : h;
+        if (mn <= 0 || static_cast<double>(mx) > cclRoiMaxAspect_ * static_cast<double>(mn))
+            return false;
+        return true;
+    };
     std::vector<cv::Rect> roisL, roisR;
+    roisL.reserve(p.cclL.components.size());
+    roisR.reserve(p.cclR.components.size());
     for (const auto& c : p.cclL.components) {
+        if (!keepRoi(c)) continue;
         roisL.emplace_back(c.boundingBoxX, c.boundingBoxY,
                            c.boundingBoxWidth, c.boundingBoxHeight);
     }
     for (const auto& c : p.cclR.components) {
+        if (!keepRoi(c)) continue;
         roisR.emplace_back(c.boundingBoxX, c.boundingBoxY,
                            c.boundingBoxWidth, c.boundingBoxHeight);
     }
@@ -3365,9 +3403,17 @@ Scanner::Result FiveChainAdapter::startRealtime(
                 harness_->cclMinArea_ = cc.value("minArea", harness_->cclMinArea_);
                 harness_->cclMaxArea_ = cc.value("maxArea", harness_->cclMaxArea_);
                 harness_->cclTopX_    = cc.value("topXCount", harness_->cclTopX_);
+                harness_->cclRoiPreFilter_ = cc.value("roiPreFilter", harness_->cclRoiPreFilter_);
+                harness_->cclRoiMinExtent_ = std::max(1, cc.value("roiMinExtentPx", harness_->cclRoiMinExtent_));
+                harness_->cclRoiMaxExtent_ = std::max(harness_->cclRoiMinExtent_, cc.value("roiMaxExtentPx", harness_->cclRoiMaxExtent_));
+                harness_->cclRoiMaxAspect_ = std::max(1.0, cc.value("roiMaxAspect", harness_->cclRoiMaxAspect_));
                 JMW_LOG_WARN("07-FiveChain",
-                    "[FiveChainAdapter] ccl 门限接线: minArea={} maxArea={} topX={}",
-                    harness_->cclMinArea_, harness_->cclMaxArea_, harness_->cclTopX_);
+                    "[FiveChainAdapter] ccl 门限接线: minArea={} maxArea={} topX={} "
+                    "roiPreFilter={}([{}..{}]px aspect<={:.1f})",
+                    harness_->cclMinArea_, harness_->cclMaxArea_, harness_->cclTopX_,
+                    harness_->cclRoiPreFilter_ ? "开" : "关",
+                    harness_->cclRoiMinExtent_, harness_->cclRoiMaxExtent_,
+                    harness_->cclRoiMaxAspect_);
             } catch (const std::exception& e) {
                 JMW_LOG_WARN("07-FiveChain",
                     "[FiveChainAdapter] ccl 参数解析失败（沿用默认 800）: {}", e.what());
@@ -4717,6 +4763,24 @@ bool FiveChainAdapter::sealPendingDeletions() {
         }
     }
     if (warehouse_) warehouse_->commitEditExclusions();
+#ifdef JMW_BUILD_CUDA
+    // 261212 续采删除定案同步擦除 LiveMesh 内部体素并原地重建干净三角面：
+    // 否则按 M 键继续扫描来第 1 帧时，LiveMesh 会把暂停前删掉的那一整团旧三角面重新推回屏幕
+    if (liveMeshSession_ && !positions.empty()) {
+        std::vector<float> flat;
+        flat.reserve(positions.size() * 3);
+        for (const auto& p : positions) {
+            flat.push_back(p.x);
+            flat.push_back(p.y);
+            flat.push_back(p.z);
+        }
+        const size_t erasedVoxels =
+            liveMeshSession_->eraseRegions(flat.data(), positions.size(), liveDeletedTolMm_);
+        JMW_LOG_WARN("07-FiveChain",
+            "[FiveChainAdapter] LiveMesh 删除定案同步: 擦除体素 {} 个，剩余三角面 {}",
+            erasedVoxels, liveMeshSession_->lastTriangles());
+    }
+#endif
     renderPushIfDue(true);       // 全量：UI 与仓库收口到压缩后的融合云
     JMW_LOG_WARN("07-FiveChain",
         "[FiveChainAdapter] 删除定案（续采）: 已删位置 {} 个 → 融合算子移除 {} 点（融合云 {} → {} 点）"

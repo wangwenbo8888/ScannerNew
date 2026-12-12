@@ -111,6 +111,11 @@ public:
     void pushFrame(int frameIdx, const float* xyzCam, int nPts,
                    const double R[9], const double T[3]);
 
+    /// 261212 续采删除定案同步：从内部 TSDF 体素表擦除落在被删位置容差内的体素，
+    /// 原地重建活三角面并立刻推一次干净更新给渲染侧（防继续扫描时被删旧面整团蹦回，
+    /// 且被删区域清空后重扫能重新长出新面）。返回擦除的体素数。
+    size_t eraseRegions(const float* worldXyz, size_t nPts, float tolMm);
+
     bool isRunning() const;
     bool isGpuActive() const;
     bool isDirectActive() const;

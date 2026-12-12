@@ -1059,6 +1059,31 @@ TEST(LaserEditLedgerTest, DeletedVoxelTakesAllItsRawPoints) {
     EXPECT_FALSE(onCorner.excluded(10.49f, 5.49f, 61.49f, R, t, 39)) << "离格界远了（z 高两格）：不误伤";
 }
 
+// 261212 双位姿排除：实时位姿未命中但优化位姿挪进已删区的漏网点须拦截，
+// 且续采定案之后的新帧（obsIdx >= maxObs）必须全量放行不误伤
+TEST(LaserEditLedgerTest, FilterDualPoseBlocksOptShiftedIntoDeletedAndPreservesRescan) {
+    const double R[9] = {1, 0, 0, 0, 1, 0, 0, 0, 1};
+    const double tInit[3] = {100.0, 50.0, 300.0};
+    const double tOpt[3]  = {102.0, 50.0, 300.0};  // GBA 修正 +2mm
+    // 被删位置在世界 (112.2, 55.2, 360.2)，1.0mm 格长
+    LaserEditLedger led;
+    led.voxelSizeMm = 1.0;
+    led.add({cv::Point3f(112.2f, 55.2f, 360.2f)}, 40);
+    led.preparePrefilter();
+    // 原料点 q=(10.2, 5.2, 60.2)：实时位姿落在 (110.2, 55.2, 360.2) 不在被删格，
+    // 但优化后位姿挪到 (112.2, 55.2, 360.2) 落进被删区；另放一远点 (30.0, 5.2, 60.2) 应保留
+    const std::vector<float> xyz = {10.2f, 5.2f, 60.2f,  30.0f, 5.2f, 60.2f};
+    std::vector<float> kept;
+    EXPECT_EQ(led.filterDualPose(xyz, R, tInit, R, tOpt, 39, kept), 1u)
+        << "定案前帧：优化位姿挪进已删区的漏网点应被拦截";
+    ASSERT_EQ(kept.size(), 3u);
+    EXPECT_FLOAT_EQ(kept[0], 30.0f);
+
+    kept.clear();
+    EXPECT_EQ(led.filterDualPose(xyz, R, tInit, R, tOpt, 40, kept), 2u)
+        << "定案后续采新帧：不受旧删除影响，全部保留";
+}
+
 // ============================================================================
 // 261211 激光删除账预筛（粗格位图，只做否定）。真机 18:41 趟数据实测（1464 万个原料点）：
 // 只查容差 1.9s，再加整格判定 2.6s，带预筛 1.0s。被删位置只占点云的很小一部分——先用

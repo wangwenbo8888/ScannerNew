@@ -411,9 +411,10 @@ StegerResult ZgLaserExtractor::Execute(const cv::cuda::GpuMat& d_grayImage,
         auto lines = pImpl_->Extract(d_grayImage, d_mask, useMask, stream, zp, drops);
         const auto zgT1 = std::chrono::steady_clock::now();
         if (lines) {
-            bool maskEmpty = false;
-            if (lines->empty() && useMask && !d_mask.empty())
-                maskEmpty = cv::cuda::countNonZero(d_mask) == 0;
+            // 261212 同 FinishDeferred 根治：避免无流 cv::cuda::countNonZero 冲撞 CUDA Graph 捕获
+            const bool maskEmpty =
+                (lines->empty() && useMask && !d_mask.empty()
+                 && drops.dominance == 0 && drops.plateau == 0 && drops.shoulder == 0);
             StegerResult r = finishLines(*lines, drops, maskEmpty);
             if (zgTrace_) {
                 const auto zgT2 = std::chrono::steady_clock::now();

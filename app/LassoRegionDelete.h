@@ -47,6 +47,19 @@ inline void registerBatch(std::vector<HiddenBatch>& batches, uint64_t actionSeq,
     batches.push_back(std::move(b));
 }
 
+/// 261212 登记一批直接给出的世界系位置（如纯三角面编辑期被隐藏的实时三角面顶点），
+/// 与同一次圈选的 actionSeq 绑定：Ctrl+Z 撤销时随 pruneBatches 一并作废恢复。
+inline void registerPositionBatch(std::vector<HiddenBatch>& batches, uint64_t actionSeq,
+                                  std::vector<float> xyz) {
+    const size_t validFloats = (xyz.size() / 3) * 3;
+    if (validFloats == 0) return;
+    xyz.resize(validFloats);
+    HiddenBatch b;
+    b.actionSeq = actionSeq;
+    b.positions = std::move(xyz);
+    batches.push_back(std::move(b));
+}
+
 /// 撤销收敛：只保留动作号仍在撤销账本里的批次（aliveActions＝视图当前全部删除动作号）。
 /// 返回被作废的批次数
 inline size_t pruneBatches(std::vector<HiddenBatch>& batches,

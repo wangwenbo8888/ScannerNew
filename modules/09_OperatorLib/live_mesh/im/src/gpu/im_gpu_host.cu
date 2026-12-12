@@ -167,18 +167,46 @@ struct GpuMesh {
     int frameCount = 0;  // +0x150 semantics
     int quiet = 0;       // suppress per-frame diagnostics (fuzz sessions)
 
-    int Initialize(float grid_, int vtxCap_ = 10000000) {
+    int Initialize(float grid_, int vtxCap_ = 30000000) {
         grid = grid_;
         const int cardCap = 250000;   // 单帧卡片上限（> kMaxCellsPerFrame=200k；省 1.5GB 显存）
-        const int vtxCap = (vtxCap_ > 0) ? vtxCap_ : 10000000;  // 261212: 2M -> 10M
-        const int triCap = 12000000;  // 12M 活三角面槽位（配合紧凑回收永不泄漏）
-        const int bucketsMain = 1000000;  // 1M 桶 × 20 顶点槽 = 20M 顶点表 / 10M 占用块表
-        int rc = AllocAll(dev, cardCap, vtxCap, triCap, bucketsMain);
+        struct Tier { int vtx; int tri; int buckets; };
+        const Tier tiers[] = {
+            {(vtxCap_ > 0) ? vtxCap_ : 30000000, 30000000, 2000000},  // 261212: 30M 顶点 / 30M 三角 / 2M 桶（~3.0GB）
+            {15000000, 18000000, 1500000},                            // 显存紧张自动降级档①（~1.9GB）
+            {10000000, 12000000, 1000000},                            // 显存紧张自动降级档②（~1.5GB）
+        };
+        int rc = -1;
+        for (const Tier& t : tiers) {
+            rc = AllocAll(dev, cardCap, t.vtx, t.tri, t.buckets);
+            if (rc == 0) {
+                std::fprintf(stderr,
+                    "[LiveMesh][GPU] Initialize ok: vtxCap=%dM triCap=%dM buckets=%dM\n",
+                    t.vtx / 1000000, t.tri / 1000000, t.buckets / 1000000);
+                break;
+            }
+            FreeAll(dev);
+            (void)cudaGetLastError();
+        }
         if (rc) return rc;
         // one-time he reset (per-frame staging does NOT reset he; the
         // occupancy store accumulates across frames)
         ResetTriHashEntryKernel<<<128, 64>>>(dev.he);
         CUDART(cudaDeviceSynchronize());
+        return 0;
+    }
+
+    /// 原地清空持久化哈希与游标（0 次 cudaMalloc/cudaFree，供续采删除定案快速重建）
+    int ResetStateInPlace() {
+        if (!dev.he || !dev.veCnt) return -1;
+        CUDART(cudaMemset(dev.veCnt, 0, (size_t)dev.veBuckets * 4));
+        CUDART(cudaMemset(dev.teCnt, 0, (size_t)100000 * 4));
+        CUDART(cudaMemset(dev.kbOvfCnt, 0, 4));
+        CUDART(cudaMemset(dev.vtxCursor, 0, 4));
+        CUDART(cudaMemset(dev.triSlotCursor, 0, 4));
+        ResetTriHashEntryKernel<<<128, 64>>>(dev.he);
+        CUDART(cudaDeviceSynchronize());
+        frameCount = 0;
         return 0;
     }
 

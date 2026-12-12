@@ -2566,7 +2566,9 @@ void OSGWidget::deletePointsInPolyline() {
     const uint64_t actId = (!m_deleteHistory.empty() && m_deleteHistory.back().actionId == m_deleteActionSeq)
                                ? m_deleteActionSeq
                                : ++m_deleteActionSeq;
-    const size_t hiddenLiveTris = hideLiveMeshTrisInLasso(poly, actId);
+    std::vector<float> hiddenMeshVerts;
+    const size_t hiddenLiveTris = hideLiveMeshTrisInLasso(
+        poly, actId, m_lassoMeshPosSink ? &hiddenMeshVerts : nullptr);
     // 补删通知：深度过滤后仍在圈内的全量点下标（含上了屏的——它们在视图撤销历史里，
     // 并入同批不影响语义，撤销时一并恢复）
     if ((!regionAll.empty() && m_lassoRegionSink) || hiddenLiveTris > 0) {
@@ -2585,6 +2587,8 @@ void OSGWidget::deletePointsInPolyline() {
         }
         if (!regionKept.empty() && m_lassoRegionSink)
             m_lassoRegionSink(actId, regionKept);
+        if (!hiddenMeshVerts.empty() && m_lassoMeshPosSink)
+            m_lassoMeshPosSink(actId, std::move(hiddenMeshVerts));
         JMW_LOG_WARN("03-OSGWidget",
                      "[deletePointsInPolyline] 圈内全量点 {} 个→补删 {} 个｜实时三角面隐藏 {} 个，动作号 {}",
                      regionAll.size(), regionKept.size(), hiddenLiveTris, actId);
@@ -4389,7 +4393,8 @@ void OSGWidget::rebuildLiveEditIndices()
     m_lastMeshTriangles = aliveCnt;
 }
 
-size_t OSGWidget::hideLiveMeshTrisInLasso(const osg::Vec2Array* poly, uint64_t actionId)
+size_t OSGWidget::hideLiveMeshTrisInLasso(const osg::Vec2Array* poly, uint64_t actionId,
+                                          std::vector<float>* hiddenVertsOut)
 {
     if (!poly || poly->size() < 3) return 0;
     if (!(m_lassoTargets & LassoClouds)) return 0;
@@ -4476,6 +4481,25 @@ size_t OSGWidget::hideLiveMeshTrisInLasso(const osg::Vec2Array* poly, uint64_t a
     const size_t nt = m_liveEditTris.size() / 3;
     std::vector<uint32_t> newlyHidden;
     newlyHidden.reserve(1024);
+    // 261212 按 0.25mm 格键去重收集被藏三角面顶点（原顶点汤每顶点被 ~6 三角面共享），
+    // 同步交给删除账本，杜绝「三角面藏了但关联点没删→全局优化重放又蹦出」
+    std::unordered_set<uint64_t> seenVtxKeys;
+    if (hiddenVertsOut) {
+        hiddenVertsOut->clear();
+        seenVtxKeys.reserve(4096);
+    }
+    auto emitHiddenVtx = [&](float x, float y, float z) {
+        if (!hiddenVertsOut) return;
+        const auto qx = static_cast<uint64_t>(static_cast<int64_t>(std::floor(x * 4.0f)) & 0x1FFFFF);
+        const auto qy = static_cast<uint64_t>(static_cast<int64_t>(std::floor(y * 4.0f)) & 0x1FFFFF);
+        const auto qz = static_cast<uint64_t>(static_cast<int64_t>(std::floor(z * 4.0f)) & 0x1FFFFF);
+        const uint64_t key = (qx << 42) | (qy << 21) | qz;
+        if (seenVtxKeys.insert(key).second) {
+            hiddenVertsOut->push_back(x);
+            hiddenVertsOut->push_back(y);
+            hiddenVertsOut->push_back(z);
+        }
+    };
     for (size_t t = 0; t < nt; ++t) {
         if (!m_liveEditTriAlive[t]) continue;
         const uint32_t i0 = m_liveEditTris[3 * t + 0];
@@ -4491,6 +4515,9 @@ size_t OSGWidget::hideLiveMeshTrisInLasso(const osg::Vec2Array* poly, uint64_t a
         if (ptInside(cx, cy, cz) || ptInside(x0, y0, z0) || ptInside(x1, y1, z1) || ptInside(x2, y2, z2)) {
             m_liveEditTriAlive[t] = 0;
             newlyHidden.push_back(static_cast<uint32_t>(t));
+            emitHiddenVtx(x0, y0, z0);
+            emitHiddenVtx(x1, y1, z1);
+            emitHiddenVtx(x2, y2, z2);
         }
     }
     if (newlyHidden.empty()) return 0;

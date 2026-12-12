@@ -220,8 +220,13 @@ public:
     /// 所指数组里的下标（已按深度模式过滤）
     using LassoRegionSink =
         std::function<void(uint64_t actionSeq, const std::vector<uint32_t>& cloudIndices)>;
+    /// 261212 实时三角面圈删顶点通知：把被藏三角面的顶点世界位置随同一 actionSeq 并入删除账本，
+    /// 避免“屏幕上三角面藏掉了、底层关联点未进删除账、全局优化重放后边缘/浮片复活”
+    using LassoMeshPosSink =
+        std::function<void(uint64_t actionSeq, std::vector<float>&& worldXyz)>;
     void setLassoFullCloudProvider(LassoFullCloudProvider p) { m_lassoFullCloudProvider = std::move(p); }
     void setLassoRegionSink(LassoRegionSink s) { m_lassoRegionSink = std::move(s); }
+    void setLassoMeshPosSink(LassoMeshPosSink s) { m_lassoMeshPosSink = std::move(s); }
     /// 撤销账本里仍在的全部删除动作号（升序去重）——app 据此作废已撤销的隐藏点批次
     std::vector<uint64_t> aliveDeleteActions() const;
 
@@ -371,6 +376,7 @@ private:
     int m_lassoTargets = LassoMarkers | LassoClouds;   // 对象类型过滤（setLassoTargets）
     LassoFullCloudProvider m_lassoFullCloudProvider;    // 261206 圈选按区域补删：全量点提供者（可空＝不补删）
     LassoRegionSink m_lassoRegionSink;                  // 261206 圈选按区域补删：通知出口（可空）
+    LassoMeshPosSink m_lassoMeshPosSink;                // 261212 隐藏实时三角面顶点同步入删除账（可空）
     bool m_lassoFirstLayer = false;                    // 深度模式（栏2：只取表面）
     double m_lassoFirstLayerTolMm = 1.0;               // 表面层厚度（mm——2026-09-05 裁定：统一 1mm；SelectionService 同款默认）
     osg::ref_ptr<osg::Camera> m_lassoCamera;
@@ -634,7 +640,8 @@ private:
         std::vector<uint32_t> triIndices;
     };
     std::vector<LiveTriUndoEntry> m_liveTriUndo;
-    size_t hideLiveMeshTrisInLasso(const osg::Vec2Array* poly, uint64_t actionId);
+    size_t hideLiveMeshTrisInLasso(const osg::Vec2Array* poly, uint64_t actionId,
+                                   std::vector<float>* hiddenVertsOut = nullptr);
     void rebuildLiveEditIndices();
     void clearLiveEditState();
     size_t m_lastMeshTriangles = 0;                 // 261017 最近导入网格三角面数（树计数用）

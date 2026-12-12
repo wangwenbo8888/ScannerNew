@@ -480,6 +480,9 @@ public:
         cv::Matx34d undistSnapP1_{}, undistSnapP2_{};
         // 261212 1b GPU 细分耗时事件（零额外同步：仅在 evD_ 排水后查询 elapsed，析构释放）
         cudaEvent_t evExt0_ = nullptr, evExt1_ = nullptr, evUnd1_ = nullptr, evInt1_ = nullptr;
+        // 261212 ZG 双目并行辅助流与事件（左目走 ls，右目走 zgStreamR_，事件前后汇合，结果逐位不变）
+        cv::cuda::Stream zgStreamR_{cudaStreamNonBlocking};
+        cudaEvent_t evZgFork_ = nullptr, evZgJoin_ = nullptr;
         bool evTimingOk_ = false;
         long long lastGpuExtUs_ = -1, lastGpuUndUs_ = -1, lastGpuIntUs_ = -1;
         ~LaserOps() {
@@ -487,6 +490,8 @@ public:
             if (evExt1_) cudaEventDestroy(evExt1_);
             if (evUnd1_) cudaEventDestroy(evUnd1_);
             if (evInt1_) cudaEventDestroy(evInt1_);
+            if (evZgFork_) cudaEventDestroy(evZgFork_);
+            if (evZgJoin_) cudaEventDestroy(evZgJoin_);
         }
     };
     LaserOps laserOps_;
@@ -615,6 +620,12 @@ public:
     std::unique_ptr<calib::FrameFuseCPU> fuseOp_;
     // CCL 门限（沙盒 config ccl 节默认：800/30000/0——runMarkerChainRuns 消费）
     int cclMinArea_ = 800, cclMaxArea_ = 30000, cclTopX_ = 0;
+    // 261212 假 ROI 宽松预筛（config ccl.roiPreFilter，默认关＝零回归）：
+    // 进 Zernike/RANSAC 椭圆拟合前跳过明显非圆大反光斑或细长激光残条
+    bool cclRoiPreFilter_ = false;
+    int cclRoiMinExtent_ = 8;
+    int cclRoiMaxExtent_ = 100;
+    double cclRoiMaxAspect_ = 3.5;
 
     // —— 261027 真机诊断：标志点链/配准逐级计数（stopRealtime 汇总日志）——
     std::atomic<long> diagCclFail_{0};      // CCL 失败/无组件帧

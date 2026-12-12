@@ -1223,9 +1223,11 @@ Scanner::Result GlobalOptimObject::runLocked(FrameObsAccumulator& obsAcc,
                 if (hasEditExcl) {
                     const size_t before = xyzIn->size() / 3;
                     keptXyz.clear();
-                    const size_t kept = editLedger.filter(*xyzIn, snap.obs[i].R_init,
-                                                          snap.obs[i].t_init,
-                                                          static_cast<uint64_t>(i), keptXyz);
+                    // 261212 双位姿排除（实时位姿 + 优化后位姿兜底，均受定案水位保护）：
+                    // 彻底拦截经 GBA 位姿微调后挪回已删区域的漏网点进入终局点云与 Z6 终局网格
+                    const size_t kept = editLedger.filterDualPose(
+                        *xyzIn, snap.obs[i].R_init, snap.obs[i].t_init,
+                        out_.poses[i].R, tUse, static_cast<uint64_t>(i), keptXyz);
                     if (kept < before) {
                         editDroppedPts += before - kept;
                         ++editDroppedFrames;

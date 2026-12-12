@@ -65,3 +65,18 @@ TEST(LassoRegionDelete, PointCount) {
     EXPECT_EQ(lr::pointCount({}), 0u);
     EXPECT_EQ(lr::pointCount({1.f, 2.f, 3.f, 4.f, 5.f, 6.f}), 2u);
 }
+
+// 261212 直接位置批次（纯三角面编辑期隐藏三角面顶点同步入账，撤销同批作废）
+TEST(LassoRegionDelete, RegisterPositionBatchAndUndoPrune) {
+    std::vector<lr::HiddenBatch> batches;
+    lr::registerPositionBatch(batches, 10u, {});
+    EXPECT_TRUE(batches.empty());
+    lr::registerPositionBatch(batches, 10u, {1.f, 2.f, 3.f, 4.f, 5.f, 6.f, 99.f});  // 尾零头裁齐
+    ASSERT_EQ(batches.size(), 1u);
+    EXPECT_EQ(batches[0].actionSeq, 10u);
+    EXPECT_EQ(batches[0].positions.size(), 6u);
+    const auto u = lr::unionDeletedPositions({}, batches);
+    EXPECT_EQ(u, (std::vector<float>{1.f, 2.f, 3.f, 4.f, 5.f, 6.f}));
+    EXPECT_EQ(lr::pruneBatches(batches, {}), 1u);
+    EXPECT_TRUE(batches.empty());
+}

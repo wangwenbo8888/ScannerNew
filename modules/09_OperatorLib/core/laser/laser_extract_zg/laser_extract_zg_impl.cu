@@ -834,9 +834,12 @@ void ZgLaserExtractor::Impl::Finish(StegerResult& r, bool collectHost) {
     drops.plateau = hdr.drops[3];
     drops.shoulder = hdr.drops[4];
     drops.mask = hdr.drops[5];
-    // 零点帧才查掩膜是否全零（流已同步；非零点帧零成本）——与原路径同判据
+    // 261212 根治真机崩溃：严禁在 FinishDeferred 里调无流 cv::cuda::countNonZero(*lastMask_)！
+    // 原实现走 CUDA legacy 默认流 0 且内部临时 cudaMalloc，遇 1a/fuse CUDA Graph 捕获窗或显存
+    // 紧张直接抛 cv::Exception，导致 1b 线程 std::terminate 崩进程。改用零 GPU 开销的 drops 判据。
     const bool maskEmpty =
-        hdr.n == 0 && lastMask_ != nullptr && cv::cuda::countNonZero(*lastMask_) == 0;
+        (hdr.n == 0 && lastMask_ != nullptr && drops.dominance == 0
+         && drops.plateau == 0 && drops.shoulder == 0);
     StegerResult s = ZgMakeResultShell(hdr.n, hdr.lineCount, hdr.total, decCap_, drops,
                                        maskEmpty);
     if (hdr.n > 0) {

@@ -241,7 +241,7 @@ FiveChainExecutor::FiveChainExecutor(Harness& h, int firstIdx, int totalCycles,
     h_.ensureGrayLanes(graySlots_);
 
     // 【P3】CPU链1 ×mkLanes：idx%lanes 子队列＋邻队窃取；B＝MPSC（closeProducer）
-    mkLanes_ = std::max(1, std::min(8, h.cfg_.fivechain.markerLanes));
+    mkLanes_ = std::max(1, std::min(12, h.cfg_.fivechain.markerLanes));
     for (int i = 1; i < mkLanes_; ++i) chB_.addProducer();
     aQs_.resize(static_cast<size_t>(mkLanes_));
     for (auto& q : aQs_)

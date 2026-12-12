@@ -168,9 +168,139 @@ public:
         return static_cast<int>(out.size());
     }
 
+    /// 261212 续采删除定案同步：擦除距离任一已删位置 <= max(tolMm, grid) 的体素槽位，
+    /// 并原地重建紧凑哈希表（无墓碑退化）；返回被擦除的体素数。
+    size_t eraseNear(const float* worldXyz, size_t nPts, float grid, float tolMm) {
+        if (!worldXyz || nPts == 0 || grid <= 0.0f || size_ == 0) return 0;
+        const double invGrid = 1.0 / static_cast<double>(grid);
+        // 1) 将已删位置量化到体素格键并去重排序（O(N log N)，百万点 ~25ms）
+        std::vector<uint64_t> delKeys;
+        delKeys.reserve(nPts);
+        for (size_t i = 0; i < nPts; ++i) {
+            const double px = worldXyz[3 * i + 0];
+            const double py = worldXyz[3 * i + 1];
+            const double pz = worldXyz[3 * i + 2];
+            if (!(std::isfinite(px) && std::isfinite(py) && std::isfinite(pz))) continue;
+            const int32_t cx = static_cast<int32_t>(std::llround(px * invGrid));
+            const int32_t cy = static_cast<int32_t>(std::llround(py * invGrid));
+            const int32_t cz = static_cast<int32_t>(std::llround(pz * invGrid));
+            delKeys.push_back(im::PackCube(cx, cy, cz));
+        }
+        if (delKeys.empty()) return 0;
+        std::sort(delKeys.begin(), delKeys.end());
+        delKeys.erase(std::unique(delKeys.begin(), delKeys.end()), delKeys.end());
+
+        // 2) 建扁平开放寻址表供 O(1) 邻域反查（体素角点 ±1 邻面覆盖 tolMm + 2x2x2 窄带）
+        size_t delCap = 1024;
+        while (delCap < delKeys.size() * 2) delCap <<= 1;
+        std::vector<uint64_t> delSet(delCap, kEmptyKey);
+        const size_t delMask = delCap - 1;
+        for (uint64_t k : delKeys) {
+            size_t p = hashKey_(k) & delMask;
+            while (delSet[p] != kEmptyKey) p = (p + 1) & delMask;
+            delSet[p] = k;
+        }
+        auto hasDel = [&](uint64_t k) -> bool {
+            size_t p = hashKey_(k) & delMask;
+            while (true) {
+                const uint64_t v = delSet[p];
+                if (v == k) return true;
+                if (v == kEmptyKey) return false;
+                p = (p + 1) & delMask;
+            }
+        };
+
+        const int reach = (tolMm > grid * 1.25f) ? 2 : 1;
+        std::vector<Slot> next(slots_.size());
+        size_t kept = 0, removed = 0;
+        for (const Slot& s : slots_) {
+            if (s.key == kEmptyKey) continue;
+            int32_t x, y, z;
+            im::UnpackCube(s.key, x, y, z);
+            bool hit = hasDel(s.key);
+            if (!hit) {
+                static constexpr int kDirs[6][3] = {
+                    {-1, 0, 0}, {1, 0, 0}, {0, -1, 0}, {0, 1, 0}, {0, 0, -1}, {0, 0, 1}};
+                for (int r = 1; r <= reach && !hit; ++r) {
+                    for (int d = 0; d < 6; ++d) {
+                        if (hasDel(im::PackCube(x + kDirs[d][0] * r,
+                                                y + kDirs[d][1] * r,
+                                                z + kDirs[d][2] * r))) {
+                            hit = true;
+                            break;
+                        }
+                    }
+                }
+            }
+            if (hit) {
+                ++removed;
+                continue;
+            }
+            size_t pos = hashKey_(s.key) & mask_;
+            while (next[pos].key != kEmptyKey) pos = (pos + 1) & mask_;
+            next[pos] = s;
+            next[pos].touchGen = 0;
+            ++kept;
+        }
+        slots_.swap(next);
+        size_ = kept;
+        touched_.clear();
+        return removed;
+    }
+
+    /// 导出当前全部活体素卡片（按 cx 排序，便于超 18 万张时分批带 1 层重叠无缝重建）
+    void exportAllCards(std::vector<im::PointRecord>& out, float grid,
+                        bool& bboxValid, double bbox[6]) const {
+        out.clear();
+        bboxValid = false;
+        if (size_ == 0) return;
+        out.reserve(size_);
+        for (const Slot& s : slots_) {
+            if (s.key == kEmptyKey || s.weight <= 0.0f) continue;
+            const float nl = std::sqrt(s.nx * s.nx + s.ny * s.ny + s.nz * s.nz);
+            if (nl < 1e-6f) continue;
+            const float invNl = 1.0f / nl;
+            im::PointRecord r{};
+            r.key = s.key;
+            r.w1 = s.w;
+            r.n1[0] = s.nx * invNl;
+            r.n1[1] = s.ny * invNl;
+            r.n1[2] = s.nz * invNl;
+            r.s = 0.0f;
+            r.w2 = im::kValidBound;
+            r.n2[0] = r.n2[1] = r.n2[2] = 0.0f;
+            r.t = 0.0f;
+            out.push_back(r);
+
+            int32_t x, y, z;
+            im::UnpackCube(s.key, x, y, z);
+            const double wx = static_cast<double>(x) * grid;
+            const double wy = static_cast<double>(y) * grid;
+            const double wz = static_cast<double>(z) * grid;
+            if (!bboxValid) {
+                bbox[0] = bbox[3] = wx;
+                bbox[1] = bbox[4] = wy;
+                bbox[2] = bbox[5] = wz;
+                bboxValid = true;
+            } else {
+                if (wx < bbox[0]) bbox[0] = wx; else if (wx > bbox[3]) bbox[3] = wx;
+                if (wy < bbox[1]) bbox[1] = wy; else if (wy > bbox[4]) bbox[4] = wy;
+                if (wz < bbox[2]) bbox[2] = wz; else if (wz > bbox[5]) bbox[5] = wz;
+            }
+        }
+        std::sort(out.begin(), out.end(), [](const im::PointRecord& a, const im::PointRecord& b) {
+            int32_t ax, ay, az, bx, by, bz;
+            im::UnpackCube(a.key, ax, ay, az);
+            im::UnpackCube(b.key, bx, by, bz);
+            if (ax != bx) return ax < bx;
+            if (ay != by) return ay < by;
+            return az < bz;
+        });
+    }
+
 private:
     static constexpr size_t kInitCap = 1u << 18;   // 262,144 槽（8 MB 起步）
-    static constexpr size_t kMaxCap  = 1u << 24;   // 16,777,216 槽（512 MB 上限，覆盖 3000 万点云）
+    static constexpr size_t kMaxCap  = 1u << 26;   // 67,108,864 槽（2 GB 上限，匹配 3000 万 GPU 顶点）
 
     struct Slot {
         uint64_t key = kEmptyKey;
@@ -411,6 +541,20 @@ public:
     bool healthy() const { return ok_; }
     const std::string& lastError() const { return errMsg_; }
 
+    /// 261212 原地重置构网状态（0 次 cudaMalloc/cudaFree，保留 dSoup_/retiredSoups_/dTri_/dCnt_
+    /// 避免释放 GL 可能引用的显存），供续采删除定案后从幸存体素快速重建干净网格。
+    bool resetMeshState() {
+        if (!ok_) return false;
+        const int rc = m_.ResetStateInPlace();
+        if (rc != 0) {
+            fail("GpuMesh::ResetStateInPlace", rc);
+            return false;
+        }
+        constructCalls_ = 0;
+        lastCompactLive_ = 0;
+        return true;
+    }
+
     /// 261212 检查并紧缩 triSlotCursor：消除重复扫描同一体素时的槽位泄漏
     bool maybeCompactTriSlots(bool force = false) {
         if (!ok_) return false;
@@ -511,7 +655,10 @@ public:
                 soupCap_[S] = 0;
             }
             const size_t maxFloat = static_cast<size_t>(triCap_) * 9;
-            size_t allocFloat = std::max<size_t>(needFloat * 2, 262144ull * 9);
+            // 小规模（<=200 万三角）2× 几何扩容；大规模改 1.35× 步进，避免 3000 万档位下 4 槽翻倍撑爆 12GB 显存
+            size_t allocFloat = (needFloat > 2000000ull * 9)
+                ? (needFloat + needFloat / 3 + 262144ull * 9)
+                : std::max<size_t>(needFloat * 2, 262144ull * 9);
             if (allocFloat > maxFloat) allocFloat = maxFloat;
             if (allocFloat < needFloat) allocFloat = needFloat;
             e = cudaMalloc(&dSoup_[S], allocFloat * sizeof(float));
@@ -678,6 +825,14 @@ struct LiveMeshSession::Impl {
     Clock::time_point lmWinStart = Clock::now();
     mutable std::mutex errMtx;
     std::string lastGpuErr;
+    // 261212 续采删除定案同步通道（qMtx 保护请求位，eraseCv 通知调用方完成）
+    std::condition_variable eraseCv;
+    bool erasePending = false;
+    bool eraseDone = false;
+    const float* eraseXyz = nullptr;
+    size_t eraseNPts = 0;
+    float eraseTolMm = 0.5f;
+    size_t eraseRemoved = 0;
     std::thread worker;
 
     void setGpuErr(const std::string& s) {
@@ -720,14 +875,129 @@ struct LiveMeshSession::Impl {
             FramePacket pkt;
             bool hasMore = false;
             size_t qDepthAfterPop = 0;
+            bool doErase = false;
+            const float* eXyz = nullptr;
+            size_t eNPts = 0;
+            float eTol = 0.5f;
             {
                 std::unique_lock<std::mutex> lk(qMtx);
-                qCv.wait(lk, [&] { return stopReq.load() || !queue.empty(); });
-                if (stopReq.load() && queue.empty()) break;
-                pkt = std::move(queue.front());
-                queue.pop_front();
-                qDepthAfterPop = queue.size();
-                hasMore = (qDepthAfterPop > 0);
+                qCv.wait(lk, [&] { return stopReq.load() || erasePending || !queue.empty(); });
+                if (erasePending) {
+                    doErase = true;
+                    eXyz = eraseXyz;
+                    eNPts = eraseNPts;
+                    eTol = eraseTolMm;
+                    queue.clear();  // 丢弃暂停前的残留未构网帧
+                } else {
+                    if (stopReq.load() && queue.empty()) break;
+                    pkt = std::move(queue.front());
+                    queue.pop_front();
+                    qDepthAfterPop = queue.size();
+                    hasMore = (qDepthAfterPop > 0);
+                }
+            }
+
+            if (doErase) {
+                const size_t removed = tsdf.eraseNear(eXyz, eNPts, params.gridMm, eTol);
+                std::vector<im::PointRecord> allCards;
+                tsdf.exportAllCards(allCards, params.gridMm, bboxValid, bbox);
+
+                // 分批喂入（每批 <= 18 万张，相邻批保留 1 层 cx 重叠，保证 0 批次缝）
+                constexpr size_t kBatchMax = 180000;
+                auto feedBatches = [&](auto&& feedOne) {
+                    if (allCards.empty()) return true;
+                    if (allCards.size() <= kBatchMax) {
+                        return feedOne(allCards.data(), static_cast<int>(allCards.size()));
+                    }
+                    std::vector<im::PointRecord> chunk;
+                    chunk.reserve(kBatchMax);
+                    size_t pos = 0;
+                    int32_t prevTailX = std::numeric_limits<int32_t>::min();
+                    while (pos < allCards.size()) {
+                        chunk.clear();
+                        // 回带上一批末尾 1 层 cx 作为边界重叠
+                        if (pos > 0) {
+                            size_t back = pos;
+                            while (back > 0) {
+                                int32_t x, y, z;
+                                im::UnpackCube(allCards[back - 1].key, x, y, z);
+                                if (x < prevTailX - 1) break;
+                                --back;
+                                if (pos - back >= 30000) break;
+                            }
+                            for (size_t k = back; k < pos; ++k) chunk.push_back(allCards[k]);
+                        }
+                        const size_t take = std::min(kBatchMax - chunk.size(), allCards.size() - pos);
+                        chunk.insert(chunk.end(), allCards.begin() + pos, allCards.begin() + pos + take);
+                        pos += take;
+                        int32_t tx, ty, tz;
+                        im::UnpackCube(allCards[pos - 1].key, tx, ty, tz);
+                        prevTailX = tx;
+                        if (!feedOne(chunk.data(), static_cast<int>(chunk.size()))) return false;
+                    }
+                    return true;
+                };
+
+                if (useGpu && gpu) {
+                    if (gpu->resetMeshState()) {
+                        feedBatches([&](const im::PointRecord* c, int n) {
+                            return gpu->feedAndConstruct(c, n);
+                        });
+                        auto upd = std::make_shared<LiveMeshUpdate>();
+                        const bool wantDirect = directActive.load();
+                        const bool ok = wantDirect ? gpu->extractDirect(*upd)
+                                                   : gpu->extractHost(*upd);
+                        if (ok) {
+                            upd->bboxValid = bboxValid;
+                            for (int k = 0; k < 6; ++k) upd->bbox[k] = bbox[k];
+                            lastTris.store(upd->nt, std::memory_order_relaxed);
+                            lastPublish = Clock::now();
+                            if (cb) cb(std::move(upd));
+                        }
+                    }
+                } else if (cpu) {
+                    cpu = std::make_unique<ZGAPI_InstantMesh>();
+                    cpu->Initialize(params.gridMm);
+                    cpu->SetTriangleMemoryGPU(nullptr, nullptr, 4000000 * 12, nullptr, 4000000 * 12);
+                    feedBatches([&](const im::PointRecord* c, int n) {
+                        cpu->InsertFramePoints(c, n);
+                        cpu->ConstructAndUpdateTriangles();
+                        return true;
+                    });
+                    auto upd = std::make_shared<LiveMeshUpdate>();
+                    upd->direct = false;
+                    upd->gen = ++cpuGen;
+                    upd->bboxValid = bboxValid;
+                    for (int k = 0; k < 6; ++k) upd->bbox[k] = bbox[k];
+                    const int nt = cpu->GetRealTriangleNum();
+                    const int nv = cpu->GetVertexPointNum();
+                    if (nt > 0 && nv > 0) {
+                        cpuIdx.resize(static_cast<size_t>(nt) * 3);
+                        cpuVtx.resize(static_cast<size_t>(nv) * 3);
+                        int nvOut = 0;
+                        const int ntOut = cpu->GetTrianglesCPU(cpuIdx.data(), cpuVtx.data(), nvOut);
+                        if (ntOut > 0 && nvOut > 0) {
+                            upd->nv = nvOut;
+                            upd->nt = ntOut;
+                            upd->verts.assign(cpuVtx.begin(), cpuVtx.begin() + static_cast<size_t>(nvOut) * 3);
+                            upd->tris.resize(static_cast<size_t>(ntOut) * 3);
+                            for (size_t i = 0; i < upd->tris.size(); ++i)
+                                upd->tris[i] = static_cast<uint32_t>(cpuIdx[i]);
+                        }
+                    }
+                    lastTris.store(upd->nt, std::memory_order_relaxed);
+                    lastPublish = Clock::now();
+                    if (cb) cb(std::move(upd));
+                }
+
+                {
+                    std::lock_guard<std::mutex> lk(qMtx);
+                    eraseRemoved = removed;
+                    erasePending = false;
+                    eraseDone = true;
+                }
+                eraseCv.notify_all();
+                continue;
             }
 
             const auto lmTp0 = Clock::now();
@@ -862,8 +1132,24 @@ bool LiveMeshSession::start() {
 void LiveMeshSession::stop() {
     impl_->stopReq.store(true);
     impl_->qCv.notify_all();
+    impl_->eraseCv.notify_all();
     if (impl_->worker.joinable()) impl_->worker.join();
     impl_->running.store(false);
+    impl_->eraseCv.notify_all();
+}
+
+size_t LiveMeshSession::eraseRegions(const float* worldXyz, size_t nPts, float tolMm) {
+    if (!impl_->running.load() || !worldXyz || nPts == 0) return 0;
+    std::unique_lock<std::mutex> lk(impl_->qMtx);
+    impl_->eraseXyz = worldXyz;
+    impl_->eraseNPts = nPts;
+    impl_->eraseTolMm = tolMm;
+    impl_->eraseRemoved = 0;
+    impl_->eraseDone = false;
+    impl_->erasePending = true;
+    impl_->qCv.notify_one();
+    impl_->eraseCv.wait(lk, [&] { return impl_->eraseDone || !impl_->running.load(); });
+    return impl_->eraseRemoved;
 }
 
 void LiveMeshSession::requestHostFallback() {

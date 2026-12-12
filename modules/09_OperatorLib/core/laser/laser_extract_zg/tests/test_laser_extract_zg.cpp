@@ -3,6 +3,8 @@
 #include <opencv2/core.hpp>
 #include <opencv2/core/cuda.hpp>
 #include <cmath>
+#include <cstdio>
+#include <chrono>
 #include <vector>
 
 #include "core/laser/laser_extract_zg/laser_extract_zg.h"
@@ -165,4 +167,106 @@ TEST(ZgLaserExtractorTest, DeferredInterfaceMatchesSyncCount) {
     opDef.FinishDeferred(rDef);
     ASSERT_TRUE(rDef.success) << rDef.message;
     EXPECT_EQ(rDef.totalPointCount, rSync.totalPointCount);
+}
+
+TEST(ZgLaserExtractorTest, BenchFullFrame1688x1400) {
+    const int H = 1400, W = 1688;
+    cv::Mat gray = cv::Mat::zeros(H, W, CV_8UC1);
+    cv::Mat mask = cv::Mat::zeros(H, W, CV_8UC1);
+    for (int li = 0; li < 26; ++li) {
+        const float cx0 = 80.0f + li * 60.0f;
+        for (int y = 20; y < H - 20; ++y) {
+            if ((y + li * 7) % 45 < 3) continue;
+            const float cx = cx0 + 12.0f * std::sin(y * 0.01f + li);
+            const int xLo = std::max(0, static_cast<int>(cx - 10));
+            const int xHi = std::min(W - 1, static_cast<int>(cx + 10));
+            for (int x = xLo; x <= xHi; ++x) {
+                const float dx = static_cast<float>(x) - cx;
+                float v = 240.0f * std::exp(-0.5f * dx * dx / (2.0f * 2.0f));
+                if (v > gray.at<uint8_t>(y, x)) gray.at<uint8_t>(y, x) = static_cast<uint8_t>(v);
+                if (std::fabs(dx) <= 6.0f) mask.at<uint8_t>(y, x) = 255;
+            }
+        }
+    }
+    cv::cuda::GpuMat dGrayL(gray), dMaskL(mask), dGrayR(gray), dMaskR(mask);
+    ZgLaserParams p;
+    p.useMask = true;
+    p.plateauMaxEq = 10;
+    p.wideSaturation = true;
+    p.maxCapacity = 65536;
+    ZgLaserExtractor opL(p), opR(p);
+    opL.Warmup(H, W);
+    opR.Warmup(H, W);
+
+    cv::cuda::Stream sL(1u), sR(1u);
+    for (int w = 0; w < 3; ++w) {
+        auto rL = opL.ExecuteDeferred(dGrayL, dMaskL, sL);
+        auto rR = opR.ExecuteDeferred(dGrayR, dMaskR, sL);
+        sL.waitForCompletion();
+        opL.FinishDeferred(rL);
+        opR.FinishDeferred(rR);
+    }
+
+    const int kRuns = 15;
+    int ptsL = 0, linesL = 0;
+    auto t0 = std::chrono::steady_clock::now();
+    for (int k = 0; k < kRuns; ++k) {
+        auto rL = opL.ExecuteDeferred(dGrayL, dMaskL, sL);
+        sL.waitForCompletion();
+        opL.FinishDeferred(rL);
+        ptsL = rL.totalPointCount;
+        linesL = rL.lineCount;
+    }
+    double ms1 = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count() / kRuns;
+
+    t0 = std::chrono::steady_clock::now();
+    for (int k = 0; k < kRuns; ++k) {
+        auto rL = opL.ExecuteDeferred(dGrayL, dMaskL, sL);
+        auto rR = opR.ExecuteDeferred(dGrayR, dMaskR, sL);
+        sL.waitForCompletion();
+        opL.FinishDeferred(rL);
+        opR.FinishDeferred(rR);
+    }
+    double msSerial = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count() / kRuns;
+
+    t0 = std::chrono::steady_clock::now();
+    for (int k = 0; k < kRuns; ++k) {
+        auto rL = opL.ExecuteDeferred(dGrayL, dMaskL, sL);
+        auto rR = opR.ExecuteDeferred(dGrayR, dMaskR, sR);
+        sL.waitForCompletion();
+        sR.waitForCompletion();
+        opL.FinishDeferred(rL);
+        opR.FinishDeferred(rR);
+    }
+    double msDual = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count() / kRuns;
+
+    std::fprintf(stderr, "[ZgBench 1688x1400] pts=%d lines=%d | 单目=%.2fms | 双目串行=%.2fms | 双目双流=%.2fms\n",
+                 ptsL, linesL, ms1, msSerial, msDual);
+    EXPECT_GT(ptsL, 10000);
+
+    // 精度门：806 断线段重连后的 GPU 延迟解码输出，须与同步宿主解码逐点一致
+    auto rDef = opL.ExecuteDeferred(dGrayL, dMaskL, sL);
+    sL.waitForCompletion();
+    opL.FinishDeferred(rDef);
+    cv::Mat hDef;
+    ASSERT_TRUE(rDef.d_centerPoints != nullptr);
+    rDef.d_centerPoints->download(hDef, sL);
+    sL.waitForCompletion();
+
+    // 宿主解码参考（用独立实例执行 Execute，JMW_ZGDECODE=host 由 opSync 验证）
+    ZgLaserExtractor opSync(p);
+    auto rSync = opSync.Execute(dGrayL, dMaskL, sL, GroupMode::Flat);
+    ASSERT_TRUE(rSync.success);
+    ASSERT_EQ(rDef.totalPointCount, rSync.totalPointCount);
+    ASSERT_EQ(rDef.lineCount, rSync.lineCount);
+    cv::Mat hSync;
+    rSync.d_centerPoints->download(hSync, sL);
+    sL.waitForCompletion();
+    float maxDiff = 0.0f;
+    for (int i = 0; i < rDef.totalPointCount; ++i) {
+        const auto a = hDef.at<cv::Point2f>(i);
+        const auto b = hSync.at<cv::Point2f>(i);
+        maxDiff = std::max(maxDiff, std::max(std::fabs(a.x - b.x), std::fabs(a.y - b.y)));
+    }
+    EXPECT_EQ(maxDiff, 0.0f) << "GPU D3 加速与同步路径输出不一致！maxDiff=" << maxDiff;
 }

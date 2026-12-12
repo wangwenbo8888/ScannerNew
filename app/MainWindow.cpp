@@ -1470,20 +1470,29 @@ void MainWindow::syncEditDeletionsToWarehouse(const char* cause) {
     // 261206：含圈内未上屏的补删批次（显示减负隐藏的点）
     const auto cvPos = editDeletedPositionsUnion();
     const size_t hiddenCnt = cvPos.size() > shownCnt ? cvPos.size() - shownCnt : 0;
-    const size_t removed = pcb->syncEditExclusions(cvPos, 0.5f);   // 容差同 02 终版云剔除口径
+    // 261212 同步容差与终局 LaserEditLedger 同口径：max(0.5mm, 0.75×当前体素格长)
+    float editTolMm = 0.5f;
+    if (auto* dmTol = m_appCtx ? m_appCtx->deviceManager() : nullptr) {
+        const float vx = static_cast<float>(dmTol->voxelLadderValue());
+        if (vx > 0.0f && vx * 0.75f > editTolMm) editTolMm = vx * 0.75f;
+    }
+    const size_t removed = pcb->syncEditExclusions(cvPos, editTolMm);
     // 261206 同一全集同步给实时链：融合算子里的点云不随圈选删除而变——M 停采（链保活）
     // 后 M 启采续跑期间的推送会把已删点重新画出来；实时推送按已删位置过滤（同容差）
     if (auto* swLive = m_appCtx ? m_appCtx->scanWorkflow() : nullptr)
-        swLive->setLiveLaserEditExclusions(cvPos, 0.5f);
+        swLive->setLiveLaserEditExclusions(cvPos, editTolMm);
     if (removed > 0)
         JMW_LOG_WARN("app-MainWindow",
             "[编辑真删] 来源={}：三维视图已删激光位置 {} 个（另含圈内未上屏补删 {} 个）→ "
             "仓库本次真删 {} 点（仓库余 {} 点）——导出口径与显示一致",
             cause, shownCnt, hiddenCnt, removed, pcb->getTotalPointCount());
-    // 点云计数刷新（仓库计数为准——261205 起显示级删除即改仓库）
+    // 点云计数刷新（仓库计数为准——261205 起显示级删除即改仓库；261212 与系统信息同步）
+    const size_t unifiedCount = effectiveCloudPointCount();
     if (m_cloudItem001)
         m_cloudItem001->setText(0, QStringLiteral("点云数据 001 (%1)")
-                                    .arg(fmtCloudCount(static_cast<qulonglong>(pcb->getTotalPointCount()))));
+                                    .arg(fmtCloudCount(static_cast<qulonglong>(unifiedCount))));
+    if (m_infoPointCloudLabel)
+        m_infoPointCloudLabel->setText(fmtCloudCount(static_cast<qulonglong>(unifiedCount)));
 }
 
 // 261128 客户端标定 UI 刷新：读数来自 AppContext 互斥快照（相机帧回调线程写）
@@ -4404,6 +4413,14 @@ QWidget *MainWindow::createBottomToolBar()
                 "[删除补删] 本次圈选圈内全量点 {} 个（含显示减负未上屏的）已登记，动作号 {}"
                 "——随本次删除一并同步进仓库真删", idx.size(), actionSeq);
         });
+        m_3dView->setLassoMeshPosSink([this](uint64_t actionSeq, std::vector<float>&& xyz) {
+            namespace lr = Scanner::app::lasso_region;
+            const size_t nPts = xyz.size() / 3;
+            lr::registerPositionBatch(m_lassoHiddenBatches, actionSeq, std::move(xyz));
+            JMW_LOG_WARN("app-MainWindow",
+                "[删除补删·三角面] 被隐藏实时三角面去重顶点 {} 个已并入删除账，动作号 {}",
+                nPts, actionSeq);
+        });
     }
 
     // 删除（索引 11）— lasso-to-delete mode
@@ -4641,18 +4658,16 @@ void MainWindow::startInfoTimer()
         if (!pcb) return;
         static int lastCount = 0;
         int curCount = pcb->getTotalPointCount();
-        // 261018 统计列表实时拼值：重推送节流 3s 后仓库账面也 3s 一跳——会话期
-        // 改「基线＋轻计数通道实时值」（消费线程逐帧上报 host 计数器，亚秒级）；
-        // 会话外仍用仓库真值。3D 重载门控仍按仓库 curCount（不变）
-        size_t labelCount = static_cast<size_t>(curCount);
-        if (m_appCtx->isScanSessionActive()) {
-            if (auto* feedLc = m_appCtx->sceneFeed())
-                labelCount = pcb->cloudBaselineCount() + feedLc->laserFusedCount();
-        }
+        // 261212 统计「点云数据 001」与系统信息「点云数量」统一单一事实源：
+        // 采集中取实时融合计数，暂停/编辑/停机后取仓库真值，避免两处打架或暂停删点后跳回旧总数
+        const size_t labelCount = effectiveCloudPointCount();
         static size_t lastLabelN = static_cast<size_t>(-1);
-        if (m_cloudItem001 && labelCount != lastLabelN) {
-            m_cloudItem001->setText(0, QStringLiteral("点云数据 001 (%1)")
-                                        .arg(fmtCloudCount(qulonglong(labelCount))));
+        if (labelCount != lastLabelN) {
+            const QString fmtN = fmtCloudCount(qulonglong(labelCount));
+            if (m_cloudItem001)
+                m_cloudItem001->setText(0, QStringLiteral("点云数据 001 (%1)").arg(fmtN));
+            if (m_infoPointCloudLabel)
+                m_infoPointCloudLabel->setText(fmtN);
             lastLabelN = labelCount;
         }
         // 3D 快照重载仅非扫描期（扫描期激光由 laserCloudUpdated 直渲——
@@ -4722,6 +4737,22 @@ void MainWindow::startInfoTimer()
         lastCount = curCount;
     });
     cloudTimer->start(500);
+}
+
+size_t MainWindow::effectiveCloudPointCount() const
+{
+    auto* pcb = m_appCtx ? m_appCtx->pointCloudBuffer() : nullptr;
+    auto* dm  = m_appCtx ? m_appCtx->deviceManager() : nullptr;
+    const bool capturing = m_appCtx && m_appCtx->isScanSessionActive() && dm && dm->isCapturing();
+    if (capturing && pcb) {
+        if (auto* feedLc = m_appCtx->sceneFeed()) {
+            return pcb->cloudBaselineCount() + feedLc->laserFusedCount();
+        }
+    }
+    const int total = pcb ? pcb->getTotalPointCount() : 0;
+    size_t count = (total > 0) ? static_cast<size_t>(total) : 0;
+    if (count == 0) count = m_importedCloudCount;
+    return count;
 }
 
 void MainWindow::updateInfoSection()
@@ -4850,11 +4881,10 @@ void MainWindow::updateInfoSection()
         m_infoConnLabel->setStyleSheet(camConnected ? "color: #00AA00;" : "color: #CC0000;");
     }
 
-    // 2. 点云数量 — 从 PointCloudBuffer 读（260927：仓库空时回落显示导入云计数）
+    // 2. 点云数量 — 与统计「点云数据 001」统一口径（effectiveCloudPointCount）
     if (m_infoPointCloudLabel) {
-        int count = pcb ? pcb->getTotalPointCount() : 0;
-        if (count == 0) count = static_cast<int>(m_importedCloudCount);
-        m_infoPointCloudLabel->setText(QString::number(count));
+        const size_t count = effectiveCloudPointCount();
+        m_infoPointCloudLabel->setText(fmtCloudCount(qulonglong(count)));
     }
 
     // 3. 帧率 — 从 DeviceStateCache 或 FrameBuffer 水位

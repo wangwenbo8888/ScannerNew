@@ -251,7 +251,12 @@ struct LaserEditLedger {
     /// 空集或体素非正 → 不登记
     void add(const std::vector<cv::Point3f>& livePositions, uint64_t maxObs,
              float tolMm = 0.5f) {
-        auto idx = fc::FcDeletedPositions::build(livePositions, tolMm);
+        // 261212 容差随体素格长自适应：0.5mm 格保持 0.5mm（零回归），1.0mm+ 粗格按 0.75×格长
+        // 覆盖邻格边界毛刺，防止圈删后全局优化边缘蹦点
+        const float effTol = (voxelSizeMm > 0.0)
+            ? std::max(tolMm, static_cast<float>(voxelSizeMm * 0.75))
+            : tolMm;
+        auto idx = fc::FcDeletedPositions::build(livePositions, effTol);
         if (!idx || idx->empty() || !(voxelSizeMm > 0.0)) return;   // 空集／体素非正＝不登记
         auto cells = std::make_unique<LaserEditExclusion>();
         LaserEditExclusion::build(livePositions, voxelSizeMm, *cells);
@@ -318,6 +323,29 @@ struct LaserEditLedger {
             kept.push_back(xyz[3 * i]);
             kept.push_back(xyz[3 * i + 1]);
             kept.push_back(xyz[3 * i + 2]);
+            ++keep;
+        }
+        return keep;
+    }
+
+    /// 261212 双位姿过滤（实时位姿 + 优化后位姿兜底，均受 obsIdx < maxObs 水位保护）：
+    /// ① 先按实时位姿 (R_init, t_init) 排除落入被删格/容差的原料点（抗大位移修正）；
+    /// ② 再按优化后位姿 (R_opt, t_opt) 拦截经 GBA 微调后挪进已删区域的漏网点，
+    ///    使 Z6 GPU 终局构网与仓库点云同步彻底干净，同时绝不误伤续采定案后的新帧。
+    size_t filterDualPose(const std::vector<float>& xyz,
+                          const double R_init[9], const double t_init[3],
+                          const double R_opt[9], const double t_opt[3],
+                          uint64_t obsIdx, std::vector<float>& kept) const {
+        if (groups.empty()) return xyz.size() / 3;
+        const size_t n = xyz.size() / 3;
+        size_t keep = 0;
+        for (size_t i = 0; i < n; ++i) {
+            const float qx = xyz[3 * i], qy = xyz[3 * i + 1], qz = xyz[3 * i + 2];
+            if (excluded(qx, qy, qz, R_init, t_init, obsIdx)) continue;
+            if (excluded(qx, qy, qz, R_opt, t_opt, obsIdx)) continue;
+            kept.push_back(qx);
+            kept.push_back(qy);
+            kept.push_back(qz);
             ++keep;
         }
         return keep;

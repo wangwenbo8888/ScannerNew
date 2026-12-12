@@ -294,6 +294,9 @@ void startPostProcessUi(const QString& path);    // 261121 后处理统一 UI �
 
     void startInfoTimer();
     void updateInfoSection();
+    /// 261212 统一点云计数事实源（统计「点云数据 001」与系统信息「点云数量」共用）：
+    /// 采集中取实时融合计数；暂停/编辑/停机/优化后取仓库真值（空时回退导入云计数）
+    size_t effectiveCloudPointCount() const;
     QProgressDialog* m_finalBADlg = nullptr;   // final-BA progress dialog (260920 finish background GBA)
     QProgressDialog* m_photogramDlg = nullptr;   // 261129 摄影测量重建进度（Task 10）
 

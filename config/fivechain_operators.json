@@ -54,6 +54,14 @@
       "maxArea": 30000,
       "_c_topXCount": "只留面积前 X 大组件（0=关）",
       "topXCount": 0,
+      "_c_roiPreFilter": "【261212 满帧提速·源码缺省关】进 Zernike/RANSAC 椭圆拟合前按包围盒尺寸与长宽比做宽松预筛，提前丢弃明显非圆的大反光斑或细长激光残条（真标志点直径 15~40px、膨胀后 ≤54px、圆度 ≥0.7，下列默认门限留近 2 倍安全余量、零误杀真标志点）",
+      "roiPreFilter": false,
+      "_c_roiMinExtentPx": "ROI 包围盒宽/高下限（px，默认 8；小于此值的碎噪不进 Zernike）",
+      "roiMinExtentPx": 8,
+      "_c_roiMaxExtentPx": "ROI 包围盒宽/高上限（px，默认 100；大于此值的大片反光斑不进 Zernike）",
+      "roiMaxExtentPx": 100,
+      "_c_roiMaxAspect": "ROI 包围盒长宽比上限（max(w,h)/min(w,h)，默认 3.5；大于此值的细长条不进 Zernike）",
+      "roiMaxAspect": 3.5,
       "_c_deviceId": "GPU 卡号",
       "deviceId": 0
     },
@@ -614,7 +622,7 @@
     },
     "pipeline_perf": {
       "_": "【261212 吞吐提速】五链并行线程数配置（释放 135fps 相机真实帧率，做到 0.5mm 严格所见即所得且快速铺满）。",
-      "_c_markerLanes": "标志点 CPU 链并行车道数（1..8；默认 4。1 车道单帧 ~35ms 会把 135fps 相机硬锁死在 28fps 扔掉 78% 真实帧；20 核 CPU 开 4 车道可提速 3 倍＋帧间位移缩 3 倍光流更稳；环境变量 JMW_FC_LANES 可临时覆盖）",
+      "_c_markerLanes": "标志点 CPU 链并行车道数（1..12；源码默认 4，20 核机台建议开 8 核以在强反光多 ROI 帧也能吃满 130fps 零跳帧；环境变量 JMW_FC_LANES 可临时覆盖）",
       "markerLanes": 4
     }
   }

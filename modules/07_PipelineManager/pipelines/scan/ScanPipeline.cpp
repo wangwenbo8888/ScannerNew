@@ -161,7 +161,7 @@ Scanner::Result ScanPipeline::start() {
                     "[ScanPipeline] 五链算子参数缺失（{}）——用产线默认参", opsPath);
             }
         }
-        // 261212 提速项①：从 config pipeline_perf.markerLanes 读取标志点并行车道数（1..8；env 优先）
+        // 261212 提速项①：从 config pipeline_perf.markerLanes 读取标志点并行车道数（1..12；env 优先）
         {
             if (fcOpsLoaded_ && fcOpsJson_.contains("pipeline_perf")
                 && fcOpsJson_.at("pipeline_perf").is_object()) {
@@ -171,7 +171,7 @@ Scanner::Result ScanPipeline::start() {
             }
             if (const char* e = getenv("JMW_FC_LANES")) fcCfg.markerLanes = atoi(e);
             if (fcCfg.markerLanes < 1) fcCfg.markerLanes = 1;
-            if (fcCfg.markerLanes > 8) fcCfg.markerLanes = 8;
+            if (fcCfg.markerLanes > 12) fcCfg.markerLanes = 12;
             JMW_LOG_INFO("07-ScanPipeline",
                 "[ScanPipeline] 五链标志点并行车道: markerLanes={}（config pipeline_perf.markerLanes；env JMW_FC_LANES 覆盖）",
                 fcCfg.markerLanes);
