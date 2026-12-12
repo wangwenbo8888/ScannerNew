@@ -53,107 +53,215 @@ static_assert(offsetof(im::PointRecord, n2) == offsetof(imgpu::PointRecord, n2),
 static_assert(offsetof(im::PointRecord, t) == offsetof(imgpu::PointRecord, t), "t");
 
 constexpr int kMaxCellsPerFrame = 200000;
-constexpr uint64_t kDeadSlot = std::numeric_limits<uint64_t>::max();
+constexpr uint64_t kEmptyKey = std::numeric_limits<uint64_t>::max();
+constexpr float kMaxVoxelWeight = 48.0f;  // 单格累计权重上限：既防换视角单帧打穿旧面，又允许持续重扫平滑修正
 
-struct CellAcc {
-    int count = 0;
-    double sw = 0.0;
-    double nx = 0.0, ny = 0.0, nz = 0.0;
-    size_t order = 0;
-};
+/// 261212 跨帧加权 TSDF 窄带（2×2×2 格点）累积器：
+///   - 每个三维点写入其所在立方体的 8 个角点（表面两侧一正一负，激活上游 InterpSDKernel
+///     精确零面插值，根治「斜面/特定象限单遍少一半面」）；
+///   - 每格维护跨帧加权平均 (w, n, weight) 与同面夹角门（dot >= 0），根治「换视角稀疏重扫
+///     导致 w 翻号、驱逐已成三角面」；
+///   - 开放寻址扁平表（32 B/槽，touchGen 复用零逐帧堆分配）兼顾速度与 3000 万点内存预算。
+class VoxelTsdfAccumulator {
+public:
+    VoxelTsdfAccumulator() {
+        slots_.resize(kInitCap);
+        mask_ = kInitCap - 1;
+        touched_.reserve(32768);
+    }
 
-/// 将一帧相机系点云（xyzCam，nPts×3）＋相机→世界位姿（R 3×3 行主, T 3）转成 48B 卡片，
-/// 同时累加更新世界系精确包围盒 bbox[6]。
-int convertFrameToCards(const float* xyzCam, int nPts,
-                        const double R[9], const double T[3],
-                        float grid, std::vector<im::PointRecord>& out,
-                        bool& bboxValid, double bbox[6]) {
-    out.clear();
-    if (!xyzCam || nPts <= 0 || grid <= 0.0f) return 0;
+    int ingestFrame(const float* xyzCam, int nPts,
+                    const double R[9], const double T[3],
+                    float grid, std::vector<im::PointRecord>& out,
+                    bool& bboxValid, double bbox[6]) {
+        out.clear();
+        if (!xyzCam || nPts <= 0 || grid <= 0.0f) return 0;
 
-    std::unordered_map<uint64_t, CellAcc> acc;
-    acc.reserve(static_cast<size_t>(nPts) / 2 + 1);
-    size_t order = 0;
-
-    const double r00 = R[0], r01 = R[1], r02 = R[2], t0 = T[0];
-    const double r10 = R[3], r11 = R[4], r12 = R[5], t1 = T[1];
-    const double r20 = R[6], r21 = R[7], r22 = R[8], t2 = T[2];
-
-    for (int i = 0; i < nPts; ++i) {
-        const double px = xyzCam[3 * i + 0];
-        const double py = xyzCam[3 * i + 1];
-        const double pz = xyzCam[3 * i + 2];
-        if (!(std::isfinite(px) && std::isfinite(py) && std::isfinite(pz))) continue;
-        const double wx = r00 * px + r01 * py + r02 * pz + t0;
-        const double wy = r10 * px + r11 * py + r12 * pz + t1;
-        const double wz = r20 * px + r21 * py + r22 * pz + t2;
-
-        if (!bboxValid) {
-            bbox[0] = bbox[3] = wx;
-            bbox[1] = bbox[4] = wy;
-            bbox[2] = bbox[5] = wz;
-            bboxValid = true;
-        } else {
-            if (wx < bbox[0]) bbox[0] = wx; else if (wx > bbox[3]) bbox[3] = wx;
-            if (wy < bbox[1]) bbox[1] = wy; else if (wy > bbox[4]) bbox[4] = wy;
-            if (wz < bbox[2]) bbox[2] = wz; else if (wz > bbox[5]) bbox[5] = wz;
+        if (++frameGen_ == 0) {
+            for (auto& s : slots_) s.touchGen = 0;
+            frameGen_ = 1;
         }
+        touched_.clear();
 
-        double nx = t0 - wx, ny = t1 - wy, nz = t2 - wz;
-        const double nl = std::sqrt(nx * nx + ny * ny + nz * nz);
-        if (nl < 1e-12) continue;
-        nx /= nl; ny /= nl; nz /= nl;
+        const double invGrid = 1.0 / static_cast<double>(grid);
+        const double r00 = R[0], r01 = R[1], r02 = R[2], t0 = T[0];
+        const double r10 = R[3], r11 = R[4], r12 = R[5], t1 = T[1];
+        const double r20 = R[6], r21 = R[7], r22 = R[8], t2 = T[2];
 
-        const int32_t cx = static_cast<int32_t>(std::floor(wx / grid));
-        const int32_t cy = static_cast<int32_t>(std::floor(wy / grid));
-        const int32_t cz = static_cast<int32_t>(std::floor(wz / grid));
-        const uint64_t key = im::PackCube(cx, cy, cz);
-        const double w = (wx - grid * static_cast<double>(cx)) * nx +
-                         (wy - grid * static_cast<double>(cy)) * ny +
-                         (wz - grid * static_cast<double>(cz)) * nz;
-        CellAcc& a = acc[key];
-        if (a.count == 0) {
-            if (order >= static_cast<size_t>(kMaxCellsPerFrame)) {
-                acc.erase(key);
-                continue;
+        for (int i = 0; i < nPts; ++i) {
+            const double px = xyzCam[3 * i + 0];
+            const double py = xyzCam[3 * i + 1];
+            const double pz = xyzCam[3 * i + 2];
+            if (!(std::isfinite(px) && std::isfinite(py) && std::isfinite(pz))) continue;
+            const double wx = r00 * px + r01 * py + r02 * pz + t0;
+            const double wy = r10 * px + r11 * py + r12 * pz + t1;
+            const double wz = r20 * px + r21 * py + r22 * pz + t2;
+
+            if (!bboxValid) {
+                bbox[0] = bbox[3] = wx;
+                bbox[1] = bbox[4] = wy;
+                bbox[2] = bbox[5] = wz;
+                bboxValid = true;
+            } else {
+                if (wx < bbox[0]) bbox[0] = wx; else if (wx > bbox[3]) bbox[3] = wx;
+                if (wy < bbox[1]) bbox[1] = wy; else if (wy > bbox[4]) bbox[4] = wy;
+                if (wz < bbox[2]) bbox[2] = wz; else if (wz > bbox[5]) bbox[5] = wz;
             }
-            a.order = order++;
+
+            double nx = t0 - wx, ny = t1 - wy, nz = t2 - wz;
+            const double nl = std::sqrt(nx * nx + ny * ny + nz * nz);
+            if (nl < 1e-12) continue;
+            const float fnx = static_cast<float>(nx / nl);
+            const float fny = static_cast<float>(ny / nl);
+            const float fnz = static_cast<float>(nz / nl);
+
+            const double gx = wx * invGrid;
+            const double gy = wy * invGrid;
+            const double gz = wz * invGrid;
+            const int32_t cx = static_cast<int32_t>(std::floor(gx));
+            const int32_t cy = static_cast<int32_t>(std::floor(gy));
+            const int32_t cz = static_cast<int32_t>(std::floor(gz));
+            const float fx = static_cast<float>(gx - static_cast<double>(cx));
+            const float fy = static_cast<float>(gy - static_cast<double>(cy));
+            const float fz = static_cast<float>(gz - static_cast<double>(cz));
+
+            const float wxArr[2] = {0.05f + 0.95f * (1.0f - fx), 0.05f + 0.95f * fx};
+            const float wyArr[2] = {0.05f + 0.95f * (1.0f - fy), 0.05f + 0.95f * fy};
+            const float wzArr[2] = {0.05f + 0.95f * (1.0f - fz), 0.05f + 0.95f * fz};
+
+            for (int dz = 0; dz <= 1; ++dz) {
+                const float oz = (fz - static_cast<float>(dz)) * grid;
+                for (int dy = 0; dy <= 1; ++dy) {
+                    const float oy = (fy - static_cast<float>(dy)) * grid;
+                    const float wyz = wyArr[dy] * wzArr[dz];
+                    for (int dx = 0; dx <= 1; ++dx) {
+                        const float ox = (fx - static_cast<float>(dx)) * grid;
+                        const uint64_t key = im::PackCube(cx + dx, cy + dy, cz + dz);
+                        if (static_cast<int64_t>(key) < 1) continue;
+                        const float wVal = ox * fnx + oy * fny + oz * fnz;
+                        const float wt = wxArr[dx] * wyz;
+                        accumulate_(key, wVal, fnx, fny, fnz, wt);
+                    }
+                }
+            }
         }
-        ++a.count;
-        a.sw += w;
-        a.nx += nx; a.ny += ny; a.nz += nz;
+
+        out.reserve(touched_.size());
+        for (uint32_t idx : touched_) {
+            const Slot& s = slots_[idx];
+            if (s.weight <= 0.0f) continue;
+            const float nl = std::sqrt(s.nx * s.nx + s.ny * s.ny + s.nz * s.nz);
+            if (nl < 1e-6f) continue;
+            const float invNl = 1.0f / nl;
+            im::PointRecord r{};
+            r.key = s.key;
+            r.w1 = s.w;
+            r.n1[0] = s.nx * invNl;
+            r.n1[1] = s.ny * invNl;
+            r.n1[2] = s.nz * invNl;
+            r.s = 0.0f;
+            r.w2 = im::kValidBound;
+            r.n2[0] = r.n2[1] = r.n2[2] = 0.0f;
+            r.t = 0.0f;
+            out.push_back(r);
+        }
+        return static_cast<int>(out.size());
     }
 
-    std::vector<im::PointRecord> recs(order);
-    for (size_t k = 0; k < order; ++k) {
-        recs[k].key = kDeadSlot;
-        recs[k].w2 = im::kValidBound;
-    }
-    for (const auto& kv : acc) {
-        const CellAcc& a = kv.second;
-        double nx = a.nx, ny = a.ny, nz = a.nz;
-        const double nl = std::sqrt(nx * nx + ny * ny + nz * nz);
-        if (nl < 1e-6) continue;
-        nx /= nl; ny /= nl; nz /= nl;
-        im::PointRecord r{};
-        r.key = kv.first;
-        r.w1 = static_cast<float>(a.sw / a.count);
-        r.n1[0] = static_cast<float>(nx);
-        r.n1[1] = static_cast<float>(ny);
-        r.n1[2] = static_cast<float>(nz);
-        r.s = 0.0f;
-        r.w2 = im::kValidBound;
-        r.n2[0] = r.n2[1] = r.n2[2] = 0.0f;
-        r.t = 0.0f;
-        recs[a.order] = r;
+private:
+    static constexpr size_t kInitCap = 1u << 18;   // 262,144 槽（8 MB 起步）
+    static constexpr size_t kMaxCap  = 1u << 24;   // 16,777,216 槽（512 MB 上限，覆盖 3000 万点云）
+
+    struct Slot {
+        uint64_t key = kEmptyKey;
+        float w = 0.0f;
+        float nx = 0.0f, ny = 0.0f, nz = 0.0f;
+        float weight = 0.0f;
+        uint32_t touchGen = 0;
+    };
+
+    static inline size_t hashKey_(uint64_t k) noexcept {
+        k ^= k >> 33;
+        k *= 0xff51afd7ed558ccdULL;
+        k ^= k >> 33;
+        k *= 0xc4ceb9fe1a85ec53ULL;
+        k ^= k >> 33;
+        return static_cast<size_t>(k);
     }
 
-    out.reserve(order);
-    for (const auto& r : recs) {
-        if (r.key != kDeadSlot) out.push_back(r);
+    void rehash_() {
+        const size_t newCap = slots_.size() * 2;
+        if (newCap > kMaxCap) return;
+        std::vector<Slot> next(newCap);
+        const size_t newMask = newCap - 1;
+        touched_.clear();
+        for (const Slot& old : slots_) {
+            if (old.key == kEmptyKey) continue;
+            size_t pos = hashKey_(old.key) & newMask;
+            while (next[pos].key != kEmptyKey) pos = (pos + 1) & newMask;
+            next[pos] = old;
+            if (old.touchGen == frameGen_ && touched_.size() < static_cast<size_t>(kMaxCellsPerFrame)) {
+                touched_.push_back(static_cast<uint32_t>(pos));
+            }
+        }
+        slots_.swap(next);
+        mask_ = newMask;
     }
-    return static_cast<int>(out.size());
-}
+
+    inline void accumulate_(uint64_t key, float wVal,
+                            float fnx, float fny, float fnz, float wt) {
+        if (size_ * 10 >= slots_.size() * 6 && slots_.size() < kMaxCap) {
+            rehash_();
+        }
+        size_t pos = hashKey_(key) & mask_;
+        while (true) {
+            Slot& s = slots_[pos];
+            if (s.key == key) {
+                // 已有体素：同面门（夹角 <= 90°）防薄壁反面污染，跨帧加权平滑
+                const float dot = s.nx * fnx + s.ny * fny + s.nz * fnz;
+                if (dot < 0.0f) return;
+                const float wOld = s.weight;
+                const float wSum = wOld + wt;
+                const float alpha = wt / wSum;
+                s.w += (wVal - s.w) * alpha;
+                s.nx += (fnx - s.nx) * alpha;
+                s.ny += (fny - s.ny) * alpha;
+                s.nz += (fnz - s.nz) * alpha;
+                s.weight = (wSum < kMaxVoxelWeight) ? wSum : kMaxVoxelWeight;
+                if (s.touchGen != frameGen_) {
+                    if (touched_.size() < static_cast<size_t>(kMaxCellsPerFrame)) {
+                        s.touchGen = frameGen_;
+                        touched_.push_back(static_cast<uint32_t>(pos));
+                    }
+                }
+                return;
+            }
+            if (s.key == kEmptyKey) {
+                // 表近满（达最大容量上限 85%）时停止新建，防止退化探查
+                if (size_ * 100 >= slots_.size() * 85) return;
+                s.key = key;
+                s.w = wVal;
+                s.nx = fnx;
+                s.ny = fny;
+                s.nz = fnz;
+                s.weight = wt;
+                ++size_;
+                if (touched_.size() < static_cast<size_t>(kMaxCellsPerFrame)) {
+                    s.touchGen = frameGen_;
+                    touched_.push_back(static_cast<uint32_t>(pos));
+                }
+                return;
+            }
+            pos = (pos + 1) & mask_;
+        }
+    }
+
+    std::vector<Slot> slots_;
+    size_t mask_ = 0;
+    size_t size_ = 0;
+    uint32_t frameGen_ = 0;
+    std::vector<uint32_t> touched_;
+};
 
 // ---- GPU 构网导出内核 ----------------------------------------------------
 
@@ -561,6 +669,13 @@ struct LiveMeshSession::Impl {
     std::atomic<bool> directActive{false};
     std::atomic<long long> framesFed{0};
     std::atomic<long long> lastTris{0};
+    // 261212 构网线程耗时画像（每 ~2s 打一行）：feed＝convert+Insert+Construct+发布提取
+    // 的墙钟；cardCv＝仅卡片转换（CPU）；ext＝仅发布提取（GPU 排水）。单位 μs 累计。
+    long long lmSumFeedUs = 0, lmMaxFeedUs = 0, lmSumCvUs = 0, lmMaxCvUs = 0;
+    long long lmSumExtUs = 0, lmMaxExtUs = 0;
+    int lmNFed = 0, lmNExt = 0;
+    long long lmQDepthSum = 0;
+    Clock::time_point lmWinStart = Clock::now();
     mutable std::mutex errMtx;
     std::string lastGpuErr;
     std::thread worker;
@@ -591,6 +706,7 @@ struct LiveMeshSession::Impl {
         gpuActive.store(useGpu);
         directActive.store(useGpu && params.directGl);
 
+        VoxelTsdfAccumulator tsdf;
         std::vector<im::PointRecord> cards;
         std::vector<int> cpuIdx;
         std::vector<float> cpuVtx;
@@ -603,18 +719,23 @@ struct LiveMeshSession::Impl {
         while (true) {
             FramePacket pkt;
             bool hasMore = false;
+            size_t qDepthAfterPop = 0;
             {
                 std::unique_lock<std::mutex> lk(qMtx);
                 qCv.wait(lk, [&] { return stopReq.load() || !queue.empty(); });
                 if (stopReq.load() && queue.empty()) break;
                 pkt = std::move(queue.front());
                 queue.pop_front();
-                hasMore = !queue.empty();
+                qDepthAfterPop = queue.size();
+                hasMore = (qDepthAfterPop > 0);
             }
 
+            const auto lmTp0 = Clock::now();
             const int nPts = static_cast<int>(pkt.xyzCam.size() / 3);
-            const int nc = convertFrameToCards(pkt.xyzCam.data(), nPts, pkt.R, pkt.T,
-                                               params.gridMm, cards, bboxValid, bbox);
+            const int nc = tsdf.ingestFrame(pkt.xyzCam.data(), nPts, pkt.R, pkt.T,
+                                            params.gridMm, cards, bboxValid, bbox);
+            const auto lmTp1 = Clock::now();
+            lmQDepthSum += static_cast<long long>(qDepthAfterPop);
             if (nc <= 0) continue;
             framesFed.fetch_add(1, std::memory_order_relaxed);
             const auto now = Clock::now();
@@ -683,6 +804,34 @@ struct LiveMeshSession::Impl {
                     lastTris.store(upd->nt, std::memory_order_relaxed);
                     lastPublish = Clock::now();
                     if (cb) cb(std::move(upd));
+                }
+            }
+            // 261212 构网线程耗时画像（每 ~2s 一行 [FC-LM]，与五链 [FC-STAGE] 互为佐证）
+            {
+                const auto lmTp2 = Clock::now();
+                const long long cvUs = std::chrono::duration_cast<std::chrono::microseconds>(lmTp1 - lmTp0).count();
+                const long long allUs = std::chrono::duration_cast<std::chrono::microseconds>(lmTp2 - lmTp0).count();
+                const long long gpuUs = std::chrono::duration_cast<std::chrono::microseconds>(lmTp2 - lmTp1).count();
+                lmSumCvUs += cvUs; if (cvUs > lmMaxCvUs) lmMaxCvUs = cvUs;
+                lmSumFeedUs += allUs; if (allUs > lmMaxFeedUs) lmMaxFeedUs = allUs;
+                ++lmNFed;
+                if (shouldPublish) {
+                    lmSumExtUs += gpuUs; if (gpuUs > lmMaxExtUs) lmMaxExtUs = gpuUs; ++lmNExt;
+                }
+                const double el = msSince(lmWinStart);
+                if (el >= 2000.0 && lmNFed > 0) {
+                    fprintf(stderr,
+                        "[FC-LM] %.1fs fed=%d (%.1f/s) qAvg=%.1f | cardCv avg=%.2fms max=%.2fms | "
+                        "feedAll avg=%.2fms max=%.2fms | pubFrame(insert+construct+extract) avg=%.2fms max=%.2fms n=%d\n",
+                        el / 1000.0, lmNFed, lmNFed * 1000.0 / el,
+                        static_cast<double>(lmQDepthSum) / lmNFed,
+                        lmSumCvUs / 1000.0 / lmNFed, lmMaxCvUs / 1000.0,
+                        lmSumFeedUs / 1000.0 / lmNFed, lmMaxFeedUs / 1000.0,
+                        lmNExt ? lmSumExtUs / 1000.0 / lmNExt : 0.0,
+                        lmMaxExtUs / 1000.0, lmNExt);
+                    lmSumFeedUs = lmMaxFeedUs = lmSumCvUs = lmMaxCvUs = 0;
+                    lmSumExtUs = lmMaxExtUs = 0; lmNFed = lmNExt = 0; lmQDepthSum = 0;
+                    lmWinStart = Clock::now();
                 }
             }
         }
@@ -843,6 +992,7 @@ LiveMeshSyncResult runLiveMeshSyncCheck(
     if (framesCamXyz.size() != posesRt.size() || framesCamXyz.empty()) return r;
     bool bbValid = false;
     double bb[6] = {};
+    VoxelTsdfAccumulator tsdf;
     std::vector<im::PointRecord> cards;
     if (useGpu) {
         GpuMeshWrapper gpu(gridMm);
@@ -851,7 +1001,7 @@ LiveMeshSyncResult runLiveMeshSyncCheck(
             const double* p = posesRt[i].data();
             const double R[9] = {p[0], p[1], p[2], p[3], p[4], p[5], p[6], p[7], p[8]};
             const double T[3] = {p[9], p[10], p[11]};
-            const int nc = convertFrameToCards(
+            const int nc = tsdf.ingestFrame(
                 framesCamXyz[i].data(), static_cast<int>(framesCamXyz[i].size() / 3),
                 R, T, gridMm, cards, bbValid, bb);
             if (nc > 0 && !gpu.feedAndConstruct(cards.data(), nc)) return r;
@@ -875,7 +1025,7 @@ LiveMeshSyncResult runLiveMeshSyncCheck(
             const double* p = posesRt[i].data();
             const double R[9] = {p[0], p[1], p[2], p[3], p[4], p[5], p[6], p[7], p[8]};
             const double T[3] = {p[9], p[10], p[11]};
-            const int nc = convertFrameToCards(
+            const int nc = tsdf.ingestFrame(
                 framesCamXyz[i].data(), static_cast<int>(framesCamXyz[i].size() / 3),
                 R, T, gridMm, cards, bbValid, bb);
             if (nc > 0) {
@@ -909,6 +1059,7 @@ LiveMeshSyncResult runLiveMeshSyncCheck(
 struct LiveMeshGpuBuilder::Impl {
     float gridMm = 0.5f;
     std::unique_ptr<GpuMeshWrapper> gpu;
+    VoxelTsdfAccumulator tsdf;
     std::vector<im::PointRecord> cards;
     bool bboxValid = false;
     double bbox[6] = {};
@@ -935,8 +1086,8 @@ std::string LiveMeshGpuBuilder::lastError() const {
 bool LiveMeshGpuBuilder::feedFrame(const float* xyzCam, int nPts,
                                    const double R[9], const double T[3]) {
     if (!healthy() || !xyzCam || nPts <= 0) return false;
-    const int nc = convertFrameToCards(xyzCam, nPts, R, T, impl_->gridMm,
-                                       impl_->cards, impl_->bboxValid, impl_->bbox);
+    const int nc = impl_->tsdf.ingestFrame(xyzCam, nPts, R, T, impl_->gridMm,
+                                           impl_->cards, impl_->bboxValid, impl_->bbox);
     if (nc <= 0) return true;
     if (!impl_->gpu->feedAndConstruct(impl_->cards.data(), nc)) return false;
     ++impl_->fed;

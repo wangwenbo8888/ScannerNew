@@ -3277,11 +3277,13 @@ void FiveChainExecutor::fuseLoop() {
                                && zgGatePass
                                && j->eCount > 0 && j->eSlot >= 0;
             if (fused) {
+                const long long fzA = steadyNs();
                 // 261212 实时三角面预览异步抄送（满丢不反压；未注册＝零开销）
                 if (liveMeshSink_) {
                     liveMeshSink_(j->idx, eBlocks_[static_cast<size_t>(j->eSlot)],
                                   j->eCount, j->prod.R, j->prod.T);
                 }
+                const long long fzB = steadyNs();
                 // 261212 Z4 在线 TSDF 融合旁路（operators.zg_online_fusion.enabled=true）
                 if (zgOnlineFuseOn_ && zgOnlinePf_) {
                     const float* eb = eBlocks_[static_cast<size_t>(j->eSlot)];
@@ -3311,6 +3313,7 @@ void FiveChainExecutor::fuseLoop() {
                 if (fusePending_) {
                     const long long tfp0 = steadyNs();   // 261205 停机计时诊断
                     auto prev = h_.voxelFuseOp_->Finish();
+                    pubFzFinUs_.store((steadyNs() - tfp0) / 1000, std::memory_order_relaxed);
                     setFusePending_(false);
                     if (steadyNs() - tfp0 > 200000000LL)
                         JMW_LOG_WARN("07-FiveChain",
@@ -3324,6 +3327,7 @@ void FiveChainExecutor::fuseLoop() {
                     // Finish 已同步整条 fS_ 流 → 在飞 E 槽的 H2D 全部落定，批量回收
                     drainPendingERelease_();
                 }
+                const long long fzC = steadyNs();
                 const int eSlot = j->eSlot;
                 cv::cuda::GpuMat view;
                 if (eZero_) {
@@ -3353,11 +3357,7 @@ void FiveChainExecutor::fuseLoop() {
                 auto res = h_.voxelFuseOp_->ExecuteDeferred(
                     view, cv::Matx33d(j->prod.R),
                     cv::Vec3d(j->prod.T[0], j->prod.T[1], j->prod.T[2]), fS_);
-                if (steadyNs() - tExe0 > 200000000LL)
-                    JMW_LOG_WARN("07-FiveChain",
-                        "[FC-STOP] ExecuteDeferred 耗时 {:.0f} ms（帧 {} success={} msg={}）",
-                        static_cast<double>(steadyNs() - tExe0) / 1000000.0, j->idx,
-                        res.success ? 1 : 0, res.message);
+                pubFzExeUs_.store((steadyNs() - tExe0) / 1000, std::memory_order_relaxed);
                 if (!res.success) {
                     fS_.waitForCompletion();   // 防御：排干后批量回收
                     drainPendingERelease_();
@@ -3371,6 +3371,13 @@ void FiveChainExecutor::fuseLoop() {
                 if (metricsOn_ && recs_)
                     recs_[static_cast<size_t>(j->idx)].v[kFcWallFuse]
                         .store((steadyNs() - t0) / 1000, std::memory_order_relaxed);   // us
+                // 261212 融合段细分（仅实时无 recs_ 时累计，供 [FC-FUSE] 每 2s 汇总）
+                if (!recs_) {
+                    const long long fzD = steadyNs();
+                    rtFzSumUs_[0] += (fzB - fzA) / 1000; rtFzMaxUs_[0] = std::max(rtFzMaxUs_[0], (fzB - fzA) / 1000); ++rtFzCnt_[0];
+                    rtFzSumUs_[1] += (fzC - fzB) / 1000; rtFzMaxUs_[1] = std::max(rtFzMaxUs_[1], (fzC - fzB) / 1000); ++rtFzCnt_[1];
+                    rtFzSumUs_[2] += (fzD - fzC) / 1000; rtFzMaxUs_[2] = std::max(rtFzMaxUs_[2], (fzD - fzC) / 1000); ++rtFzCnt_[2];
+                }
             }
             if (j->eSlot >= 0) {
                 releaseEBlock(j->eSlot);   // 未融合帧无 H2D，直接回收
@@ -3717,6 +3724,28 @@ bool FiveChainExecutor::collect(int curIdx, CycleProducts& out, std::string& err
                 avg1b(0), max1b(0), avg1b(1), max1b(1), avg1b(2), max1b(2),
                 avg1b(3), max1b(3), avg1b(4), max1b(4), avg1b(5), max1b(5),
                 avg1b(6), max1b(6), avg1b(7), max1b(7), avg1b(8), max1b(8), avg1b(9), max1b(9));
+            {
+                auto avgFz = [&](int k) -> double {
+                    return rtFzCnt_[k] > 0
+                        ? (static_cast<double>(rtFzSumUs_[k]) / static_cast<double>(rtFzCnt_[k])) / 1000.0
+                        : -1.0;
+                };
+                auto maxFz = [&](int k) -> double {
+                    return rtFzCnt_[k] > 0 ? static_cast<double>(rtFzMaxUs_[k]) / 1000.0 : -1.0;
+                };
+                JMW_LOG_INFO("07-FiveChain",
+                    "[FC-FUSE] avgMs[max]: sinkLM={:.2f}[{:.1f}] finPrev={:.2f}[{:.1f}] "
+                    "h2dExe={:.2f}[{:.1f}] n={} | last finPrev={:.2f}ms h2dExe={:.2f}ms",
+                    avgFz(0), maxFz(0), avgFz(1), maxFz(1), avgFz(2), maxFz(2),
+                    rtFzCnt_[0],
+                    static_cast<double>(pubFzFinUs_.load(std::memory_order_relaxed)) / 1000.0,
+                    static_cast<double>(pubFzExeUs_.load(std::memory_order_relaxed)) / 1000.0);
+                for (int k = 0; k < 4; ++k) {
+                    rtFzSumUs_[k] = 0;
+                    rtFzMaxUs_[k] = 0;
+                    rtFzCnt_[k] = 0;
+                }
+            }
             rtStatWinStartNs_ = tAfterPop;
             rtStatN_ = 0;
             for (int k = 0; k < 10; ++k) {

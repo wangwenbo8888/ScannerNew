@@ -698,6 +698,15 @@ private:
                                               // 默认关——节拍线程每帧省 30-80μs 提交税）
     int dbgInterval_ = 0;                     // JMW_FCDBG 实时行（0=off）
     long long lastCollectNs_ = 0;
+    // 261212 融合线程侧细分探针（fuse 线程私有；stUs[7]=fuse 之内再拆）：
+    // 0=sinkLiveMesh(拷贝入队) 1=Finish(上一帧落地同步) 2=H2D+ExecuteDeferred 3=chF 推送前杂项
+    long long rtFzSumUs_[4] = {};
+    long long rtFzMaxUs_[4] = {};
+    int rtFzCnt_[4] = {};
+    // 261212 GPU 占用探针（fuse 线程的 Finish 同步等待＝上一帧融合内核＋当时 GPU 上
+    // 其它工作（LiveMesh 构网/1b 提取）的排队；与 FC-1B 的 drain 互为佐证）
+    std::atomic<long long> pubFzFinUs_{-1};   // 最近一次 Finish 同步耗时（μs）
+    std::atomic<long long> pubFzExeUs_{-1};   // 最近一次 ExecuteDeferred 发射耗时（μs）
     // 261212 实时模式每 2s 分段耗时汇总（collect 线程私有，零堆增长——专用于定位实时吞吐瓶颈）
     long long rtStatWinStartNs_ = 0;
     long long rtPrevCollectExitNs_ = 0;

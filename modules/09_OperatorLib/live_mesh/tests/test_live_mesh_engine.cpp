@@ -1,11 +1,15 @@
 // test_live_mesh_engine.cpp — 261212 实时三角面预览引擎（GPU/CPU + 异步直连）产线单测
 #include <gtest/gtest.h>
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <chrono>
 #include <cmath>
 #include <condition_variable>
+#include <cstdio>
 #include <mutex>
+#include <random>
+#include <string>
 #include <thread>
 #include <vector>
 
@@ -34,6 +38,74 @@ std::vector<float> makeHemisphereFrame(double radius, double cz, int nTheta, int
         }
     }
     return pts;
+}
+
+// 261212 诊断辅助：三角面集合的规范化（顶点位置量化到 0.01mm，面内三点按字典序，
+// 面列表排序）——用于「增量更新 vs 从零重建」逐三角面对比。
+using CanonTri = std::array<float, 9>;
+
+CanonTri canonTri(const std::vector<float>& v, uint32_t a, uint32_t b, uint32_t c) {
+    const uint32_t id[3] = {a, b, c};
+    CanonTri p{};
+    for (int k = 0; k < 3; ++k)
+        for (int ch = 0; ch < 3; ++ch) {
+            const size_t vi = static_cast<size_t>(id[k]);
+            p[static_cast<size_t>(3 * k + ch)] =
+                std::round(v[3 * vi + static_cast<size_t>(ch)] * 100.0f) / 100.0f;
+        }
+    // 三点按字典序排（面无向）
+    for (int i = 0; i < 2; ++i)
+        for (int k = 0; k < 2 - i; ++k) {
+            auto x = p.begin() + 3 * k, y = p.begin() + 3 * (k + 1);
+            if (std::lexicographical_compare(y, y + 3, x, x + 3))
+                std::swap_ranges(x, x + 3, y);
+        }
+    return p;
+}
+
+std::vector<CanonTri> canonTris(const std::vector<float>& v, const std::vector<uint32_t>& t) {
+    std::vector<CanonTri> out;
+    out.reserve(t.size() / 3);
+    for (size_t i = 0; i + 2 < t.size(); i += 3)
+        out.push_back(canonTri(v, t[i], t[i + 1], t[i + 2]));
+    std::sort(out.begin(), out.end());
+    return out;
+}
+
+// a 中有、b 中没有的个数（两序列均已排序）
+size_t setDiffSize(const std::vector<CanonTri>& a, const std::vector<CanonTri>& b) {
+    size_t n = 0;
+    for (auto it = a.begin(); it != a.end(); ++it)
+        if (!std::binary_search(b.begin(), b.end(), *it)) ++n;
+    return n;
+}
+
+// 261212 诊断辅助：在半球上取一族平行扫描线（平面 x = x_k，间距 spacing），
+// 沿线点距 ptStep——模拟真实激光按帧逐线扫过（每条线一帧）。
+std::vector<std::vector<float>> makeScanLines(double radius, double cz, double spacing,
+                                              double ptStep) {
+    std::vector<std::vector<float>> lines;
+    constexpr double kPi = 3.14159265358979323846;
+    const double rMax = radius * std::sin(0.45 * kPi);
+    const double zMin = cz - radius * std::cos(0.45 * kPi);
+    for (double x = -rMax + spacing * 0.5; x < rMax; x += spacing) {
+        const double r = std::sqrt(std::max(0.0, radius * radius - x * x));
+        if (r < 1e-6) continue;
+        double cosa = (cz - zMin) / r;
+        cosa = std::max(-1.0, std::min(1.0, cosa));
+        const double amax = std::acos(cosa);
+        const int n = std::max(2, static_cast<int>(2.0 * amax * r / ptStep) + 1);
+        std::vector<float> pts;
+        pts.reserve(static_cast<size_t>(n) * 3);
+        for (int i = 0; i < n; ++i) {
+            const double a = -amax + 2.0 * amax * i / (n - 1);
+            pts.push_back(static_cast<float>(x));
+            pts.push_back(static_cast<float>(r * std::sin(a)));
+            pts.push_back(static_cast<float>(cz - r * std::cos(a)));
+        }
+        lines.push_back(std::move(pts));
+    }
+    return lines;
 }
 
 }  // namespace
@@ -177,4 +249,241 @@ TEST(LiveMeshEngineTest, GpuBuilderProducesDenseMeshFromMultipleFrames) {
     ASSERT_TRUE(builder.finish(verts, tris));
     EXPECT_GT(verts.size() / 3, 200u);
     EXPECT_GT(tris.size() / 3, 500u);
+}
+
+// 261212 真机报「预览网格总是出现孔洞／后面的三角形把前面的断开」。
+// 复现口径：同一片区域带亚毫米抖动反复重扫（手持实扫就是这样），每遍抽取一次网格。
+// 判据：重扫不应让已成的面流失——逐遍三角面数应稳定，且与 CPU 权威实现（同帧序列）
+// 的差距保持在既有 2% 门内。若逐遍递减或远低于 CPU，即坐实「重扫删旧面」。
+TEST(LiveMeshEngineTest, RescanWithJitterDoesNotLoseTriangles) {
+    const float grid = 1.0f;
+    const auto base = makeHemisphereFrame(20.0, 300.0, 28, 72);
+    const int nPts = static_cast<int>(base.size() / 3);
+    const int kFramesPerPass = 6;
+    const int kPasses = 12;
+    std::mt19937 rng(20261212u);
+    std::uniform_real_distribution<double> jt(-0.15, 0.15);   // 位姿抖动（±0.15mm，手持实扫量级）
+    std::uniform_real_distribution<double> np(-0.03, 0.03);   // 点噪声（±0.03mm）
+
+    // 预生成全部帧（GPU 逐遍抽取 与 CPU/同步入口 必须吃完全相同的帧序列）
+    std::vector<std::vector<float>> frames;
+    std::vector<std::array<double, 12>> poses;
+    for (int p = 0; p < kPasses; ++p) {
+        for (int f = 0; f < kFramesPerPass; ++f) {
+            const double T[3] = {f * 0.25 + jt(rng), jt(rng), jt(rng)};
+            std::vector<float> xyz(base.size());
+            for (int i = 0; i < nPts; ++i) {
+                xyz[3 * i + 0] = static_cast<float>(base[3 * i + 0] + np(rng));
+                xyz[3 * i + 1] = static_cast<float>(base[3 * i + 1] + np(rng));
+                xyz[3 * i + 2] = static_cast<float>(base[3 * i + 2] + np(rng));
+            }
+            frames.push_back(std::move(xyz));
+            poses.push_back({1, 0, 0, 0, 1, 0, 0, 0, 1, T[0], T[1], T[2]});
+        }
+    }
+
+    // —— GPU 增量：一个引擎连吃全部帧，每遍抽取一次 ——
+    LiveMeshGpuBuilder builder(grid);
+    ASSERT_TRUE(builder.healthy()) << builder.lastError();
+    std::vector<std::vector<float>> gpuV;
+    std::vector<std::vector<uint32_t>> gpuT;
+    size_t fi = 0;
+    for (int p = 0; p < kPasses; ++p) {
+        for (int f = 0; f < kFramesPerPass; ++f, ++fi) {
+            const double* q = poses[fi].data();
+            const double R[9] = {q[0], q[1], q[2], q[3], q[4], q[5], q[6], q[7], q[8]};
+            const double T[3] = {q[9], q[10], q[11]};
+            ASSERT_TRUE(builder.feedFrame(frames[fi].data(), nPts, R, T)) << builder.lastError();
+        }
+        std::vector<float> v;
+        std::vector<uint32_t> t;
+        ASSERT_TRUE(builder.finish(v, t)) << builder.lastError();
+        gpuV.push_back(std::move(v));
+        gpuT.push_back(std::move(t));
+    }
+
+    // —— CPU 权威：每遍都用「同样帧序列从零重建」（最新观测说了算的正确答案）——
+    //    以及 GPU 从零重建（区分「增量更新出错」与「实现本身」）——
+    std::vector<size_t> cpuN, gpuIncN, gpuFreshN;
+    std::vector<std::vector<float>> cpuV;
+    std::vector<std::vector<uint32_t>> cpuT;
+    for (int p = 0; p < kPasses; ++p) {
+        const size_t n = static_cast<size_t>((p + 1) * kFramesPerPass);
+        std::vector<std::vector<float>> fr(frames.begin(), frames.begin() + n);
+        std::vector<std::array<double, 12>> po(poses.begin(), poses.begin() + n);
+        const auto rc = runLiveMeshSyncCheck(false, grid, fr, po);
+        const auto rg = runLiveMeshSyncCheck(true, grid, fr, po);
+        ASSERT_TRUE(rc.ok);
+        ASSERT_TRUE(rg.ok);
+        cpuN.push_back(static_cast<size_t>(rc.nt));
+        gpuFreshN.push_back(static_cast<size_t>(rg.nt));
+        gpuIncN.push_back(gpuT[static_cast<size_t>(p)].size() / 3);
+        cpuV.push_back(rc.verts);
+        cpuT.push_back(rc.tris);
+    }
+    fprintf(stderr, "[RescanJitter] 逐遍三角面数（格长 %.1fmm）\n  CPU 从零重建: ", grid);
+    for (size_t n : cpuN) fprintf(stderr, "%zu ", n);
+    fprintf(stderr, "\n  GPU 从零重建: ");
+    for (size_t n : gpuFreshN) fprintf(stderr, "%zu ", n);
+    fprintf(stderr, "\n  GPU 增量更新: ");
+    for (size_t n : gpuIncN) fprintf(stderr, "%zu ", n);
+    fprintf(stderr, "\n");
+
+    // ① 每一遍：增量 GPU 必须与「同帧从零重建的 CPU」一致（计数 2% 门）
+    for (size_t p = 0; p < cpuN.size(); ++p) {
+        EXPECT_NEAR(static_cast<double>(gpuIncN[p]), static_cast<double>(cpuN[p]),
+                    static_cast<double>(std::max<size_t>(1, cpuN[p])) * 0.02)
+            << "第 " << p + 1 << " 遍：GPU 增量 " << gpuIncN[p] << " vs CPU " << cpuN[p]
+            << "（增量更新丢了/多了面）";
+    }
+    // ② 末态逐三角面对比（顶点位置 0.01mm 量化后取集合）：互相缺失都须 <2%
+    {
+        const size_t last = cpuN.size() - 1;
+        const auto a = canonTris(gpuV[last], gpuT[last]);
+        const auto b = canonTris(cpuV[last], cpuT[last]);
+        EXPECT_FALSE(a.empty());
+        EXPECT_FALSE(b.empty());
+        const size_t onlyGpu = setDiffSize(a, b);
+        const size_t onlyCpu = setDiffSize(b, a);
+        fprintf(stderr, "[RescanJitter] 末态逐三角面: GPU=%zu CPU=%zu 仅GPU有=%zu 仅CPU有=%zu\n",
+                a.size(), b.size(), onlyGpu, onlyCpu);
+        EXPECT_LT(onlyGpu, static_cast<size_t>(b.size() * 0.02 + 1));
+        EXPECT_LT(onlyCpu, static_cast<size_t>(b.size() * 0.02 + 1));
+    }
+}
+
+// 261212 采样间距探针（纯诊断打印）：真机趟实测「相邻处理帧之间扫仪移动 2.4mm，
+// 84% 超过格长」——本探针量出构网引擎对「扫描线间距」的容忍度：
+// 同一半球，按间距 s 取一族平行扫描线（沿线点距 0.2mm，每条线一帧），看能成多少面。
+// 覆盖率 = 三角面数 / 密采（s=0.2mm）三角面数。
+TEST(LiveMeshEngineTest, LineSpacingProbe) {
+    const float grid = 1.0f;
+    const double spacing[] = {0.2, 0.5, 1.0, 1.5, 2.0, 2.4, 3.0, 4.8};
+    const double R[9] = {1, 0, 0, 0, 1, 0, 0, 0, 1};
+    const double T[3] = {0, 0, 0};
+    double dense = 0.0;
+    fprintf(stderr, "[LineSpacing] 格长 %.1fmm，半球 R=20mm，平行扫描线（沿线点距 0.2mm）\n", grid);
+    fprintf(stderr, "[LineSpacing]   线间距(mm)  三角面数  覆盖率(对比密采)\n");
+    for (double s : spacing) {
+        LiveMeshGpuBuilder builder(grid);
+        ASSERT_TRUE(builder.healthy()) << builder.lastError();
+        for (const auto& line : makeScanLines(20.0, 300.0, s, 0.2)) {
+            ASSERT_TRUE(builder.feedFrame(line.data(), static_cast<int>(line.size() / 3), R, T))
+                << builder.lastError();
+        }
+        std::vector<float> v;
+        std::vector<uint32_t> t;
+        ASSERT_TRUE(builder.finish(v, t)) << builder.lastError();
+        const double nt = static_cast<double>(t.size() / 3);
+        if (s <= 0.2) dense = nt;
+        fprintf(stderr, "[LineSpacing]   %8.1f  %9.0f  %8.1f%%\n", s, nt,
+                dense > 0 ? 100.0 * nt / dense : 0.0);
+    }
+    EXPECT_GT(dense, 500.0);   // 密采必须能成面，否则探针本身无效
+}
+
+// 261212 诊断探针：验证两个关键假设——
+//   (A) 单遍密采一块 40x40mm 平板，仅改变相机视角（0°/20°/40°/60°/正反方向），
+//       看三角面是否因视线法向/w符号问题出现大片孔洞；
+//   (B) 先从 0° 密采成一整张完整平板，再从不同视角（+35°/-35°）稀疏或半区重扫，
+//       看“后面扫的”会不会把“前面已成的面片”打穿断开。
+TEST(LiveMeshEngineTest, ViewAngleAndRescanProbe) {
+    const float grid = 1.0f;
+    // 40x40mm 平板 z=300.3mm（点距 0.25mm，161x161=25921 点）
+    std::vector<float> planeWorld;
+    for (int iy = -80; iy <= 80; ++iy)
+        for (int ix = -80; ix <= 80; ++ix) {
+            planeWorld.push_back(ix * 0.25f);
+            planeWorld.push_back(iy * 0.25f);
+            planeWorld.push_back(300.3f);
+        }
+    auto makeView = [&](double tiltXDeg, double tiltYDeg, bool flipZ,
+                        double zNoise, int xStride) {
+        const double ax = tiltXDeg * 3.14159265358979323846 / 180.0;
+        const double ay = tiltYDeg * 3.14159265358979323846 / 180.0;
+        const double dist = 300.0;
+        // 相机位置在 (dist*sin(ay), dist*sin(ax), 300.3 ± dist*cos)
+        const double cx = dist * std::sin(ay);
+        const double cy = dist * std::sin(ax);
+        const double cz = 300.3 + (flipZ ? +dist : -dist) * std::cos(ay) * std::cos(ax);
+        // 用单位 R、把点转到相机系 = world - T，这样 world = R*cam + T 精确还原平板
+        std::array<double, 12> pose = {1, 0, 0, 0, 1, 0, 0, 0, 1, cx, cy, cz};
+        std::vector<float> cam;
+        for (int iy = -80; iy <= 80; ++iy)
+            for (int ix = -80; ix <= 80; ix += xStride) {
+                cam.push_back(static_cast<float>(ix * 0.25 - cx));
+                cam.push_back(static_cast<float>(iy * 0.25 - cy));
+                cam.push_back(static_cast<float>(300.3 + zNoise - cz));
+            }
+        return std::make_pair(std::move(cam), pose);
+    };
+
+    fprintf(stderr, "[ViewAngle] (A) 40x40mm 平板(期望 ~3200~3362 三角面) 单遍密采，改变相机视角:\n");
+    const std::pair<double, double> angles[] = {
+        {0, 0}, {0, 20}, {0, 40}, {0, 60}, {30, 30}, {45, 45}};
+    auto zRms = [](const std::vector<float>& v, double zRef, double& maxErr) {
+        maxErr = 0.0;
+        if (v.empty()) return 0.0;
+        double s2 = 0.0;
+        const size_t n = v.size() / 3;
+        for (size_t i = 0; i < n; ++i) {
+            const double e = std::fabs(static_cast<double>(v[3 * i + 2]) - zRef);
+            if (e > maxErr) maxErr = e;
+            s2 += e * e;
+        }
+        return std::sqrt(s2 / static_cast<double>(n));
+    };
+    for (auto [tx, ty] : angles) {
+        for (bool flip : {false, true}) {
+            auto [cam, pose] = makeView(tx, ty, flip, 0.0, 1);
+            LiveMeshGpuBuilder b(grid);
+            ASSERT_TRUE(b.healthy());
+            const double R[9] = {1, 0, 0, 0, 1, 0, 0, 0, 1};
+            const double T[3] = {pose[9], pose[10], pose[11]};
+            ASSERT_TRUE(b.feedFrame(cam.data(), static_cast<int>(cam.size() / 3), R, T));
+            std::vector<float> v; std::vector<uint32_t> t;
+            ASSERT_TRUE(b.finish(v, t));
+            double maxE = 0.0;
+            const double rms = zRms(v, 300.3, maxE);
+            fprintf(stderr, "  tilt=(%2.0f,%2.0f) flipZ=%d -> tris=%zu zRms=%.3fmm zMax=%.3fmm\n",
+                    tx, ty, flip ? 1 : 0, t.size() / 3, rms, maxE);
+            EXPECT_GE(t.size() / 3, 3100u)
+                << "tilt=(" << tx << "," << ty << ") flipZ=" << flip << " 单遍密采丢失过多面";
+            EXPECT_LT(rms, 0.55) << "平板顶点偏离真实平面过大";
+        }
+    }
+
+    fprintf(stderr, "[ViewAngle] (B) 先 0° 密采成完整面片，再换视角重扫（有/无 0.3mm 误差，整片/稀疏线）:\n");
+    struct Case { const char* name; double tx, ty; double zErr; int stride; };
+    const Case cases[] = {
+        {"+35° 整片 0误差",   0,  35,  0.0, 1},
+        {"+35° 整片 +0.3mm",  0,  35,  0.3, 1},
+        {"+35° 隔2mm稀疏线 0误差", 0, 35, 0.0, 8},
+        {"+35° 隔2mm稀疏线 +0.3mm", 0, 35, 0.3, 8},
+        {"(40°,40°) 隔2mm稀疏线 +0.4mm", 40, 40, 0.4, 8},
+        {"0° 隔2mm稀疏线 +0.6mm(跨格)", 0, 0, 0.6, 8},
+    };
+    const double R[9] = {1, 0, 0, 0, 1, 0, 0, 0, 1};
+    for (const auto& c : cases) {
+        LiveMeshGpuBuilder b(grid);
+        ASSERT_TRUE(b.healthy());
+        auto [cam0, pose0] = makeView(0, 0, false, 0.0, 1);
+        const double T0[3] = {pose0[9], pose0[10], pose0[11]};
+        ASSERT_TRUE(b.feedFrame(cam0.data(), static_cast<int>(cam0.size() / 3), R, T0));
+        std::vector<float> v0; std::vector<uint32_t> t0;
+        ASSERT_TRUE(b.finish(v0, t0));
+
+        auto [cam1, pose1] = makeView(c.tx, c.ty, false, c.zErr, c.stride);
+        const double T1[3] = {pose1[9], pose1[10], pose1[11]};
+        ASSERT_TRUE(b.feedFrame(cam1.data(), static_cast<int>(cam1.size() / 3), R, T1));
+        std::vector<float> v1; std::vector<uint32_t> t1;
+        ASSERT_TRUE(b.finish(v1, t1));
+        double maxE = 0.0;
+        const double rms = zRms(v1, 300.3, maxE);
+        fprintf(stderr, "  %-30s: 重扫前=%zu -> 重扫后=%zu (变化 %+lld) zRms=%.3fmm\n",
+                c.name, t0.size() / 3, t1.size() / 3,
+                static_cast<long long>(t1.size() / 3) - static_cast<long long>(t0.size() / 3), rms);
+        EXPECT_GE(static_cast<double>(t1.size() / 3), static_cast<double>(t0.size() / 3) * 0.98)
+            << c.name << " 换视角重扫打穿了已有面片";
+    }
 }
