@@ -117,11 +117,12 @@ public:
         double laserPoseVoxelInflateMax = 0.05;
         // ── 261212 自 zg_chain 沙盒移植：BA 后逐帧体检（隔离坏残差/少观测帧不进重放）──
         GbaFrameHealthConfig frameHealth;
-        // ── 261212 自 zg_chain 沙盒移植：Z6 原版融合复刻重放构网（ZGOrigFusion）──
+        // ── 261212 自 zg_chain 沙盒移植：Z6 原版融合复刻重放构网（ZGOrigFusion / GPU 全量帧）──
         bool zgOrigFusionEnabled = false;
+        bool zgOrigFusionUseGpu = false;   // true＝GPU 全量帧 InstantMesh 构网（不抽 1/46，~10s 出同等致密成品）；false＝CPU ZGOrigFusion
         zfo::OrigFusionConfig zgOrigFusionCfg{};
         std::string zgOrigFusionOutPath = "artifacts/zg_orig_fusion_mesh.ply";
-        int zgOrigFusionMaxFrames = 300;   // 均匀抽帧上限（0＝不限；长会话防 CPU 重放耗时数十分钟）
+        int zgOrigFusionMaxFrames = 300;   // 均匀抽帧上限（仅 CPU 后端使用；GPU 全量不抽帧）
     };
 
     /// GBA 执行函数（测试注入假 09 适配；空=真 GlobalBundleAdjustmentCPU::Execute）

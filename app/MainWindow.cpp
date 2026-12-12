@@ -2239,33 +2239,37 @@ void MainWindow::showVirtualKeypad(bool force) {
     if (force) m_vkeyHidden = false;
     else if (m_vkeyHidden) return;                 // 自动弹出尊重「用户已隐藏」
     if (!m_vkeyPad) {
-        m_vkeyPad = new QDialog(this);   // 261017 用户口径：挂主窗——跟随移动/最小化同隐/不再压其它软件
-        // 260705 卡片化（与菜单/全局优化弹窗/悬浮工具栏同风）：白底圆角无边框浮层
-        m_vkeyPad->setWindowFlag(Qt::FramelessWindowHint, true);
+        m_vkeyPad = new QDialog(this);   // 261212 悬浮置顶表盘：始终在主界面最上层，可任意拖动
+        m_vkeyPad->setWindowFlags(Qt::Tool | Qt::FramelessWindowHint | Qt::WindowStaysOnTopHint);
         m_vkeyPad->setAttribute(Qt::WA_TranslucentBackground);
         m_vkeyPad->setWindowTitle(QStringLiteral("虚拟按键表盘"));
         m_vkeyPad->setObjectName("benchCardVkeyPad");
         m_vkeyPad->setModal(false);
-        m_vkeyPad->installEventFilter(this);   // 261212 支持鼠标拖动任意挪动位置
+        m_vkeyPad->installEventFilter(this);
         m_vkeyPad->setStyleSheet(
-            "QDialog { background-color: white; border: 1px solid #e0e0e0;"
-            " border-radius: 8px; }");
+            "QDialog { background-color: rgba(255,255,255,245); border: 1px solid #d0d0d0;"
+            " border-radius: 6px; }");
         auto* lay = new QGridLayout(m_vkeyPad);
-        lay->setContentsMargins(10, 8, 10, 8);
-        lay->setHorizontalSpacing(6);
-        lay->setVerticalSpacing(5);
-        // 卡片标题（frameless 无系统标题栏——内置品牌标题行＋✕ 收掉表盘，同菜单弹窗）
-        auto* padTitle = new QLabel(QStringLiteral("虚拟按键表盘"), m_vkeyPad);
-        padTitle->setObjectName("cardTitle");
+        lay->setContentsMargins(6, 4, 6, 4);
+        lay->setHorizontalSpacing(3);
+        lay->setVerticalSpacing(3);
+        // 卡片标题（紧凑型＋可按住拖动）
+        auto* padTitle = new QLabel(QStringLiteral("虚拟按键（按住拖动）"), m_vkeyPad);
+        padTitle->setObjectName("vkeyDragHandle");
         padTitle->setAlignment(Qt::AlignCenter);
+        padTitle->setCursor(Qt::SizeAllCursor);
+        padTitle->setToolTip(QStringLiteral(
+            "按住标题栏或空白处可任意拖动\n"
+            "蓝框＝可按 · 灰框＝当前不可用 · ✕＝隐藏（工具栏「⌨ 按键」可重开）"));
         padTitle->setStyleSheet(
-            "font-size: 13px; font-weight: bold; color: #8B1A2B; padding: 0 0 6px 0;");
+            "font-size: 11px; font-weight: bold; color: #8B1A2B; padding: 1px 0 2px 0;");
+        padTitle->installEventFilter(this);
         lay->addWidget(padTitle, 0, 0, 1, 3);
         auto* padClose = new QPushButton(QStringLiteral("✕"), m_vkeyPad);
-        padClose->setFixedSize(22, 22);
+        padClose->setFixedSize(18, 18);
         padClose->setCursor(Qt::PointingHandCursor);
         padClose->setStyleSheet(
-            "QPushButton { border: none; color: #999; font-size: 13px; }"
+            "QPushButton { border: none; color: #999; font-size: 11px; }"
             "QPushButton:hover { color: #c0392b; }");
         connect(padClose, &QPushButton::clicked, this, &MainWindow::hideVirtualKeypad);
         lay->addWidget(padClose, 0, 3, Qt::AlignRight | Qt::AlignTop);
@@ -2273,9 +2277,10 @@ void MainWindow::showVirtualKeypad(bool force) {
             QStringLiteral("单击"), QStringLiteral("双击"), QStringLiteral("长按")};
         for (int g = 0; g < 3; ++g) {
             auto* h = new QLabel(gestures[g], m_vkeyPad);
-            h->setObjectName("vkeyGestureLbl");
+            h->setObjectName("vkeyDragHandle");
             h->setAlignment(Qt::AlignCenter);
-            h->setStyleSheet("font-weight: bold; font-size: 12px; padding: 2px;");
+            h->setStyleSheet("font-weight: bold; font-size: 10px; color: #555; padding: 1px;");
+            h->installEventFilter(this);
             lay->addWidget(h, 1, g + 1);
         }
         // 行序＝U/D/L/R/M；按钮文本＝功能名（非手势名——列头已有手势，按钮要
@@ -2286,25 +2291,25 @@ void MainWindow::showVirtualKeypad(bool force) {
             QString tips[3];       // tooltip（完整描述）
         };
         const RowDef rows[] = {
-            { QStringLiteral("上键 U"), QChar('U'), true,
-              { QStringLiteral("菜单"), QStringLiteral("景深"), QStringLiteral("回主界面") },
+            { QStringLiteral("上U"), QChar('U'), true,
+              { QStringLiteral("菜单"), QStringLiteral("景深"), QStringLiteral("回主页") },
               { QStringLiteral("单击＝进/退菜单"),
                 QStringLiteral("双击＝景深直切 近↔远"),
                 QStringLiteral("长按＝回主界面（261004 暂时停用）") } },
-            { QStringLiteral("下键 D"), QChar('D'), false,
+            { QStringLiteral("下D"), QChar('D'), false,
               { QStringLiteral("—"), QStringLiteral("—"), QStringLiteral("—") },
               { QStringLiteral("协议 G01 无此键"), QStringLiteral("—"), QStringLiteral("—") } },
-            { QStringLiteral("左键 L"), QChar('L'), true,
+            { QStringLiteral("左L"), QChar('L'), true,
               { QStringLiteral("调档↓"), QStringLiteral("换对象"), QStringLiteral("预留") },
               { QStringLiteral("单击＝调档 ↓（菜单态＝游标下移）"),
                 QStringLiteral("双击＝换调节对象 亮度↔显示远近"),
                 QStringLiteral("长按＝预留") } },
-            { QStringLiteral("右键 R"), QChar('R'), true,
+            { QStringLiteral("右R"), QChar('R'), true,
               { QStringLiteral("调档↑"), QStringLiteral("预留"), QStringLiteral("预留") },
               { QStringLiteral("单击＝调档 ↑（菜单态＝游标上移）"),
                 QStringLiteral("双击＝预留"),
                 QStringLiteral("长按＝预留") } },
-            { QStringLiteral("中键 M"), QChar('M'), true,
+            { QStringLiteral("中M"), QChar('M'), true,
               { QStringLiteral("启停"), QStringLiteral("切模式"), QStringLiteral("急停") },
               { QStringLiteral("单击＝启/停扫描（菜单态＝选中）"),
                 QStringLiteral("双击＝切换扫描模式"),
@@ -2313,16 +2318,17 @@ void MainWindow::showVirtualKeypad(bool force) {
         for (int r = 0; r < 5; ++r) {
             const auto& row = rows[r];
             auto* lbl = new QLabel(row.name, m_vkeyPad);
-            lbl->setObjectName("vkeyRowLbl");
+            lbl->setObjectName("vkeyDragHandle");
             lbl->setStyleSheet(row.inProto
-                ? "font-weight: bold; font-size: 12px; padding: 2px;"
-                : "color:#999; font-size: 12px; padding: 2px;");
+                ? "font-weight: bold; font-size: 10px; padding: 1px 2px;"
+                : "color:#999; font-size: 10px; padding: 1px 2px;");
+            lbl->installEventFilter(this);
             lay->addWidget(lbl, r + 2, 0);
             for (int g = 0; g < 3; ++g) {
                 auto* btn = new QPushButton(row.btnText[g], m_vkeyPad);
                 btn->setObjectName("vkeyBtn");
-                btn->setMinimumHeight(28);           // 261017 缩小表盘（原 44 手指高度）
-                btn->setMinimumWidth(72);            // 文字不截断
+                btn->setMinimumHeight(21);
+                btn->setMinimumWidth(46);
                 m_vkeyBtns[r][g] = btn;               // 存指针（态同步用）
                 btn->setToolTip(row.tips[g]);
                 if (row.inProto) {
@@ -2339,19 +2345,14 @@ void MainWindow::showVirtualKeypad(bool force) {
                 lay->addWidget(btn, r + 2, g + 1);  // ← 关键行：加入网格布局
             }
         }
-        auto* note = new QLabel(
-            QStringLiteral("261002 临时测试机：经 G01 注入测试缝下发，与真机按键同链路\n"
-                           "蓝框＝可按 · 灰框＝当前不可用（门禁拦/功能口拒/协议预留）· 亮起＝实体键按下\n"
-                           "✕＝隐藏（不再自动弹出）；工具栏「⌨ 按键」重新打开"),
-            m_vkeyPad);
-        note->setStyleSheet("color:#888; font-size: 11px; padding: 2px;");
-        note->setAlignment(Qt::AlignCenter);
-        lay->addWidget(note, 7, 0, 1, 4);
-        // 当前全局态常驻标签（灰化/恢复是否与系统态同步——用户可验证）
+        // 当前全局态常驻标签（紧凑单行，也可按住拖动）
         m_vkeyStateLbl = new QLabel(m_vkeyPad);
+        m_vkeyStateLbl->setObjectName("vkeyDragHandle");
         m_vkeyStateLbl->setAlignment(Qt::AlignCenter);
-        m_vkeyStateLbl->setStyleSheet("font-size: 12px; padding: 4px;");
-        lay->addWidget(m_vkeyStateLbl, 8, 0, 1, 4);
+        m_vkeyStateLbl->setCursor(Qt::SizeAllCursor);
+        m_vkeyStateLbl->setStyleSheet("font-size: 10px; color: #555; padding: 2px 0 0 0;");
+        m_vkeyStateLbl->installEventFilter(this);
+        lay->addWidget(m_vkeyStateLbl, 7, 0, 1, 4);
 
         // 独立刷新定时器（500ms）——不依赖 info timer，排除连接问题
         auto* padTimer = new QTimer(m_vkeyPad);
@@ -2451,35 +2452,35 @@ void MainWindow::updateVirtualKeypadStates() {
 static QString vkeyStyleOn() {
     return QStringLiteral(
         "QPushButton { background-color: #E8F0FE; color: #1A5276;"
-        " border: 1px solid #2980B9; border-radius: 6px;"
-        " font-size: 14px; font-weight: bold; padding: 8px 12px; }"
+        " border: 1px solid #2980B9; border-radius: 4px;"
+        " font-size: 11px; font-weight: bold; padding: 2px 5px; }"
         "QPushButton:hover { background-color: #D4E6F1; }"
         "QPushButton:pressed { background-color: #AED6F1; }");
 }
 static QString vkeyStyleOff() {
     return QStringLiteral(
         "QPushButton { background-color: #E8E8E8; color: #B0B0B0;"
-        " border: 1px solid #D0D0D0; border-radius: 6px;"
-        " font-size: 14px; padding: 8px 12px; }");
+        " border: 1px solid #D0D0D0; border-radius: 4px;"
+        " font-size: 11px; padding: 2px 5px; }");
 }
 static QString vkeyStyleCalibMain() {
     return QStringLiteral(
         "QPushButton { background-color: #27AE60; color: white;"
-        " border: 2px solid #1E8449; border-radius: 6px;"
-        " font-size: 15px; font-weight: bold; padding: 8px 12px; }"
+        " border: 1px solid #1E8449; border-radius: 4px;"
+        " font-size: 11px; font-weight: bold; padding: 2px 5px; }"
         "QPushButton:hover { background-color: #2ECC71; }");
 }
 static QString vkeyStylePressed() {
     return QStringLiteral(
         "QPushButton { background-color: #F39C12; color: white;"
-        " border: 2px solid #D68910; border-radius: 6px;"
-        " font-size: 14px; font-weight: bold; padding: 8px 12px; }");
+        " border: 1px solid #D68910; border-radius: 4px;"
+        " font-size: 11px; font-weight: bold; padding: 2px 5px; }");
 }
 static QString vkeyStyleRejected() {
     return QStringLiteral(
         "QPushButton { background-color: #C0392B; color: white;"
-        " border: 2px solid #922B21; border-radius: 6px;"
-        " font-size: 14px; font-weight: bold; padding: 8px 12px; }");
+        " border: 1px solid #922B21; border-radius: 4px;"
+        " font-size: 11px; font-weight: bold; padding: 2px 5px; }");
 }
 
 void MainWindow::applyVkeyMask() {
@@ -2709,27 +2710,21 @@ void MainWindow::changeEvent(QEvent *event)
     }
 }
 
-// 261212 表盘跟随：锚在 3D 视图区右下角（完全避开左侧项目/参数/系统信息统计栏与底部居中编辑工具栏；
-// show() 后再定位防 QDialog 自动居中覆盖；支持鼠标拖动任意挪动）
+// 261212 表盘跟随：紧凑悬浮置顶，默认落位在「当前工程」右侧（m_3dView 左上角，不挡统计栏、
+// 滑条与远近色条）；用户按住标题栏或空白处拖走后保持自定位置不弹回
 void MainWindow::repositionVkeyPad()
 {
     if (!m_vkeyPad) return;
     if (m_vkeyPad->property("_userMoved").toBool()) return;
     m_vkeyPad->adjustSize();
-    const int w = m_vkeyPad->width() > 0 ? m_vkeyPad->width() : m_vkeyPad->sizeHint().width();
-    const int h = m_vkeyPad->height() > 0 ? m_vkeyPad->height() : m_vkeyPad->sizeHint().height();
-    if (m_3dViewArea) {
-        const QPoint br = m_3dViewArea->mapToGlobal(m_3dViewArea->rect().bottomRight());
-        const QPoint tl = m_3dViewArea->mapToGlobal(m_3dViewArea->rect().topLeft());
-        const int x = std::max(tl.x() + 12, br.x() - w - 16);
-        const int y = std::max(tl.y() + 12, br.y() - h - 16);
-        m_vkeyPad->move(x, y);
+    QWidget* anchor = m_3dView ? static_cast<QWidget*>(m_3dView) : m_3dViewArea;
+    if (anchor) {
+        const QPoint tl = anchor->mapToGlobal(anchor->rect().topLeft());
+        m_vkeyPad->move(tl.x() + 10, tl.y() + 8);
         return;
     }
     const QRect g = geometry();
-    const int x = std::max(g.left() + 12, g.right() - w - 16);
-    const int y = std::max(g.top() + 80, g.bottom() - h - 40);
-    m_vkeyPad->move(x, y);
+    m_vkeyPad->move(g.left() + g.width() * 2 / 7 + 72, g.top() + 100);
 }
 
 // ============================================================================
@@ -4521,7 +4516,8 @@ bool MainWindow::eventFilter(QObject *obj, QEvent *event)
         return QMainWindow::eventFilter(obj, event);
     }
 
-    if (obj->objectName() == "floatingToolbar" || obj->objectName() == "benchCardVkeyPad") {
+    if (obj->objectName() == "floatingToolbar" || obj->objectName() == "benchCardVkeyPad"
+        || obj->objectName() == "vkeyDragHandle") {
         if (event->type() == QEvent::MouseButtonPress) {
             QMouseEvent *mouseEvent = static_cast<QMouseEvent*>(event);
             if (mouseEvent->button() == Qt::LeftButton) {
@@ -4560,8 +4556,9 @@ bool MainWindow::eventFilter(QObject *obj, QEvent *event)
                     QWidget *widget = qobject_cast<QWidget*>(obj);
                     if (widget) {
                         widget->window()->move(newPos);
-                        if (obj->objectName() == "benchCardVkeyPad") {
-                            obj->setProperty("_userMoved", true);
+                        if (obj->objectName() == "benchCardVkeyPad"
+                            || obj->objectName() == "vkeyDragHandle") {
+                            widget->window()->setProperty("_userMoved", true);
                         }
                     }
                     

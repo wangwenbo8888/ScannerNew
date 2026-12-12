@@ -320,7 +320,7 @@
       "_c_decayFactor": "亚像素单调压制衰减系数（0..1，抑制旁瓣拖尾）",
       "decayFactor": 0.8,
       "_c_maxCapacity": "单帧单眼最大候选点容量（10000..1000000，同时决定持久化显存缓冲大小）",
-      "maxCapacity": 250000,
+      "maxCapacity": 65536,
       "_c_deviceId": "GPU 卡号",
       "deviceId": 0
     },
@@ -587,7 +587,9 @@
       "_c_outPath": "收工导出的复刻构网 PLY 文件路径",
       "outPath": "artifacts/zg_orig_fusion_mesh.ply",
       "_c_maxFrames": "均匀抽帧上限（0＝不限；长会话防 CPU 重放耗时数十分钟，默认 300 帧约 30~45 秒出完整网格）",
-      "maxFrames": 300
+      "maxFrames": 300,
+      "_c_backend": "261212 终局构网后端：\"gpu\"＝GPU 全量帧 InstantMesh 构网（不抽 1/46，100% 重放优化后位姿＋已删排除帧，~5~10s 产出与实时同等致密的终局网格）；\"cpu\"＝原 CPU ZGOrigFusion（受 maxFrames 抽帧限制）",
+      "backend": "gpu"
     },
     "live_mesh_preview": {
       "_": "【261212 自 zg_chain 沙盒移植】扫描期实时三角面预览（独立异步线程 + GPU 实时构网 InstantMesh 净室重写 + CUDA-GL 显卡直连渲染，三角留显存不搬回内存，单次画屏 <0.1ms；出错自动退回内存渲染，满丢不反压扫描链）。",

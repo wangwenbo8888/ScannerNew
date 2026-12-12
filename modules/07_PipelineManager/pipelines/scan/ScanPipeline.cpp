@@ -231,6 +231,7 @@ Scanner::Result ScanPipeline::start() {
         // 261212 自 zg_chain 沙盒移植：Z6 原版融合复刻重放构网（config zg_orig_fusion.*）
         {
             zgOrigFusionEnabled_ = false;
+            zgOrigFusionUseGpu_ = false;
             zgOrigFusionFollowUiRes_ = true;
             zgOrigFusionCfg_ = zfo::OrigFusionConfig{};
             zgOrigFusionOutPath_ = "artifacts/zg_orig_fusion_mesh.ply";
@@ -239,14 +240,16 @@ Scanner::Result ScanPipeline::start() {
                 && fcOpsJson_.at("zg_orig_fusion").is_object()) {
                 const auto& zj = fcOpsJson_.at("zg_orig_fusion");
                 zgOrigFusionEnabled_ = zj.value("enabled", false);
+                zgOrigFusionUseGpu_ = (zj.value("backend", std::string("cpu")) == "gpu");
                 zgOrigFusionFollowUiRes_ = zj.value("followUiResolution", true);
                 zgOrigFusionCfg_ = zfo::OrigFusionConfig::fromJson(zj);
                 zgOrigFusionOutPath_ = zj.value("outPath", zgOrigFusionOutPath_);
                 zgOrigFusionMaxFrames_ = zj.value("maxFrames", zgOrigFusionMaxFrames_);
             }
             JMW_LOG_INFO("07-ScanPipeline",
-                "[ScanPipeline] Z6 原版融合复刻重放构网：{}（grid={}mm windowScale={} maxFrames={} out={}）",
+                "[ScanPipeline] Z6 终局构网：{}（backend={} grid={}mm windowScale={} maxFrames={} out={}）",
                 zgOrigFusionEnabled_ ? "开" : "关",
+                zgOrigFusionUseGpu_ ? "gpu(全量帧)" : "cpu(抽帧)",
                 zgOrigFusionCfg_.grid, zgOrigFusionCfg_.windowScale,
                 zgOrigFusionMaxFrames_, zgOrigFusionOutPath_);
         }

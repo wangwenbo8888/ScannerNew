@@ -485,9 +485,10 @@ void ScanWorkflow::runFinalBA() {
         if (pipeline_) {
             goCfg.laserPoseVoxelGate = pipeline_->laserPoseVoxelGate();
             goCfg.laserPoseVoxelInflateMax = pipeline_->laserPoseVoxelInflateMax();
-            // 261212 自 zg_chain 沙盒移植：BA 后逐帧体检 ＋ Z6 原版融合复刻重放构网
+            // 261212 自 zg_chain 沙盒移植：BA 后逐帧体检 ＋ Z6 终局构网（GPU 全量帧 / CPU 复刻）
             goCfg.frameHealth = pipeline_->gbaFrameHealthConfig();
             goCfg.zgOrigFusionEnabled = pipeline_->zgOrigFusionEnabled();
+            goCfg.zgOrigFusionUseGpu = pipeline_->zgOrigFusionUseGpu();
             goCfg.zgOrigFusionCfg = pipeline_->zgOrigFusionConfig();
             if (pipeline_->zgOrigFusionFollowUiRes() && goCfg.laserVoxelSizeMm >= 0.01f) {
                 goCfg.zgOrigFusionCfg.grid = static_cast<double>(goCfg.laserVoxelSizeMm);

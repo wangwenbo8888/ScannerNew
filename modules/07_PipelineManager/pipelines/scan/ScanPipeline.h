@@ -75,6 +75,7 @@ public:
     GbaFrameHealthConfig gbaFrameHealthConfig() const { return gbaFrameHealth_; }
     /// 261212 自 zg_chain 沙盒移植：Z6 原版融合复刻重放构网配置（config zg_orig_fusion.*）
     bool zgOrigFusionEnabled() const { return zgOrigFusionEnabled_; }
+    bool zgOrigFusionUseGpu() const { return zgOrigFusionUseGpu_; }
     bool zgOrigFusionFollowUiRes() const { return zgOrigFusionFollowUiRes_; }
     zfo::OrigFusionConfig zgOrigFusionConfig() const { return zgOrigFusionCfg_; }
     std::string zgOrigFusionOutPath() const { return zgOrigFusionOutPath_; }
@@ -143,6 +144,7 @@ private:
     double laserPoseVoxelInflateMax_ = 0.05;       // 261206 允许的融合格数膨胀率上限
     GbaFrameHealthConfig gbaFrameHealth_{};        // 261212 config global_ba.replayFrameHealthGate*
     bool   zgOrigFusionEnabled_ = false;           // 261212 config zg_orig_fusion.enabled（缺省关）
+    bool   zgOrigFusionUseGpu_ = false;            // 261212 config zg_orig_fusion.backend=="gpu"（GPU 全量帧不抽帧）
     bool   zgOrigFusionFollowUiRes_ = true;        // 261212 格长跟随界面点云分辨率档（0.25/0.5/1.0mm）
     zfo::OrigFusionConfig zgOrigFusionCfg_{};      // 261212 config zg_orig_fusion 参数
     std::string zgOrigFusionOutPath_ = "artifacts/zg_orig_fusion_mesh.ply";

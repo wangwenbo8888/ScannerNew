@@ -290,6 +290,10 @@ public:
         for (int s = 0; s < kOutSets; ++s) {
             cudaFree(dSoup_[s]);
         }
+        for (float* p : retiredSoups_) {
+            cudaFree(p);
+        }
+        retiredSoups_.clear();
         cudaFree(dMark_);
         cudaFree(dRemap_);
         cudaFree(dCnt_);
@@ -388,11 +392,28 @@ public:
         }
         const size_t needFloat = static_cast<size_t>(nt) * 9;
         if (soupCap_[S] < needFloat) {
-            cudaFree(dSoup_[S]);
-            dSoup_[S] = nullptr;
-            e = cudaMalloc(&dSoup_[S], needFloat * sizeof(float));
+            // 261212 根治 CUDA 显存 UAF（cudaErrorIllegalAddress 崩溃）：
+            // ① 原按精确 needFloat 分配导致每 33ms 都在 cudaFree(dSoup_[S])，一旦 UI 渲染线程
+            //   正在 copyDeviceToVbo(旧 dSoup_[S]) 即踩释放显存、毒化全进程 CUDA 上下文；
+            // ② 改 2× 几何扩容（起步 ≥256k 三角，整趟仅扩 3~4 次），旧指针移入 retiredSoups_
+            //   延迟到停机析构（devAlive=false 护栏已落锁）再统一 cudaFree，运行期零释放。
+            if (dSoup_[S] != nullptr) {
+                retiredSoups_.push_back(dSoup_[S]);
+                dSoup_[S] = nullptr;
+                soupCap_[S] = 0;
+            }
+            const size_t maxFloat = static_cast<size_t>(triCap_) * 9;
+            size_t allocFloat = std::max<size_t>(needFloat * 2, 262144ull * 9);
+            if (allocFloat > maxFloat) allocFloat = maxFloat;
+            if (allocFloat < needFloat) allocFloat = needFloat;
+            e = cudaMalloc(&dSoup_[S], allocFloat * sizeof(float));
+            if (e != cudaSuccess) {
+                // 显存紧张时退回精确大小尝试一次
+                allocFloat = needFloat;
+                e = cudaMalloc(&dSoup_[S], allocFloat * sizeof(float));
+            }
             if (e != cudaSuccess) { soupCap_[S] = 0; return failCuda("malloc soup", e); }
-            soupCap_[S] = needFloat;
+            soupCap_[S] = allocFloat;
         }
         ExpandRawSoupKernel<<<256, 256>>>(dTri_, reinterpret_cast<const float3*>(m_.dev.pos),
                                           m_.dev.vtxCap, dSoup_[S], nt * 3);
@@ -499,11 +520,12 @@ private:
     int triCap_ = 0;
     int constructCalls_ = 0;
     int lastCompactLive_ = 0;
-    static constexpr int kOutSets = 3;
+    static constexpr int kOutSets = 4;
     int* dTri_ = nullptr;
     float3* dPos_ = nullptr;
     float* dSoup_[kOutSets] = {};
-    size_t soupCap_[kOutSets] = {0, 0, 0};
+    size_t soupCap_[kOutSets] = {0, 0, 0, 0};
+    std::vector<float*> retiredSoups_;
     int outSet_ = 0;
     long long gen_ = 0;
     int* dMark_ = nullptr;
@@ -879,6 +901,61 @@ LiveMeshSyncResult runLiveMeshSyncCheck(
         }
         return r;
     }
+}
+
+// ============================================================================
+// LiveMeshGpuBuilder — 全局优化终局全量帧 GPU 构网器（零抽帧、直接输出 OpenCV 世界系）
+// ============================================================================
+struct LiveMeshGpuBuilder::Impl {
+    float gridMm = 0.5f;
+    std::unique_ptr<GpuMeshWrapper> gpu;
+    std::vector<im::PointRecord> cards;
+    bool bboxValid = false;
+    double bbox[6] = {};
+    long long fed = 0;
+};
+
+LiveMeshGpuBuilder::LiveMeshGpuBuilder(float gridMm) : impl_(new Impl) {
+    impl_->gridMm = (gridMm >= 0.01f && gridMm <= 20.0f) ? gridMm : 0.5f;
+    impl_->gpu = std::make_unique<GpuMeshWrapper>(impl_->gridMm);
+}
+
+LiveMeshGpuBuilder::~LiveMeshGpuBuilder() {
+    delete impl_;
+}
+
+bool LiveMeshGpuBuilder::healthy() const {
+    return impl_ && impl_->gpu && impl_->gpu->healthy();
+}
+
+std::string LiveMeshGpuBuilder::lastError() const {
+    return (impl_ && impl_->gpu) ? impl_->gpu->lastError() : std::string("uninitialized");
+}
+
+bool LiveMeshGpuBuilder::feedFrame(const float* xyzCam, int nPts,
+                                   const double R[9], const double T[3]) {
+    if (!healthy() || !xyzCam || nPts <= 0) return false;
+    const int nc = convertFrameToCards(xyzCam, nPts, R, T, impl_->gridMm,
+                                       impl_->cards, impl_->bboxValid, impl_->bbox);
+    if (nc <= 0) return true;
+    if (!impl_->gpu->feedAndConstruct(impl_->cards.data(), nc)) return false;
+    ++impl_->fed;
+    return true;
+}
+
+bool LiveMeshGpuBuilder::finish(std::vector<float>& outVerts, std::vector<uint32_t>& outTris) {
+    outVerts.clear();
+    outTris.clear();
+    if (!healthy()) return false;
+    LiveMeshUpdate upd;
+    if (!impl_->gpu->extractHost(upd)) return false;
+    outVerts = std::move(upd.verts);
+    outTris = std::move(upd.tris);
+    return !outVerts.empty() && !outTris.empty();
+}
+
+long long LiveMeshGpuBuilder::framesFed() const {
+    return impl_ ? impl_->fed : 0;
 }
 
 }  // namespace jmw::livemesh

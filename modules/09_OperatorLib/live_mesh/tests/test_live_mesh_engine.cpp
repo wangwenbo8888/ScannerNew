@@ -161,3 +161,20 @@ TEST(LiveMeshEngineTest, GpuCompactionPreservesTrianglesOnRepeatedOverlap) {
                            static_cast<double>(std::max(1, rCpu.nt));
     EXPECT_LT(relDiff, 0.02) << "cpu=" << rCpu.nt << " gpu=" << rGpu.nt;
 }
+
+TEST(LiveMeshEngineTest, GpuBuilderProducesDenseMeshFromMultipleFrames) {
+    LiveMeshGpuBuilder builder(1.0f);
+    ASSERT_TRUE(builder.healthy()) << builder.lastError();
+    const auto base = makeHemisphereFrame(20.0, 300.0, 28, 72);
+    const double R[9] = {1, 0, 0, 0, 1, 0, 0, 0, 1};
+    for (int f = 0; f < 5; ++f) {
+        const double T[3] = {f * 0.25, 0.0, 0.0};
+        ASSERT_TRUE(builder.feedFrame(base.data(), static_cast<int>(base.size() / 3), R, T));
+    }
+    EXPECT_EQ(builder.framesFed(), 5);
+    std::vector<float> verts;
+    std::vector<uint32_t> tris;
+    ASSERT_TRUE(builder.finish(verts, tris));
+    EXPECT_GT(verts.size() / 3, 200u);
+    EXPECT_GT(tris.size() / 3, 500u);
+}

@@ -35,6 +35,9 @@
 #include <opencv2/core/cuda.hpp>
 #include "scanning/fusion/laser_cloud_fuse_cuda/laser_cloud_fuse_cuda.h"
 #endif
+#ifdef JMW_BUILD_CUDA
+#include "live_mesh_api.h"
+#endif
 
 namespace Scanner::pipeline {
 namespace {
@@ -1117,36 +1120,66 @@ Scanner::Result GlobalOptimObject::runLocked(FrameObsAccumulator& obsAcc,
             }
             // 261212 Z6 原版融合复刻重放构网（operators.zg_orig_fusion.enabled，默认关）
             std::unique_ptr<zfo::ZGOrigFusion> zgOrigEng;
+#ifdef JMW_BUILD_CUDA
+            std::unique_ptr<jmw::livemesh::LiveMeshGpuBuilder> gpuFinalMesh;
+#endif
             std::vector<zfo::Pnf> zgOrigPnfBuf;
             size_t zgOrigFedFrames = 0;
             size_t zgOrigEligibleSeen = 0;
             size_t zgOrigStride = 1;
             if (cfg_.zgOrigFusionEnabled) {
-                // 预统计候选有效激光帧数：超 maxFrames 时均匀抽帧，防止长会话 5000+ 帧 CPU 重放卡半小时
-                if (cfg_.zgOrigFusionMaxFrames > 0) {
-                    size_t elig = 0;
-                    for (size_t i = 0; i < snap.obs.size(); ++i) {
-                        if (i < healthRes.quarantined.size() && healthRes.quarantined[i]) continue;
-                        const size_t sl = snap.obs[i].laserCacheSlot;
-                        if (sl == FrameObs::kNoLaserSlot || sl >= snap.laserFrames.size()) continue;
-                        if (snap.obs[i].laserFuse == 0) continue;
-                        ++elig;
+#ifdef JMW_BUILD_CUDA
+                if (cfg_.zgOrigFusionUseGpu) {
+                    try {
+                        auto gb = std::make_unique<jmw::livemesh::LiveMeshGpuBuilder>(
+                            static_cast<float>(cfg_.zgOrigFusionCfg.grid));
+                        if (gb->healthy()) {
+                            gpuFinalMesh = std::move(gb);
+                            JMW_LOG_INFO("07-GlobalOptim",
+                                "[GlobalOptim] Z6 GPU 全量帧终局构网已启用: grid={}mm (stride=1 零抽帧) out={}",
+                                cfg_.zgOrigFusionCfg.grid, cfg_.zgOrigFusionOutPath);
+                        } else {
+                            JMW_LOG_WARN("07-GlobalOptim",
+                                "[GlobalOptim] GPU 终局构网初始化失败（回退 CPU Z6）: {}",
+                                gb->lastError());
+                        }
+                    } catch (const std::exception& e) {
+                        JMW_LOG_WARN("07-GlobalOptim",
+                            "[GlobalOptim] GPU 终局构网构造异常（回退 CPU Z6）: {}", e.what());
                     }
-                    const size_t cap = static_cast<size_t>(cfg_.zgOrigFusionMaxFrames);
-                    if (elig > cap) zgOrigStride = (elig + cap - 1) / cap;
                 }
-                try {
-                    zgOrigEng = std::make_unique<zfo::ZGOrigFusion>(cfg_.zgOrigFusionCfg);
-                    JMW_LOG_INFO("07-GlobalOptim",
-                        "[GlobalOptim] Z6 原版融合复刻（ZGOrigFusion）已启用: grid={}mm windowScale={} "
-                        "threads={} stride={} (maxFrames={}) out={}",
-                        cfg_.zgOrigFusionCfg.grid, cfg_.zgOrigFusionCfg.windowScale,
-                        cfg_.zgOrigFusionCfg.threads, zgOrigStride, cfg_.zgOrigFusionMaxFrames,
-                        cfg_.zgOrigFusionOutPath);
-                } catch (const std::exception& e) {
-                    JMW_LOG_WARN("07-GlobalOptim",
-                        "[GlobalOptim] ZGOrigFusion 构造失败（跳过）: {}", e.what());
-                    zgOrigEng.reset();
+#endif
+                // 未走 GPU 后端时，走原 CPU ZGOrigFusion（超 maxFrames 时均匀抽帧防耗时数十分钟）
+                bool useCpuZ6 = true;
+#ifdef JMW_BUILD_CUDA
+                if (gpuFinalMesh) useCpuZ6 = false;
+#endif
+                if (useCpuZ6) {
+                    if (cfg_.zgOrigFusionMaxFrames > 0) {
+                        size_t elig = 0;
+                        for (size_t i = 0; i < snap.obs.size(); ++i) {
+                            if (i < healthRes.quarantined.size() && healthRes.quarantined[i]) continue;
+                            const size_t sl = snap.obs[i].laserCacheSlot;
+                            if (sl == FrameObs::kNoLaserSlot || sl >= snap.laserFrames.size()) continue;
+                            if (snap.obs[i].laserFuse == 0) continue;
+                            ++elig;
+                        }
+                        const size_t cap = static_cast<size_t>(cfg_.zgOrigFusionMaxFrames);
+                        if (elig > cap) zgOrigStride = (elig + cap - 1) / cap;
+                    }
+                    try {
+                        zgOrigEng = std::make_unique<zfo::ZGOrigFusion>(cfg_.zgOrigFusionCfg);
+                        JMW_LOG_INFO("07-GlobalOptim",
+                            "[GlobalOptim] Z6 原版融合复刻（ZGOrigFusion）已启用: grid={}mm windowScale={} "
+                            "threads={} stride={} (maxFrames={}) out={}",
+                            cfg_.zgOrigFusionCfg.grid, cfg_.zgOrigFusionCfg.windowScale,
+                            cfg_.zgOrigFusionCfg.threads, zgOrigStride, cfg_.zgOrigFusionMaxFrames,
+                            cfg_.zgOrigFusionOutPath);
+                    } catch (const std::exception& e) {
+                        JMW_LOG_WARN("07-GlobalOptim",
+                            "[GlobalOptim] ZGOrigFusion 构造失败（跳过）: {}", e.what());
+                        zgOrigEng.reset();
+                    }
                 }
             }
             for (size_t i = 0; i < snap.obs.size(); ++i) {
@@ -1216,6 +1249,15 @@ Scanner::Result GlobalOptimObject::runLocked(FrameObsAccumulator& obsAcc,
                     JMW_LOG_WARN("07-GlobalOptim",
                         "[GlobalOptim] 激光重放融合未知异常（slot={}，计失败续跑）", slot);
                 }
+#ifdef JMW_BUILD_CUDA
+                // 261212 GPU 全量帧终局构网：100% 喂入优化后位姿＋已排除删除点的帧（不抽 1/46）
+                if (gpuFinalMesh && !xyzIn->empty()) {
+                    const int np = static_cast<int>(xyzIn->size() / 3);
+                    if (gpuFinalMesh->feedFrame(xyzIn->data(), np, out_.poses[i].R, tUse)) {
+                        ++zgOrigFedFrames;
+                    }
+                }
+#endif
                 // 261212 Z6 原版融合复刻同步灌帧（OpenCV → ZG 坐标共轭，z 取反；
                 // P17 根修：按扫描线串点 OrderAlongScanLines 后再灌入，满足阶段 2 ≤2mm 相邻点契约）
                 if (zgOrigEng && !xyzIn->empty() && ((zgOrigEligibleSeen++ % zgOrigStride) == 0)) {
@@ -1252,6 +1294,33 @@ Scanner::Result GlobalOptimObject::runLocked(FrameObsAccumulator& obsAcc,
                     }
                 }
             }
+#ifdef JMW_BUILD_CUDA
+            // 261212 GPU 全量帧终局网格提取与导出（OpenCV 世界系直出，零抽帧）
+            if (gpuFinalMesh && !cancel.cancelled() && zgOrigFedFrames > 0) {
+                if (cb) cb(88, "GPU 全量终局构网");
+                std::vector<float> gv;
+                std::vector<uint32_t> gt;
+                if (gpuFinalMesh->finish(gv, gt) && !gv.empty() && !gt.empty()) {
+                    const size_t nv = gv.size() / 3;
+                    const size_t nt = gt.size() / 3;
+                    const bool wrOk = writeZgMeshBinaryPly(
+                        cfg_.zgOrigFusionOutPath, gv.data(), nv, gt.data(), nt, false);
+                    out_.zgOrigMeshGenerated = wrOk;
+                    out_.zgOrigMeshPath = cfg_.zgOrigFusionOutPath;
+                    out_.zgOrigMeshVerts = nv;
+                    out_.zgOrigMeshTris = nt;
+                    out_.zgOrigVertsOcv = std::move(gv);
+                    out_.zgOrigTrisOcv = std::move(gt);
+                    JMW_LOG_INFO("07-GlobalOptim",
+                        "[GlobalOptim] Z6 GPU 全量帧终局构网完成: 帧={} (stride=1) 顶点={} 三角={} 导出{}({})",
+                        zgOrigFedFrames, nv, nt, wrOk ? "成功" : "失败", cfg_.zgOrigFusionOutPath);
+                } else {
+                    JMW_LOG_WARN("07-GlobalOptim",
+                        "[GlobalOptim] Z6 GPU 全量帧终局构网未产网格: 帧={} err={}",
+                        zgOrigFedFrames, gpuFinalMesh->lastError());
+                }
+            }
+#endif
             // 261212 Z6 原版融合复刻构网与 PLY 导出
             if (zgOrigEng && !cancel.cancelled() && zgOrigFedFrames > 0) {
                 if (cb) cb(88, "Z6 原版复刻构网");

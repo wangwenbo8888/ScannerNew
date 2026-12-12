@@ -3667,6 +3667,7 @@ Scanner::Result FiveChainAdapter::startRealtime(
                 auto devLock = liveMeshDevLock_;
                 auto devAlive = liveMeshDevAlive_;
                 const bool showBackdrop = lmParams.showBackdropPoints;
+                liveMeshShowBackdrop_ = showBackdrop;
                 ISceneFeed* feed = sceneFeed_;
                 auto lastLog = std::make_shared<std::chrono::steady_clock::time_point>(
                     std::chrono::steady_clock::now() - std::chrono::seconds(5));
@@ -4322,6 +4323,27 @@ void FiveChainAdapter::renderPushIfDue(bool forceFull) {
     lastRenderPush_ = now;
 
     const size_t curPts = fuse_->GetFusedPointCount();
+    // 261212 提速优化：纯三角面实时预览期（!forceFull && liveMeshSession_ && !liveMeshShowBackdrop_），
+    // 激光点云图层处于隐藏态——跳过每 33ms 的 GPU→Host 点云下载、视线法线计算、仓库追加与隐藏点云 UI 推送
+    //（此前在 collectorLoop 占 15.7ms/帧把 F 通道顶满反压整条五链在 61fps）。仅轻量推送标志点＋总点数计数
+    //（<0.05ms）；暂停/停机时 forceFull=true 照常全量下载同步进仓库与 UI，零数据损失。
+#ifdef JMW_BUILD_CUDA
+    if (!forceFull && liveMeshSession_ && !liveMeshShowBackdrop_) {
+        if (sceneFeed_) {
+            CloudViewHandle h;
+            h.hostMarker = (markerFuseOp_ && !markerFuseOp_->GetFusedPoints().empty())
+                               ? &markerFuseOp_->GetFusedPoints() : nullptr;
+            h.deviceLaser = nullptr;
+            h.hostLaser = nullptr;
+            h.laserCount = 0;
+            h.hostLaserNormal = nullptr;
+            h.laserAppend = true;
+            h.laserTotal = curPts;
+            sceneFeed_->pushCloudSnapshot(h);
+        }
+        return;
+    }
+#endif
     // 261108 v3：收缩限流全量（10s 至多一次）——v2 的"中途禁全量"导致融合
     // 云收缩后增量基线错位→UI 持续 0 增量→积压到终局一次性蹦出（408万→
     // UI 0→全量 136 万实证）。限流方案：收缩时做全量但限 10s 一次。

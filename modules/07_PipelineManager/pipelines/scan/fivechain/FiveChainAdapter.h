@@ -241,6 +241,7 @@ private:
     std::vector<std::unique_ptr<calib::LaserMarkingSeparationCUDA>> retiredSep_;
     // 261212 实时三角面预览会话（config operators.live_mesh_preview.enabled=true 时启用）
     std::unique_ptr<jmw::livemesh::LiveMeshSession> liveMeshSession_;
+    bool liveMeshShowBackdrop_ = false;
     std::shared_ptr<std::mutex> liveMeshDevLock_;
     std::shared_ptr<std::atomic<bool>> liveMeshDevAlive_;
     std::unique_ptr<calib::LaserCloudFuseCuda> fuse_;

@@ -162,4 +162,24 @@ LIVE_MESH_API LiveMeshSyncResult runLiveMeshSyncCheck(
     const std::vector<std::vector<float>>& framesCamXyz,
     const std::vector<std::array<double, 12>>& posesRt);
 
+/// 261212 终局流式 GPU 构网器（供全局优化重放 100% 全量优化位姿帧用，不抽 1/46，
+/// ~1ms/帧，1.3 万帧 ~10 秒出与实时同等致密的终局三角网格；直接输出 OpenCV 世界系）
+class LIVE_MESH_API LiveMeshGpuBuilder {
+public:
+    explicit LiveMeshGpuBuilder(float gridMm);
+    ~LiveMeshGpuBuilder();
+    LiveMeshGpuBuilder(const LiveMeshGpuBuilder&) = delete;
+    LiveMeshGpuBuilder& operator=(const LiveMeshGpuBuilder&) = delete;
+
+    bool healthy() const;
+    std::string lastError() const;
+    bool feedFrame(const float* xyzCam, int nPts, const double R[9], const double T[3]);
+    bool finish(std::vector<float>& outVerts, std::vector<uint32_t>& outTris);
+    long long framesFed() const;
+
+private:
+    struct Impl;
+    Impl* impl_ = nullptr;
+};
+
 }  // namespace jmw::livemesh
