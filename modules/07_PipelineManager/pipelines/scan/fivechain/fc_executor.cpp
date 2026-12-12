@@ -388,6 +388,12 @@ FiveChainExecutor::FiveChainExecutor(Harness& h, int firstIdx, int totalCycles,
     v5p.v3 = v3p;
     splitGpu_ = std::make_unique<calib::LaserMatchScanSplitGpuV3>(v3p);
     if (lmV5_) splitGpu_->SetEmitCardRes(true);   // 【V5 契约】cardRes 必须发射
+    const bool dualTvTable = (h_.tableOdd_ && h_.tableEven_
+                              && h_.tableOdd_.get() != h_.tableEven_.get());
+    if (dualTvTable) {
+        splitGpuEven_ = std::make_unique<calib::LaserMatchScanSplitGpuV3>(v3p);
+        if (lmV5_) splitGpuEven_->SetEmitCardRes(true);
+    }
     splitCpu_ = std::make_unique<calib::LaserMatchScanSplitCpuV3>(v3p);
     // 261007 参数跟帧走：T/V 共用（组 0——面片逐帧交替下每帧 SetParams 会
     // 重置算子 warmup 引发崩溃）；窗 [34,86] 同盖 T 实测 61~87 与 V 39~62。
@@ -496,6 +502,7 @@ FiveChainExecutor::FiveChainExecutor(Harness& h, int firstIdx, int totalCycles,
         }
         if (has) {
             splitGpu_->SetuRBiasModel(ub[0], ub[1], ub[2], 0.0f);
+            if (splitGpuEven_) splitGpuEven_->SetuRBiasModel(ub[0], ub[1], ub[2], 0.0f);
             JMW_LOG_INFO("07-FiveChain",
                 "[FC-URBIAS] uR 偏置模型注册: wx={:.6f} wy={:.6f} wz={:.6f}（dtx=0，GPU 路）",
                 ub[0], ub[1], ub[2]);
@@ -511,7 +518,13 @@ FiveChainExecutor::FiveChainExecutor(Harness& h, int firstIdx, int totalCycles,
         splitGpu_->SetTempTable(h_.tableOdd_);
         splitGpu_->SetCurrentTemperature(h_.cfg_.runtime.nominalTemperature);
     }
-    if (h_.tableEven_) {
+    if (splitGpuEven_) {
+        splitGpuEven_->Warmup(40000, 40000);
+        splitGpuEven_->SetTempTable(h_.tableEven_);
+        splitGpuEven_->SetCurrentTemperature(h_.cfg_.runtime.nominalTemperature);
+        JMW_LOG_INFO("07-FiveChain",
+            "[FC-V3DUAL] 双管独立显卡表槽已启用（T/V 各驻留独立 GPU 温表，切管零重传）");
+    } else if (h_.tableEven_ && h_.tableEven_.get() != h_.tableOdd_.get()) {
         splitGpu_->SetTempTable(h_.tableEven_);
         splitGpu_->SetCurrentTemperature(h_.cfg_.runtime.nominalTemperature);
     }
@@ -577,20 +590,33 @@ FiveChainExecutor::FiveChainExecutor(Harness& h, int firstIdx, int totalCycles,
         JMW_LOG_INFO("07-FiveChain",
                      "[FC-TVPHASE] T/V 管号相位自纠偏启用（整体版臂；T/V 两表分立，"
                      "连续 3 帧「当前表 0、另一张表 >0」即翻转）");
+    else if (!fullGpu_ && tvRetryOn_)
+        JMW_LOG_INFO("07-FiveChain",
+                     "[FC-TVPHASE] T/V 管号相位自纠偏启用（分体路径；T/V 两表分立，"
+                     "正常帧零开销，匹配塌陷时探查另一张表并在 3 帧内自动翻转）");
     if (fullGpu_) {
         matchFull_ = std::make_unique<calib::LaserMatchScanCudaV3>(v3p);
         matchFull_->Warmup(40000, 40000);   // 与 splitGpu_ 同容量口径
-        matchFull_->SetTempTable(h_.tableOdd_);    // 【261120】缺表守卫同 splitGpu_
-        if (h_.tableOdd_)
+        if (h_.tableOdd_) {
+            matchFull_->SetTempTable(h_.tableOdd_);    // 【261120】缺表守卫同 splitGpu_
             matchFull_->SetCurrentTemperature(h_.cfg_.runtime.nominalTemperature);
-        matchFull_->SetTempTable(h_.tableEven_);
-        if (h_.tableEven_)
+        }
+        if (dualTvTable) {
+            matchFullEven_ = std::make_unique<calib::LaserMatchScanCudaV3>(v3p);
+            matchFullEven_->Warmup(40000, 40000);
+            matchFullEven_->SetTempTable(h_.tableEven_);
+            matchFullEven_->SetCurrentTemperature(h_.cfg_.runtime.nominalTemperature);
+        } else if (h_.tableEven_ && h_.tableEven_.get() != h_.tableOdd_.get()) {
+            matchFull_->SetTempTable(h_.tableEven_);
             matchFull_->SetCurrentTemperature(h_.cfg_.runtime.nominalTemperature);
+        }
         // 261103 集成重放：整体版同注 uR 偏置（与 splitGpu_ 同参）
         if (const char* e = std::getenv("JMW_FC_URBIAS"); e) {
             float ux = 0, uy = 0, uz = 0;
-            if (sscanf(e, "%f,%f,%f", &ux, &uy, &uz) == 3)
+            if (sscanf(e, "%f,%f,%f", &ux, &uy, &uz) == 3) {
                 matchFull_->SetuRBiasModel(ux, uy, uz, 0.0f);
+                if (matchFullEven_) matchFullEven_->SetuRBiasModel(ux, uy, uz, 0.0f);
+            }
         }
         reconGpu_ = std::make_unique<calib::LaserReconstructCuda>(reconP_);
         reconGpu_->Warmup(40000);
@@ -903,6 +929,7 @@ void FiveChainExecutor::readerLoop() {
     for (int idx = firstIdx_; idx < totalCycles_; ++idx) {
         FcJob* job = acquireJob();   // 池空＝在飞满（原 slotCv_ 闸门语义）
         if (job == nullptr) break;   // stop
+        const long long tRd0 = steadyNs();
         job->idx = idx;
         job->record = idx >= h_.cfg_.runtime.warmupCycles;
         const auto& cyc = h_.src_->cycles[static_cast<size_t>(idx)];
@@ -921,6 +948,7 @@ void FiveChainExecutor::readerLoop() {
             // 读到本帧 L/R 后即填，链线程消费
             if (h_.onFrameMeta) h_.onFrameMeta(idx, job->prod);
         }
+        job->stUs[0] = (steadyNs() - tRd0) / 1000;
         chRead_.push(job);
         chCount_[0].fetch_add(1);
     }
@@ -935,6 +963,7 @@ void FiveChainExecutor::uploadLoop() {
     void* v = nullptr;
     while (chRead_.pop(v)) {
         FcJob* j = static_cast<FcJob*>(v);
+        const long long tUp0 = steadyNs();
         const int slot = j->idx % graySlots_;
         const auto cs = cv::cuda::StreamAccessor::getStream(upS_);
         if (j->idx >= firstIdx_ + graySlots_) {
@@ -953,6 +982,7 @@ void FiveChainExecutor::uploadLoop() {
         h_.d_grayLanesL_[static_cast<size_t>(slot)].upload(j->prod.frameGrayL, upS_);
         h_.d_grayLanesR_[static_cast<size_t>(slot)].upload(j->prod.frameGrayR, upS_);
         cudaEventRecord(evUpl_[static_cast<size_t>(slot)], cs);
+        j->stUs[1] = (steadyNs() - tUp0) / 1000;
         chGpu_.push(j);
         chCount_[1].fetch_add(1);
     }
@@ -1063,30 +1093,26 @@ void FiveChainExecutor::fcV3Front(FcJob* j, int tubeIdx, cv::cuda::Stream& ls) {
     }
     try {
         h_.timeBegin();
-        if (j->v3Deferred) {
-            // 【前段提前提交】完成段：紧缩＋主批 D2H＋拷出（精确 N＝interp 计数；
-            // 提交段已在排水前发射——Step0-6 滴流藏进排水等待）
-            splitGpu_->FinishFront(p.interpL.interpCount, p.interpR.interpCount,
-                                   ls, j->front);
+        int effTube = tubeIdx;
+        if (!j->v3Deferred) {
+            j->tvFlipUsed = tvPhase_.flip();
+            effTube = (tvRetryOn_ && (tubeIdx == 0 || tubeIdx == 1))
+                          ? (tubeIdx ^ j->tvFlipUsed) : tubeIdx;
+            j->tubeIdx = effTube;
         } else {
-            // 【261120·缺温表默认 22.5℃】无表帧跳过激光前段（front.success 缺省
-            // false→ch2 后段随门跳过）；标志点链不受影响——部署 CMTT 恢复全链
-            if (!h_.tableFor(tubeIdx)) {
-                j->front.message = "激光温表缺失——本帧激光段跳过（名义温 22.5℃）";
-                h_.fail("laser_match_scan_v3", p, j->front.message);
-                return;
+            effTube = j->tubeIdx;
+        }
+        auto runSplitFront = [&](int tIdx, calib::LaserMatchSplitFrontV3& outFront) {
+            int sgSlot = 0;
+            auto* sg = splitGpuFor_(tIdx, sgSlot);
+            sg->SetTempTable(h_.tableFor(tIdx));
+            const int pg = Harness::v3ParamGroupOf(tIdx);
+            if (splitParamGroup_[sgSlot] != pg) {
+                sg->SetParams(h_.v3ParamsFor(tIdx));   // 261007 组变才换参（按实例独立记账）
+                splitParamGroup_[sgSlot] = pg;
             }
-            splitGpu_->SetTempTable(h_.tableFor(tubeIdx));
-            if (h_.v3ParamGroup_.exchange(Harness::v3ParamGroupOf(tubeIdx))
-                    != Harness::v3ParamGroupOf(tubeIdx))
-                splitGpu_->SetParams(h_.v3ParamsFor(tubeIdx));   // 261007 组变才换参
-            // 261109 按帧温选激光温表档（实测温度→查表→重建；回退名义温＝sim/回放帧温 0）
-            // 【261115】临时固定 22.5（同上午口径）——见 fcLaserTableTemp_ 注释
-            splitGpu_->SetCurrentTemperature(
+            sg->SetCurrentTemperature(
                 fcLaserTableTemp_(p.temperature, h_.cfg_.runtime.nominalTemperature));
-            // ══【B4】前段提交图化（【批D·c2】默认开——JMW_V3FRONTGRAPH=0 显式关；
-            //    JMW_NOGRAPH=1 总闸优先；发射相位＝排水后窗口，本函数即排水后
-            //    调用点——非已证伪的 defer 相位；单 env，禁带 V3DEFER）══
             static const bool fgArmOn_ = [] {
                 const char* ng = getenv("JMW_NOGRAPH");
                 if (ng != nullptr && ng[0] == '1') return false;
@@ -1094,7 +1120,7 @@ void FiveChainExecutor::fcV3Front(FcJob* j, int tubeIdx, cv::cuda::Stream& ls) {
                 return !(e != nullptr && e[0] == '0');
             }();
             bool graphDone = false;
-            if (fgArmOn_ && !j->v3Deferred) {
+            if (fgArmOn_) {
                 auto& Lg = h_.laserOps_;
                 if (Lg.interpL_ && Lg.interpR_) {
                     cv::cuda::GpuMat gPtsL = Lg.interpL_->GetCapacityPointsView();
@@ -1102,22 +1128,49 @@ void FiveChainExecutor::fcV3Front(FcJob* j, int tubeIdx, cv::cuda::Stream& ls) {
                     cv::cuda::GpuMat gPtsR = Lg.interpR_->GetCapacityPointsView();
                     cv::cuda::GpuMat gIdsR = Lg.interpR_->GetCapacityIdsView();
                     if (!gPtsL.empty() && !gIdsL.empty() && !gPtsR.empty() && !gIdsR.empty()) {
-                        splitGpu_->ExecuteFrontGraph(
+                        sg->ExecuteFrontGraph(
                             gPtsL, gIdsL, Lg.interpL_->GetOutputCountPtr(),
                             gPtsR, gIdsR, Lg.interpR_->GetOutputCountPtr(),
-                            ls, j->front);
-                        if (j->front.success && j->front.leftCount == -1) {
-                            splitGpu_->FinishFront(p.interpL.interpCount,
-                                                   p.interpR.interpCount, ls, j->front);
+                            ls, outFront);
+                        if (outFront.success && outFront.leftCount == -1) {
+                            sg->FinishFront(p.interpL.interpCount,
+                                            p.interpR.interpCount, ls, outFront);
                             graphDone = true;
                         }
                     }
                 }
             }
             if (!graphDone)
-                splitGpu_->Execute(*p.interpL.d_interpPoints, *p.interpL.d_interp_line_ids,
-                                   *p.interpR.d_interpPoints, *p.interpR.d_interp_line_ids,
-                                   ls, j->front);
+                sg->Execute(*p.interpL.d_interpPoints, *p.interpL.d_interp_line_ids,
+                            *p.interpR.d_interpPoints, *p.interpR.d_interp_line_ids,
+                            ls, outFront);
+        };
+        if (j->v3Deferred) {
+            // 【前段提前提交】完成段：紧缩＋主批 D2H＋拷出（精确 N＝interp 计数；
+            // 提交段已在排水前发射——Step0-6 滴流藏进排水等待）
+            int sgSlot = 0;
+            auto* sg = splitGpuFor_(effTube, sgSlot);
+            sg->FinishFront(p.interpL.interpCount, p.interpR.interpCount,
+                            ls, j->front);
+        } else {
+            // 【261120·缺温表默认 22.5℃】无表帧跳过激光前段（front.success 缺省
+            // false→ch2 后段随门跳过）；标志点链不受影响——部署 CMTT 恢复全链
+            if (!h_.tableFor(effTube)) {
+                j->front.message = "激光温表缺失——本帧激光段跳过（名义温 22.5℃）";
+                h_.fail("laser_match_scan_v3", p, j->front.message);
+                return;
+            }
+            runSplitFront(effTube, j->front);
+        }
+        // 261212 分体路径 T/V 相位自纠偏探查：仅 ch2 报告匹配塌陷时多算一次另一张表（~1ms）
+        if (tvRetryOn_ && j->front.success && (effTube == 0 || effTube == 1)
+            && tvProbeReq_.load(std::memory_order_acquire)
+            && p.interpL.interpCount >= 500 && p.interpR.interpCount >= 500) {
+            const int altTube = effTube ^ 1;
+            if (h_.tableFor(altTube)) {
+                j->altFront = std::make_unique<calib::LaserMatchSplitFrontV3>();
+                runSplitFront(altTube, *j->altFront);
+            }
         }
         h_.setStepOk(p, "laser_match_scan_v3", j->front.success);
         h_.timeEnd("laser_match_scan_v3", p, j->record, false);
@@ -1141,20 +1194,29 @@ bool FiveChainExecutor::submitV3FrontCapacity_(FcJob* j, int tubeIdx,
     cv::cuda::GpuMat ptsR = L.interpR_->GetCapacityPointsView();
     cv::cuda::GpuMat idsR = L.interpR_->GetCapacityIdsView();
     if (ptsL.empty() || ptsR.empty() || idsL.empty() || idsR.empty()) return false;
-    if (!h_.tableFor(tubeIdx))
+    const int flipUsed = tvPhase_.flip();
+    const int effTube = (tvRetryOn_ && (tubeIdx == 0 || tubeIdx == 1))
+                            ? (tubeIdx ^ flipUsed) : tubeIdx;
+    if (!h_.tableFor(effTube))
         return false;   // 【261120】缺温表：回退旧路径（fcV3Front 顶部跳段）
-    splitGpu_->SetTempTable(h_.tableFor(tubeIdx));
-    if (h_.v3ParamGroup_.exchange(Harness::v3ParamGroupOf(tubeIdx))
-            != Harness::v3ParamGroupOf(tubeIdx))
-        splitGpu_->SetParams(h_.v3ParamsFor(tubeIdx));   // 261007 组变才换参
+    int sgSlot = 0;
+    auto* sg = splitGpuFor_(effTube, sgSlot);
+    sg->SetTempTable(h_.tableFor(effTube));
+    const int pg = Harness::v3ParamGroupOf(effTube);
+    if (splitParamGroup_[sgSlot] != pg) {
+        sg->SetParams(h_.v3ParamsFor(effTube));   // 261007 组变才换参
+        splitParamGroup_[sgSlot] = pg;
+    }
     // 261109 按帧温选档（回退名义温——sim/回放帧温 0）
     // 【261115】临时固定 22.5（同上午口径）——见 fcLaserTableTemp_ 注释
-    splitGpu_->SetCurrentTemperature(
+    sg->SetCurrentTemperature(
         fcLaserTableTemp_(j->prod.temperature, h_.cfg_.runtime.nominalTemperature));
-    splitGpu_->ExecuteDeferred(ptsL, idsL, L.interpL_->GetOutputCountPtr(),
-                               ptsR, idsR, L.interpR_->GetOutputCountPtr(),
-                               ls, j->front);
+    sg->ExecuteDeferred(ptsL, idsL, L.interpL_->GetOutputCountPtr(),
+                        ptsR, idsR, L.interpR_->GetOutputCountPtr(),
+                        ls, j->front);
     if (!j->front.success) return false;   // 提交失败——回退旧路径（幂等重做）
+    j->tvFlipUsed = flipUsed;
+    j->tubeIdx = effTube;
     j->v3Deferred = true;
     return true;
 }
@@ -1463,6 +1525,7 @@ void FiveChainExecutor::chain1Loop() {
             notifyGate_();
         }
         const long long tPush0 = steadyNs();
+        j->stUs[2] = (tPush0 - t0) / 1000;
         aQs_[static_cast<size_t>(j->idx % mkLanes_)]->push(j);
         chD_.push(j);
         if (metricsOn_ && recs_) {
@@ -1857,6 +1920,7 @@ void FiveChainExecutor::chain1aLoop() {
             cudaEventRecord(evBusy1aB_[static_cast<size_t>(j->idx) % static_cast<size_t>(busyRing_ + 1)],
                             cv::cuda::StreamAccessor::getStream(gS_));
         recordBusySpan_(j->idx, true);
+        j->stUs[2] = (steadyNs() - t0) / 1000;
         ch1ab_.push(j);
         if (metricsOn_ && recs_)
             recs_[static_cast<size_t>(j->idx)].v[kFcWall1a]
@@ -1869,6 +1933,9 @@ void FiveChainExecutor::chain1bLoop() {
     jmw::census::setStage("1b");
     const bool pin1b = h_.cfg_.fivechain.pinRoles.find("1b") != std::string::npos;
     if (pin1b && h_.cfg_.fivechain.priorityBoost) fcPinThread(1, "fc:1b");
+    cudaEvent_t ev1bGateA = nullptr, ev1bGateB = nullptr;
+    cudaEventCreate(&ev1bGateA);
+    cudaEventCreate(&ev1bGateB);
     void* v = nullptr;
     while (ch1ab_.pop(v)) {
         FcJob* j = static_cast<FcJob*>(v);
@@ -1879,11 +1946,20 @@ void FiveChainExecutor::chain1bLoop() {
             continue;
         }
         const int tubeIdx = h_.src_->cycles[static_cast<size_t>(j->idx)].tubeIdx;
+        bool gateTimed = false;
         if (j->sepDone) {
             // 提交序闸门（防 wait 捕获旧记录——cv 阻塞）→ 流级等 1a 的 D2D/RLE 完成
             waitCounterGe_(gateFed_, j->idx);
-            cudaStreamWaitEvent(cv::cuda::StreamAccessor::getStream(gS2_), evGate_, 0);
+            cudaStream_t rawS2 = cv::cuda::StreamAccessor::getStream(gS2_);
+            if (ev1bGateA) cudaEventRecord(ev1bGateA, rawS2);
+            cudaStreamWaitEvent(rawS2, evGate_, 0);
+            if (ev1bGateB) {
+                cudaEventRecord(ev1bGateB, rawS2);
+                gateTimed = true;
+            }
         }
+        const long long tAfterGate = steadyNs();
+        j->st1bUs[0] = (tAfterGate - t0) / 1000;
         if (busyProbe_ && metricsOn_ && recs_)
             cudaEventRecord(evBusy1bA_[static_cast<size_t>(j->idx) % static_cast<size_t>(busyRing_ + 1)],
                             cv::cuda::StreamAccessor::getStream(gS2_));
@@ -1915,6 +1991,8 @@ void FiveChainExecutor::chain1bLoop() {
         // （1a 提交序守卫——协议解耦，只共享事件通道）。
         lmaskFed_.store(j->idx);
         notifyGate_();
+        const long long tAfterSub = steadyNs();
+        j->st1bUs[1] = (tAfterSub - tAfterGate) / 1000;
 
         // ══ 唯一排水点（本帧仅有的宿主同步之一；kind=2 legacy 已内部同步＝空转）══
         if (frontKind != 0) {
@@ -1974,6 +2052,13 @@ void FiveChainExecutor::chain1bLoop() {
                 gS2_.waitForCompletion();
             }
             j->prod.gpuDrained = true;   // 【E3】含 evGate 传递→RLE D2H 落地
+            const long long tAfterDrain = steadyNs();
+            j->st1bUs[2] = (tAfterDrain - tAfterSub) / 1000;
+            if (gateTimed && ev1bGateA && ev1bGateB) {
+                float gwMs = -1.f;
+                if (cudaEventElapsedTime(&gwMs, ev1bGateA, ev1bGateB) == cudaSuccess)
+                    j->st1bUs[6] = static_cast<long long>(gwMs * 1000.0f);
+            }
             // 【批1·E3】后置延迟对实验臂（JMW_V3POSTDEF=1，默认关）：排水后
             // 「立刻」递 v3 前段（容量视图）——GPU 随即开始爬放行坡；随后的
             // finishLaserFront 宿主活（~0.1-0.2ms，原为 GPU 空窗）与 RLE 拷出
@@ -1990,15 +2075,23 @@ void FiveChainExecutor::chain1bLoop() {
             if (postdefOn_ && !postdefLegacy_ && frontKind == 1 && !j->v3Deferred
                 && j->prod.interpL.success && j->prod.interpR.success)
                 submitV3FrontCapacity_(j, tubeIdx, gS2_);
+            const long long tFin0 = steadyNs();
             h_.finishLaserFront(h_.laserOps_, j->prod, j->record, frontKind);
+            const long long tAfterFin = steadyNs();
+            j->st1bUs[3] = (tAfterFin - tFin0) / 1000;
+            j->st1bUs[7] = h_.laserOps_.lastGpuExtUs_;
+            j->st1bUs[8] = h_.laserOps_.lastGpuUndUs_;
+            j->st1bUs[9] = h_.laserOps_.lastGpuIntUs_;
             // 【I-1】interp 快照同步下载：FinishInterp 刚建好精确 N 视图——此处
             // 到本线程下一帧提交是串行窗，算子缓冲必为本帧内容
             probeDownloadInterp_(j);
             // v3 前段（吃精确 ROI；内部自带 sync#1/#2——S4 未做之代价）
+            const long long tV30 = steadyNs();
             if (h_.stepOk(j->prod, "steger_fast")
                 && h_.stepOk(j->prod, "undistort_cuda")
                 && h_.stepOk(j->prod, "epipolar_interp_dual"))
                 fcV3Front(j, tubeIdx, gS2_);
+            j->st1bUs[4] = (steadyNs() - tV30) / 1000;
         }
 
         if (busyProbe_ && metricsOn_ && recs_) {
@@ -2011,6 +2104,7 @@ void FiveChainExecutor::chain1bLoop() {
         // 早退失败帧（flat 前返回）保留事件同步兜底（【N-2】改等 evGate_——与旧
         // evRleRing_ 同位点记录且在同流更后，等待它⟹RLE 亦完成；触发条件不变：
         // sepDone 帧 1a 必已记 evGate_，readFail 墓碑在函数头直通不达此）
+        const long long tRle0 = steadyNs();
         if (j->sepDone && j->prod.sepL.d_markingPointMask) {
             const int rs = j->idx % rleSlots_;
             if (!j->prod.gpuDrained)
@@ -2047,6 +2141,8 @@ void FiveChainExecutor::chain1bLoop() {
             notifyGate_();
         }
         const long long tPush0 = steadyNs();
+        j->st1bUs[5] = (tPush0 - tRle0) / 1000;
+        j->stUs[3] = (tPush0 - t0) / 1000;
         aQs_[static_cast<size_t>(j->idx % mkLanes_)]->push(j);
         chD_.push(j);
         if (metricsOn_ && recs_) {
@@ -2056,6 +2152,8 @@ void FiveChainExecutor::chain1bLoop() {
                 .store((steadyNs() - tPush0) / 1000, std::memory_order_relaxed);   // us
         }
     }
+    if (ev1bGateA) cudaEventDestroy(ev1bGateA);
+    if (ev1bGateB) cudaEventDestroy(ev1bGateB);
     for (auto& q : aQs_) q->close();
     chD_.close();
 }
@@ -2089,6 +2187,7 @@ void FiveChainExecutor::markerLoop(int laneIdx) {
                                   j->rleL, j->rleNL, j->rleR, j->rleNR,
                                   j->prod.frameGrayL.cols, j->prod.frameGrayL.rows);
         }
+        j->stUs[4] = (steadyNs() - t0) / 1000;
         // 【指标】B 深度＋链3 唤醒时间戳（首入空队者＝唤醒帧；B 是唯一 MPSC 通道）
         const int prev = chB_.pushRetPrevCount(j);
         if (metricsOn_ && recs_ && prev >= 0) {
@@ -2162,9 +2261,11 @@ void FiveChainExecutor::regLoop() {
             if (r->record)
                 h_.trajT_.push_back({r->prod.T[0], r->prod.T[1], r->prod.T[2]});
             ++h_.cycleCount_;
+            const long long regUs = (steadyNs() - t0) / 1000;
+            r->stUs[5] = regUs;
             if (metricsOn_ && recs_)
                 recs_[static_cast<size_t>(r->idx)].v[kFcWallReg]
-                    .store((steadyNs() - t0) / 1000, std::memory_order_relaxed);   // us
+                    .store(regUs, std::memory_order_relaxed);   // us
             chC_.push(r);
             chCount_[4].fetch_add(1);
             ++nextRegIdx_;
@@ -2299,6 +2400,62 @@ void FiveChainExecutor::chain2Loop() {
                 cr = splitCpuV4_->Execute(j->front);
             } else {
                 cr = splitCpu_->Execute(j->front);
+            }
+            // 261212 分体路径 T/V 管号相位自纠偏：正常帧零开销；一旦匹配率塌陷（双目均 ≥500 点
+            // 而匹配 <500 且 <1/6），置位 tvProbeReq_ 让 1b 顺手算另一张表的 altFront（~1ms）
+            // 送来对照；连续 3 帧确认另一张表 ≥4 倍且 ≥500 点即翻转相位并拦截确认窗错表杂点。
+            if (tvRetryOn_ && (j->tubeIdx == 0 || j->tubeIdx == 1)) {
+                auto runBackend = [&](const calib::LaserMatchSplitFrontV3& fr, int tIdx) {
+                    if (lmV5_ && splitCpuV5_) {
+                        return static_cast<calib::LaserMatchScanCpuResultV3>(
+                            splitCpuV5_->Execute(fr));
+                    } else if (lmV4_ && splitCpuV4_) {
+                        if (const auto& tbV4 = h_.tableFor(tIdx)) {
+                            splitCpuV4_->SetTempTable(tbV4);
+                            splitCpuV4_->SetCurrentTemperature(
+                                h_.cfg_.runtime.nominalTemperature);
+                        }
+                        return static_cast<calib::LaserMatchScanCpuResultV3>(
+                            splitCpuV4_->Execute(fr));
+                    }
+                    return splitCpu_->Execute(fr);
+                };
+                if (j->tvFlipUsed != tvPhase_.flip()) {
+                    // 刚翻相前的在飞帧：若已带另一张表的 altFront 直接切用，否则跳过投票防双翻
+                    if (j->altFront && j->altFront->success) {
+                        cr = runBackend(*j->altFront, j->tubeIdx ^ 1);
+                    }
+                } else {
+                    const int minIn = std::min(j->front.leftCount, j->front.rightCount);
+                    const bool suspect =
+                        (minIn >= 500 && cr.matchedCount < 500 && cr.matchedCount * 6 < minIn);
+                    if (j->altFront && j->altFront->success) {
+                        auto crAlt = runBackend(*j->altFront, j->tubeIdx ^ 1);
+                        const int curM = cr.matchedCount;
+                        const int altM = crAlt.matchedCount;
+                        const bool flipped = tvPhase_.noteRatio(curM, altM, 500, 4);
+                        if (flipped) {
+                            JMW_LOG_WARN("07-FiveChain",
+                                "[FC-TVPHASE] T/V 管号相位自纠偏（分体路径）：翻转（帧 {}；"
+                                "当前表匹配 {}、另一张表 {}；累计翻转 {} 次）",
+                                j->idx, curM, altM, tvPhase_.flips());
+                            cr = std::move(crAlt);
+                            tvProbeReq_.store(false, std::memory_order_release);
+                        } else if (altM >= 500 && altM >= curM * 4) {
+                            // 确认窗第 1/2 帧：拦截错表杂点不入融合云，保持探查直到第 3 帧翻转
+                            cr.matchedCount = 0;
+                            tvProbeReq_.store(true, std::memory_order_release);
+                        } else {
+                            // 另一张表并没有压倒性优势（非滑相）→ 立即停探查恢复零开销
+                            tvProbeReq_.store(false, std::memory_order_release);
+                        }
+                    } else if (suspect) {
+                        tvProbeReq_.store(true, std::memory_order_release);
+                    } else if (cr.matchedCount >= 500) {
+                        tvPhase_.noteRatio(cr.matchedCount, 0, 500, 4);
+                        tvProbeReq_.store(false, std::memory_order_release);
+                    }
+                }
             }
             j->prod.laserMatched = cr.matchedCount;   // 原值（门关闭时即最终口径）
             // 【离面鬼影修复 2026-10-30】分体后段补帧级视差一致性门（与 v3
@@ -2466,9 +2623,11 @@ void FiveChainExecutor::chain2Loop() {
             }
         }
         }   // —— 分体旧路径闭合 ——
+        const long long ch2Us = (steadyNs() - t0) / 1000;
+        j->stUs[6] = ch2Us;
         if (metricsOn_ && recs_)
             recs_[static_cast<size_t>(j->idx)].v[kFcWallCh2]
-                .store((steadyNs() - t0) / 1000, std::memory_order_relaxed);   // us
+                .store(ch2Us, std::memory_order_relaxed);   // us
         chE_.push(j);
         chCount_[6].fetch_add(1);
     }
@@ -2631,15 +2790,19 @@ void FiveChainExecutor::ch2FullGpu_(FcJob* j) {
                             evIRing_[static_cast<size_t>(s)], 0);
         h_.timeBegin();
         if (h_.tableFor(tubeIdx)) {   // 【261120】缺温表：跳注入与匹配（mr 置败跳帧）
-            matchFull_->SetTempTable(h_.tableFor(tubeIdx));
-            if (h_.v3ParamGroup_.exchange(Harness::v3ParamGroupOf(tubeIdx))
-                    != Harness::v3ParamGroupOf(tubeIdx))
-                matchFull_->SetParams(h_.v3ParamsFor(tubeIdx));   // 261007 组变才换参
+            int mfSlot = 0;
+            auto* mf = matchFullFor_(tubeIdx, mfSlot);
+            mf->SetTempTable(h_.tableFor(tubeIdx));
+            const int pg = Harness::v3ParamGroupOf(tubeIdx);
+            if (fullParamGroup_[mfSlot] != pg) {
+                mf->SetParams(h_.v3ParamsFor(tubeIdx));   // 261007 组变才换参
+                fullParamGroup_[mfSlot] = pg;
+            }
             // 261109 按帧温选档（回退名义温——sim/回放帧温 0）
             // 【261115】临时固定 22.5（同上午口径）——见 fcLaserTableTemp_ 注释
-            matchFull_->SetCurrentTemperature(
+            mf->SetCurrentTemperature(
                 fcLaserTableTemp_(j->prod.temperature, h_.cfg_.runtime.nominalTemperature));
-            mr = matchFull_->Execute(vPL, vIL, vPR, vIR, cS_);
+            mr = mf->Execute(vPL, vIL, vPR, vIR, cS_);
             const int curCount = mr.matchedCount;   // 261206 诊断：当前表（第一遍）的匹配数
             int othCount = -1;                      // 261206 诊断：另一张表重试的匹配数（未重试＝-1）
             // 261206 T/V 相位自纠偏（fc_tv_phase.h）：当前表匹配为 0 → 另一张表同帧重试
@@ -2648,11 +2811,18 @@ void FiveChainExecutor::ch2FullGpu_(FcJob* j) {
             // 另一张表的结果（未确认前的证据帧不出点——宁缺勿错）
             if (mr.matchedCount == 0 && tvRetryOn_ && (tubeIdx == 0 || tubeIdx == 1)) {
                 const int alt = tubeIdx ^ 1;
-                matchFull_->SetTempTable(h_.tableFor(alt));
-                matchFull_->SetCurrentTemperature(
+                int altSlot = 0;
+                auto* mfAlt = matchFullFor_(alt, altSlot);
+                mfAlt->SetTempTable(h_.tableFor(alt));
+                const int pgAlt = Harness::v3ParamGroupOf(alt);
+                if (fullParamGroup_[altSlot] != pgAlt) {
+                    mfAlt->SetParams(h_.v3ParamsFor(alt));
+                    fullParamGroup_[altSlot] = pgAlt;
+                }
+                mfAlt->SetCurrentTemperature(
                     fcLaserTableTemp_(j->prod.temperature, h_.cfg_.runtime.nominalTemperature));
                 calib::LaserMatchScanResultV3 mr2 =
-                    matchFull_->Execute(vPL, vIL, vPR, vIR, cS_);
+                    mfAlt->Execute(vPL, vIL, vPR, vIR, cS_);
                 othCount = mr2.matchedCount;
                 if (tvPhase_.note(mr.matchedCount, mr2.matchedCount)) {
                     JMW_LOG_WARN("07-FiveChain",
@@ -2828,10 +2998,12 @@ void FiveChainExecutor::ch2FullGpu_(FcJob* j) {
             cv::cuda::GpuMat vIL(iRingIdsL_[static_cast<size_t>(s)], cv::Rect(0, 0, nl, 1));
             cv::cuda::GpuMat vPR(iRingPtsR_[static_cast<size_t>(s)], cv::Rect(0, 0, nr, 1));
             cv::cuda::GpuMat vIR(iRingIdsR_[static_cast<size_t>(s)], cv::Rect(0, 0, nr, 1));
-            matchFull_->SetTempTable(h_.tableFor(eff ^ 1));
-            matchFull_->SetCurrentTemperature(
+            int altSlot = 0;
+            auto* mfAlt = matchFullFor_(eff ^ 1, altSlot);
+            mfAlt->SetTempTable(h_.tableFor(eff ^ 1));
+            mfAlt->SetCurrentTemperature(
                 fcLaserTableTemp_(j->prod.temperature, h_.cfg_.runtime.nominalTemperature));
-            oth2 = matchFull_->Execute(vPL, vIL, vPR, vIR, cS_).matchedCount;
+            oth2 = mfAlt->Execute(vPL, vIL, vPR, vIR, cS_).matchedCount;
         }
         int why = 0;
         if (p <= 0) {
@@ -3205,6 +3377,7 @@ void FiveChainExecutor::fuseLoop() {
                 j->eSlot = -1;
             }
             const long long tPush = steadyNs();
+            j->stUs[7] = (tPush - tp0) / 1000;
             chF_.push(j);
             if (steadyNs() - tp0 > 200000000LL)
                 JMW_LOG_WARN("07-FiveChain",
@@ -3457,11 +3630,16 @@ void FiveChainExecutor::releaseEBlock(int s) {
 // collect — 主线程按帧序收割（F 由 nextFuse_ 保证帧序）；收割后 Job 归还池
 // ============================================================================
 bool FiveChainExecutor::collect(int curIdx, CycleProducts& out, std::string& err) {
+    const long long tEnter = steadyNs();
+    const long long callerGapUs =
+        (rtPrevCollectExitNs_ > 0) ? (tEnter - rtPrevCollectExitNs_) / 1000 : -1;
     void* v = nullptr;
     if (!chF_.pop(v)) {
         err = "fivechain: F 通道关闭且空（frame=" + std::to_string(curIdx) + "）";
         return false;
     }
+    const long long tAfterPop = steadyNs();
+    const long long popFUs = (tAfterPop - tEnter) / 1000;
     FcJob* j = static_cast<FcJob*>(v);
     if (j->idx != curIdx) {
         err = "fivechain: F 帧序错乱 want=" + std::to_string(curIdx)
@@ -3470,6 +3648,87 @@ bool FiveChainExecutor::collect(int curIdx, CycleProducts& out, std::string& err
     }
     err = j->err;
     out = std::move(j->prod);
+    if (!recs_) {
+        if (rtStatWinStartNs_ == 0) rtStatWinStartNs_ = tAfterPop;
+        ++rtStatN_;
+        for (int k = 0; k < 8; ++k) {
+            const long long u = j->stUs[k];
+            if (u >= 0) {
+                rtStSumUs_[k] += u;
+                if (u > rtStMaxUs_[k]) rtStMaxUs_[k] = u;
+                ++rtStCnt_[k];
+            }
+        }
+        for (int k = 0; k < 10; ++k) {
+            const long long u = j->st1bUs[k];
+            if (u >= 0) {
+                rt1bSumUs_[k] += u;
+                if (u > rt1bMaxUs_[k]) rt1bMaxUs_[k] = u;
+                ++rt1bCnt_[k];
+            }
+        }
+        rtStSumUs_[8] += popFUs;
+        if (popFUs > rtStMaxUs_[8]) rtStMaxUs_[8] = popFUs;
+        ++rtStCnt_[8];
+        if (callerGapUs >= 0) {
+            rtStSumUs_[9] += callerGapUs;
+            if (callerGapUs > rtStMaxUs_[9]) rtStMaxUs_[9] = callerGapUs;
+            ++rtStCnt_[9];
+        }
+        const long long elapsedNs = tAfterPop - rtStatWinStartNs_;
+        if (elapsedNs >= 2000000000LL) {
+            const double sec = static_cast<double>(elapsedNs) / 1e9;
+            const double fps = static_cast<double>(rtStatN_) / sec;
+            auto avgMs = [&](int k) -> double {
+                return rtStCnt_[k] > 0
+                    ? (static_cast<double>(rtStSumUs_[k]) / static_cast<double>(rtStCnt_[k])) / 1000.0
+                    : -1.0;
+            };
+            auto maxMs = [&](int k) -> double {
+                return rtStCnt_[k] > 0 ? static_cast<double>(rtStMaxUs_[k]) / 1000.0 : -1.0;
+            };
+            auto avg1b = [&](int k) -> double {
+                return rt1bCnt_[k] > 0
+                    ? (static_cast<double>(rt1bSumUs_[k]) / static_cast<double>(rt1bCnt_[k])) / 1000.0
+                    : -1.0;
+            };
+            auto max1b = [&](int k) -> double {
+                return rt1bCnt_[k] > 0 ? static_cast<double>(rt1bMaxUs_[k]) / 1000.0 : -1.0;
+            };
+            int aSum = 0;
+            for (const auto& q : aQs_) aSum += q->size();
+            JMW_LOG_INFO("07-FiveChain",
+                "[FC-STAGE] {:.1f}s n={} ({:.1f}fps) avgMs[max]: "
+                "rd={:.1f}[{:.0f}] upl={:.1f}[{:.0f}] 1a={:.1f}[{:.0f}] 1b={:.1f}[{:.0f}] "
+                "mk={:.1f}[{:.0f}] reg={:.1f}[{:.0f}] ch2={:.1f}[{:.0f}] fuse={:.1f}[{:.0f}] "
+                "| popF={:.1f}[{:.0f}] caller={:.1f}[{:.0f}] "
+                "| q(rd/gpu/1ab/A/B/C/D/E/F)={}/{}/{}/{}/{}/{}/{}/{}/{} inf={}/{}",
+                sec, rtStatN_, fps,
+                avgMs(0), maxMs(0), avgMs(1), maxMs(1), avgMs(2), maxMs(2), avgMs(3), maxMs(3),
+                avgMs(4), maxMs(4), avgMs(5), maxMs(5), avgMs(6), maxMs(6), avgMs(7), maxMs(7),
+                avgMs(8), maxMs(8), avgMs(9), maxMs(9),
+                chRead_.size(), chGpu_.size(), ch1ab_.size(), aSum,
+                chB_.size(), chC_.size(), chD_.size(), chE_.size(), chF_.size(),
+                inflightNow(), maxInflight_);
+            JMW_LOG_INFO("07-FiveChain",
+                "[FC-1B] cpuMs[max]: gate={:.1f}[{:.0f}] sub={:.1f}[{:.0f}] drain={:.1f}[{:.0f}] "
+                "fin={:.1f}[{:.0f}] v3={:.1f}[{:.0f}] rle={:.1f}[{:.0f}] "
+                "| gpuMs[max]: wait1a={:.1f}[{:.0f}] ext={:.1f}[{:.0f}] und={:.1f}[{:.0f}] int={:.1f}[{:.0f}]",
+                avg1b(0), max1b(0), avg1b(1), max1b(1), avg1b(2), max1b(2),
+                avg1b(3), max1b(3), avg1b(4), max1b(4), avg1b(5), max1b(5),
+                avg1b(6), max1b(6), avg1b(7), max1b(7), avg1b(8), max1b(8), avg1b(9), max1b(9));
+            rtStatWinStartNs_ = tAfterPop;
+            rtStatN_ = 0;
+            for (int k = 0; k < 10; ++k) {
+                rtStSumUs_[k] = 0;
+                rtStMaxUs_[k] = 0;
+                rtStCnt_[k] = 0;
+                rt1bSumUs_[k] = 0;
+                rt1bMaxUs_[k] = 0;
+                rt1bCnt_[k] = 0;
+            }
+        }
+    }
     if (metricsOn_ && recs_) {
         const long long now = steadyNs();
         recs_[static_cast<size_t>(curIdx)].v[kFcE2E]
@@ -3494,6 +3753,7 @@ bool FiveChainExecutor::collect(int curIdx, CycleProducts& out, std::string& err
         }
     }
     releaseJob(j);
+    rtPrevCollectExitNs_ = steadyNs();
     return err.empty();
 }
 

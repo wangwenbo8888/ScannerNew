@@ -121,13 +121,11 @@ Scanner::Result ScanPipeline::start() {
             FiveChainConfig fcCfg;              // 沙盒 config_flat.json 值域默认
             fcCfg.laserEnabled = cfg_.enableLaser;   // 标点模式=false：跳过激光链（防崩溃）
             fcCfg.testFrameGate = cfg_.testFrameGate; // 261029 测试回放帧门（app 注入；可空=恒开）
-        // 【261121 提速试验批】markerLanes 3→1（默认）：三并行车道重排缓冲结构
-        // 性 3 帧成簇放行＝显示有效到达 ~16Hz/dtAvg 60ms 观感卡顿的根因
-        //（261103 问题池 A 案；标志点链单帧亚毫秒，单车道吞吐足够）。
-        // env JMW_FC_LANES=3 可回退对照（离线测试走 FiveChainConfig{} 默认 3
-        // 不受此影响——golden 对拍口径不变）
-        fcCfg.markerLanes = 1;
-        if (const char* e = getenv("JMW_FC_LANES")) fcCfg.markerLanes = atoi(e);
+        // 【261212 提速项①】标志点并行车道数改由 config pipeline_perf.markerLanes 控制
+        //（真机 13:54 实测 markerLanes=1 单帧 35ms 硬锁 28fps，扔掉 135fps 相机 78% 真实帧；
+        // 20 核 CPU 开 4 车道可将吞吐拉升至 90~110fps，且帧间位移缩 3 倍光流更稳）。
+        // 缺节默认 4；env JMW_FC_LANES 仍最高优先。
+        fcCfg.markerLanes = 4;
         // 体素生效值：档位 ≥ 下限按档位，否则五链默认（261103 用户定档 0.5）。与
         // 终局遍激光重放同源（effectiveVoxelSizeMm，261206——此前 02 重放自钳
         //「低于 0.25 用 0.25」，与实时链的「用五链默认」分叉）
@@ -162,6 +160,21 @@ Scanner::Result ScanPipeline::start() {
                 JMW_LOG_WARN("07-ScanPipeline",
                     "[ScanPipeline] 五链算子参数缺失（{}）——用产线默认参", opsPath);
             }
+        }
+        // 261212 提速项①：从 config pipeline_perf.markerLanes 读取标志点并行车道数（1..8；env 优先）
+        {
+            if (fcOpsLoaded_ && fcOpsJson_.contains("pipeline_perf")
+                && fcOpsJson_.at("pipeline_perf").is_object()) {
+                const auto& pp = fcOpsJson_.at("pipeline_perf");
+                if (pp.contains("markerLanes") && pp.at("markerLanes").is_number_integer())
+                    fcCfg.markerLanes = pp.at("markerLanes").get<int>();
+            }
+            if (const char* e = getenv("JMW_FC_LANES")) fcCfg.markerLanes = atoi(e);
+            if (fcCfg.markerLanes < 1) fcCfg.markerLanes = 1;
+            if (fcCfg.markerLanes > 8) fcCfg.markerLanes = 8;
+            JMW_LOG_INFO("07-ScanPipeline",
+                "[ScanPipeline] 五链标志点并行车道: markerLanes={}（config pipeline_perf.markerLanes；env JMW_FC_LANES 覆盖）",
+                fcCfg.markerLanes);
         }
         // 261205 全局优化输入门（终版卫生）：全程被观测少于 n 帧的标志点不进全局优化／终版
         //（只被观测一帧的自由点在 BA 里残差恒为零）。config global_ba.minObsPerMarker，缺省 1＝不滤
@@ -451,7 +464,7 @@ Scanner::Result ScanPipeline::start() {
     JMW_LOG_INFO("07-ScanPipeline",
         "[ScanPipeline] 五链会话启动: voxel={}mm dropThreshold={} seedMarkers={} "
         "（旧 lane 已退役；v1 限制：无 pause/检查点/编辑账本）",
-        cfg_.voxelSizeMm >= 0.25 ? cfg_.voxelSizeMm : 0.5, dropThreshold_,
+        effectiveVoxelSizeMm(cfg_.voxelSizeMm), dropThreshold_,
         cfg_.existingMarkers.size());
     return Result::ok();
 }

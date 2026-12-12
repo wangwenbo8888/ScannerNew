@@ -449,6 +449,16 @@ int FcHarnessCompat::submitLaserFront(LaserOps& L, scr::CycleProductsCompat& p,
         }
         bool zgDeferred = false;
         L.lastDeferredKind_ = 0;
+        L.evTimingOk_ = false;
+        L.lastGpuExtUs_ = L.lastGpuUndUs_ = L.lastGpuIntUs_ = -1;
+        cudaStream_t rawLs = cv::cuda::StreamAccessor::getStream(ls);
+        if (!L.evExt0_) {
+            cudaEventCreate(&L.evExt0_);
+            cudaEventCreate(&L.evExt1_);
+            cudaEventCreate(&L.evUnd1_);
+            cudaEventCreate(&L.evInt1_);
+        }
+        if (L.evExt0_) cudaEventRecord(L.evExt0_, rawLs);
         if (useZg) {
             auto& zL = (fineTube && L.zgFineL_) ? L.zgFineL_ : L.zgL_;
             auto& zR = (fineTube && L.zgFineR_) ? L.zgFineR_ : L.zgR_;
@@ -507,6 +517,7 @@ int FcHarnessCompat::submitLaserFront(LaserOps& L, scr::CycleProductsCompat& p,
             fail("steger_fast", p, "LaserOps 未装配（flat/steger 均空）");
             return 0;
         }
+        if (L.evExt1_) cudaEventRecord(L.evExt1_, rawLs);
 
         // undistort（延迟模式＝容量宽视图；legacy＝精确视图）
         // 双实例（沙盒 undistCudaL_/R_ 语义）：实时＝每帧温补快照 SetParams；
@@ -514,18 +525,30 @@ int FcHarnessCompat::submitLaserFront(LaserOps& L, scr::CycleProductsCompat& p,
         timeBegin();
         if (L.undistGL_ && L.undistGR_) {
             if (p.metaValid) {
-                calib::UndistortPointsParams ul, ur;
-                ul.cameraMatrix = K1_;  ul.distCoeffs = D1_;
-                ul.R = cv::Mat(p.snapR1); ul.P = cv::Mat(p.snapP1);
-                ur.cameraMatrix = K2_;  ur.distCoeffs = D2_;
-                ur.R = cv::Mat(p.snapR2);
-                // 右目 P(0,3)=-B·f 平移项置零（沙盒 L387-391 口径：v3/recon
-                // 消费"右目自身列坐标"约定——保留则 x 偏 -17.1 万像素 v3 全排除）
-                ur.P = cv::Mat(p.snapP2).clone();
-                if (ur.P.rows > 0 && ur.P.cols > 3)
-                    ur.P.at<double>(0, 3) = 0.0;
-                L.undistGL_->SetParams(ul);
-                L.undistGR_->SetParams(ur);
+                const bool snapChanged = !L.undistSnapValid_
+                    || std::memcmp(L.undistSnapR1_.val, p.snapR1.val, sizeof(p.snapR1.val)) != 0
+                    || std::memcmp(L.undistSnapR2_.val, p.snapR2.val, sizeof(p.snapR2.val)) != 0
+                    || std::memcmp(L.undistSnapP1_.val, p.snapP1.val, sizeof(p.snapP1.val)) != 0
+                    || std::memcmp(L.undistSnapP2_.val, p.snapP2.val, sizeof(p.snapP2.val)) != 0;
+                if (snapChanged) {
+                    calib::UndistortPointsParams ul, ur;
+                    ul.cameraMatrix = K1_;  ul.distCoeffs = D1_;
+                    ul.R = cv::Mat(p.snapR1); ul.P = cv::Mat(p.snapP1);
+                    ur.cameraMatrix = K2_;  ur.distCoeffs = D2_;
+                    ur.R = cv::Mat(p.snapR2);
+                    // 右目 P(0,3)=-B·f 平移项置零（沙盒 L387-391 口径：v3/recon
+                    // 消费"右目自身列坐标"约定——保留则 x 偏 -17.1 万像素 v3 全排除）
+                    ur.P = cv::Mat(p.snapP2).clone();
+                    if (ur.P.rows > 0 && ur.P.cols > 3)
+                        ur.P.at<double>(0, 3) = 0.0;
+                    L.undistGL_->SetParams(ul);
+                    L.undistGR_->SetParams(ur);
+                    L.undistSnapR1_ = p.snapR1;
+                    L.undistSnapR2_ = p.snapR2;
+                    L.undistSnapP1_ = p.snapP1;
+                    L.undistSnapP2_ = p.snapP2;
+                    L.undistSnapValid_ = true;
+                }
             }
             p.undistCudaL = L.undistGL_->Execute(*p.stegerL.d_centerPoints,
                                                  *p.stegerL.d_line_ids, ls);
@@ -537,6 +560,7 @@ int FcHarnessCompat::submitLaserFront(LaserOps& L, scr::CycleProductsCompat& p,
                  p.undistCudaL.message + " | " + p.undistCudaR.message);
             return deferred ? 1 : 0;
         }
+        if (L.evUnd1_) cudaEventRecord(L.evUnd1_, rawLs);
 
         // interp（延迟模式＝flat/zg 分眼设备计数驱动；legacy＝直接）
         timeBegin();
@@ -554,6 +578,10 @@ int FcHarnessCompat::submitLaserFront(LaserOps& L, scr::CycleProductsCompat& p,
                      p.interpL.message + " | " + p.interpR.message);
                 return 1;
             }
+            if (L.evInt1_) {
+                cudaEventRecord(L.evInt1_, rawLs);
+                L.evTimingOk_ = true;
+            }
             return 1;
         } else if (deferred && L.flatL_ && L.flatR_) {
             auto& flL = (fineTube && L.flatRowL_) ? L.flatRowL_ : L.flatL_;
@@ -568,6 +596,10 @@ int FcHarnessCompat::submitLaserFront(LaserOps& L, scr::CycleProductsCompat& p,
                 fail("epipolar_interp_dual", p,
                      p.interpL.message + " | " + p.interpR.message);
                 return 1;   // 已提交——排水
+            }
+            if (L.evInt1_) {
+                cudaEventRecord(L.evInt1_, rawLs);
+                L.evTimingOk_ = true;
             }
         } else if (L.interpL_ && L.interpR_) {
             p.interpL = L.interpL_->Execute(*p.undistCudaL.d_rectifiedPoints,
@@ -591,6 +623,16 @@ void FcHarnessCompat::finishLaserFront(LaserOps& L, scr::CycleProductsCompat& p,
                                         bool record, int kind) {
     (void)record;
     if (kind == 0) return;
+    if (L.evTimingOk_ && L.evExt0_ && L.evExt1_ && L.evUnd1_ && L.evInt1_) {
+        float ms1 = -1.f, ms2 = -1.f, ms3 = -1.f;
+        if (cudaEventElapsedTime(&ms1, L.evExt0_, L.evExt1_) == cudaSuccess)
+            L.lastGpuExtUs_ = static_cast<long long>(ms1 * 1000.0f);
+        if (cudaEventElapsedTime(&ms2, L.evExt1_, L.evUnd1_) == cudaSuccess)
+            L.lastGpuUndUs_ = static_cast<long long>(ms2 * 1000.0f);
+        if (cudaEventElapsedTime(&ms3, L.evUnd1_, L.evInt1_) == cudaSuccess)
+            L.lastGpuIntUs_ = static_cast<long long>(ms3 * 1000.0f);
+        L.evTimingOk_ = false;
+    }
     const bool deferred = (kind == 1);
     if (deferred) {
         if (L.lastDeferredKind_ == 1 && L.zgL_ && L.zgR_) {
@@ -3615,9 +3657,9 @@ Scanner::Result FiveChainAdapter::startRealtime(
                 (*opJson_)["live_mesh_preview"]);
             // 261212 绑定界面点云分辨率档（0.25/0.5/1.0mm）× previewGridScale（仅放大预览格长，
             // 让单遍扫描立刻大片成面；底层融合与终版构网精度不变）
-            if (lmParams.followUiResolution && cfg_.voxelSizeMm >= 0.05 && cfg_.voxelSizeMm <= 20.0) {
-                lmParams.gridMm = std::min<float>(
-                    20.0f, static_cast<float>(cfg_.voxelSizeMm) * lmParams.previewGridScale);
+            if (lmParams.followUiResolution && cfg_.voxelSizeMm >= 0.01 && cfg_.voxelSizeMm <= 20.0) {
+                const float rawGrid = static_cast<float>(cfg_.voxelSizeMm) * lmParams.previewGridScale;
+                lmParams.gridMm = std::clamp(rawGrid, lmParams.minGridMm, 20.0f);
             }
             if (lmParams.enabled && sceneFeed_) {
                 liveMeshDevLock_ = std::make_shared<std::mutex>();
@@ -3680,9 +3722,10 @@ Scanner::Result FiveChainAdapter::startRealtime(
                     });
                 JMW_LOG_INFO("07-FiveChain",
                     "[FiveChainAdapter] 实时三角面预览（live_mesh_preview）已启动: "
-                    "engine={} grid={}mm (followUi={} baseVoxel={}mm × scale={}) directGl={} queue={} showBackdrop={}",
+                    "engine={} grid={}mm (followUi={} baseVoxel={}mm × scale={} minGrid={}mm) "
+                    "directGl={} queue={} showBackdrop={}",
                     lmParams.engine, lmParams.gridMm, lmParams.followUiResolution,
-                    cfg_.voxelSizeMm, lmParams.previewGridScale,
+                    cfg_.voxelSizeMm, lmParams.previewGridScale, lmParams.minGridMm,
                     lmParams.directGl, lmParams.queueCapacity, lmParams.showBackdropPoints);
             }
         }
@@ -3710,9 +3753,12 @@ Scanner::Result FiveChainAdapter::startRealtime(
 
         JMW_LOG_INFO("07-FiveChain",
             "[FiveChainAdapter] 实时链启动: voxel={}mm graySlots={} markerLanes={} "
-            "maxInflight={} 温表=单表(奇偶共表) 算法几何={}x{}（裁剪={}）",
+            "maxInflight={} 温表={} 算法几何={}x{}（裁剪={}）",
             cfg_.voxelSizeMm, cfg_.graySlots, cfg_.markerLanes,
             cfg_.maxInflight > 0 ? cfg_.maxInflight : 56,
+            (harness_->tableOdd_ && harness_->tableEven_
+             && harness_->tableOdd_.get() != harness_->tableEven_.get())
+                ? "双表(T/V分立)" : "单表(奇偶共表)",
             bridge_->algoW_ > 0 ? bridge_->algoW_ : rtW_,
             bridge_->algoH_ > 0 ? bridge_->algoH_ : rtH_,
             bridge_->algoW_ > 0 ? "居中裁剪" : "直通");
@@ -4783,13 +4829,14 @@ void FiveChainAdapter::stopRealtime() {
     }
     executor_.reset();                            // 此后析构安全（stopAll 幂等）
     // 261212 实时三角面预览安全停机：先锁住显存生命期护栏置 alive=false（确保渲染侧
-    // 正在执行的 D2D 拷贝完成且不再新起），通知渲染清场，再停构网线程释放显存
+    // 正在执行的 D2D 拷贝完成且不再新起），再停构网线程释放显存。
+    // 不在此处 clearLiveMesh()——渲染侧保留已拷好的 OpenGL VBO 继续显示，等全局优化完成后
+    // 由终局成品网格一帧原子替换（重置/无终局网格路径在 ScanWorkflow::stop 收尾清场）。
     if (liveMeshSession_) {
         if (liveMeshDevLock_ && liveMeshDevAlive_) {
             std::lock_guard<std::mutex> dlk(*liveMeshDevLock_);
             liveMeshDevAlive_->store(false, std::memory_order_release);
         }
-        if (sceneFeed_) sceneFeed_->clearLiveMesh();
         liveMeshSession_->stop();
         JMW_LOG_INFO("07-FiveChain",
             "[FiveChainAdapter] 实时三角面预览停机: fed={} 帧 tris={} dropped={} (gpu={} direct={})",

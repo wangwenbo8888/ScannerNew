@@ -66,6 +66,7 @@ struct DeviceBuffers {
 
     int cardCap = 0;
     int vtxCap = 0;
+    int triCap = 0;
     int bucketsMain = 0;
     int veBuckets = 0;
 
@@ -91,12 +92,14 @@ static void FreeAll(DeviceBuffers& b) {
     b = {};
 }
 
-// Allocate for (cardCap cards, vtxCap vertices); bucketsMain = cardCap
-// related constant from GetMaxTVNum spec (impl[+8]/2).
+// Allocate for (cardCap per-frame cards, vtxCap persistent vertices, triCap triangle slots,
+// bucketsMain hash buckets). Separating cardCap from triCap saves ~1.5 GB VRAM so vtxCap=10M
+// fits comfortably inside 12 GB GPUs alongside FiveChain + VoxelFuse.
 static int AllocAll(DeviceBuffers& b, int cardCap, int vtxCap,
-                    int bucketsMain) {
+                    int triCap, int bucketsMain) {
     b.cardCap = cardCap;
     b.vtxCap = vtxCap;
+    b.triCap = triCap;
     b.bucketsMain = bucketsMain;
     b.veBuckets = bucketsMain;  // FN family reads c_hashParams+0x1C
     CUDART(cudaMalloc(&b.card, (size_t)cardCap * 48));
@@ -117,11 +120,11 @@ static int AllocAll(DeviceBuffers& b, int cardCap, int vtxCap,
     CUDART(cudaMalloc(&b.counters, 8 * 4));
     CUDART(cudaMalloc(&b.sd, (size_t)cardCap * 2 * 4));
     CUDART(cudaMalloc(&b.mark, (size_t)vtxCap * 4));
-    CUDART(cudaMalloc(&b.idxScratch, (size_t)cardCap * 4 * 4));
-    CUDART(cudaMalloc(&b.triScratch, (size_t)cardCap * 4 * 12));
+    CUDART(cudaMalloc(&b.idxScratch, (size_t)triCap * 4));
+    CUDART(cudaMalloc(&b.triScratch, (size_t)triCap * 12));
     CUDART(cudaMalloc(&b.vtxScratch, (size_t)cardCap * 12 * 12));
-    CUDART(cudaMalloc(&b.evictScratch, (size_t)cardCap * 32));
-    CUDART(cudaMalloc(&b.ovfScratch, (size_t)cardCap * 4));
+    CUDART(cudaMalloc(&b.evictScratch, (size_t)cardCap * 24 * 4));
+    CUDART(cudaMalloc(&b.ovfScratch, (size_t)cardCap * 24 * 4));
     b.UploadParams();
 
     // one-time clears (veCnt/he/teCnt semantics: Reset* kernels own the
@@ -164,11 +167,13 @@ struct GpuMesh {
     int frameCount = 0;  // +0x150 semantics
     int quiet = 0;       // suppress per-frame diagnostics (fuzz sessions)
 
-    int Initialize(float grid_) {
+    int Initialize(float grid_, int vtxCap_ = 10000000) {
         grid = grid_;
-        const int cardCap = 2000000;  // AllocTriangleMemoryGPU(n) caller-set
-        const int vtxCap = 2000000;
-        int rc = AllocAll(dev, cardCap, vtxCap, cardCap / 2);
+        const int cardCap = 250000;   // 单帧卡片上限（> kMaxCellsPerFrame=200k；省 1.5GB 显存）
+        const int vtxCap = (vtxCap_ > 0) ? vtxCap_ : 10000000;  // 261212: 2M -> 10M
+        const int triCap = 12000000;  // 12M 活三角面槽位（配合紧凑回收永不泄漏）
+        const int bucketsMain = 1000000;  // 1M 桶 × 20 顶点槽 = 20M 顶点表 / 10M 占用块表
+        int rc = AllocAll(dev, cardCap, vtxCap, triCap, bucketsMain);
         if (rc) return rc;
         // one-time he reset (per-frame staging does NOT reset he; the
         // occupancy store accumulates across frames)
@@ -209,7 +214,7 @@ struct GpuMesh {
         // scratch cursors must start at 0 every frame (garbage cursors
         // caused OOB scribbles -> cross-run nondeterminism, 261207 e2e)
         CUDART(cudaMemset(dev.counters, 0, 8 * 4));
-        CUDART(cudaMemset(dev.idxScratch, 0, (size_t)dev.cardCap * 16));
+        CUDART(cudaMemset(dev.idxScratch, 0, (size_t)dev.triCap * 4));
         // 5. Blur (fd0 first call ca10; reads persistent ve hash)
         BlurVoxelPointsKernel<<<128, 48>>>(dev.ve, dev.veCnt, dev.pos,
                                            dev.nrm, dev.card, n, g);
@@ -379,7 +384,7 @@ struct GpuMesh {
         // OCC_SERIAL=1 -> single-thread launch (race bisection: if the
         // serial run matches the CPU authority, the divergence is a
         // data race inside the parallel launch).
-        const int triCap = dev.cardCap * 4;  // global slot capacity
+        const int triCap = dev.triCap;  // global slot capacity
         if (getenv("OCC_SERIAL"))
             InsertOccupiedCubeTrianglesKernel<<<1, 1>>>(
                 dev.ct, 4 * n, dev.he, dev.triScratch, dev.triSlotCursor,

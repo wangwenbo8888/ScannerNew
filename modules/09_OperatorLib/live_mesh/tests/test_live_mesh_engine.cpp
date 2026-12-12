@@ -43,6 +43,7 @@ TEST(LiveMeshEngineTest, ParamsJsonRoundTripAndClamping) {
     p.enabled = true;
     p.engine = "cpu";
     p.gridMm = 0.75f;
+    p.minGridMm = 0.30f;
     p.directGl = false;
     p.queueCapacity = 128;
     p.showBackdropPoints = false;
@@ -52,15 +53,17 @@ TEST(LiveMeshEngineTest, ParamsJsonRoundTripAndClamping) {
     EXPECT_TRUE(q.enabled);
     EXPECT_EQ(q.engine, "cpu");
     EXPECT_FLOAT_EQ(q.gridMm, 0.75f);
+    EXPECT_FLOAT_EQ(q.minGridMm, 0.30f);
     EXPECT_FALSE(q.directGl);
     EXPECT_EQ(q.queueCapacity, 128);
     EXPECT_FALSE(q.showBackdropPoints);
 
     // 越界/非法值兜底
     const auto bad = LiveMeshParams::fromJson(
-        nlohmann::json{{"engine", "invalid"}, {"gridMm", -1.0}, {"queueCapacity", 0}});
+        nlohmann::json{{"engine", "invalid"}, {"gridMm", -1.0}, {"minGridMm", 0.0}, {"queueCapacity", 0}});
     EXPECT_EQ(bad.engine, "gpu");
     EXPECT_FLOAT_EQ(bad.gridMm, 0.5f);
+    EXPECT_FLOAT_EQ(bad.minGridMm, 0.01f);
     EXPECT_EQ(bad.queueCapacity, 2);
 }
 
@@ -138,4 +141,23 @@ TEST(LiveMeshEngineTest, AsyncSessionProducesDirectHandleAndValidBbox) {
     EXPECT_EQ(lastUpd->tris.size(), static_cast<size_t>(lastUpd->nt) * 3);
 
     sess.stop();
+}
+
+TEST(LiveMeshEngineTest, GpuCompactionPreservesTrianglesOnRepeatedOverlap) {
+    // 261212：连喂 12 帧重叠扫描并在中途触发 CompactTriSlotsKernel，验证紧缩不丢面且后续帧无缝续写
+    std::vector<std::vector<float>> frames;
+    std::vector<std::array<double, 12>> poses;
+    const auto base = makeHemisphereFrame(20.0, 300.0, 28, 72);
+    for (int f = 0; f < 12; ++f) {
+        frames.push_back(base);
+        poses.push_back({1, 0, 0,  0, 1, 0,  0, 0, 1,  (f % 4) * 0.25, (f / 4) * 0.2, 0.0});
+    }
+    const auto rCpu = runLiveMeshSyncCheck(false, 1.0f, frames, poses);
+    const auto rGpu = runLiveMeshSyncCheck(true, 1.0f, frames, poses);
+    ASSERT_TRUE(rCpu.ok);
+    ASSERT_TRUE(rGpu.ok);
+    EXPECT_GT(rGpu.nt, 500);
+    const double relDiff = std::fabs(static_cast<double>(rGpu.nt - rCpu.nt)) /
+                           static_cast<double>(std::max(1, rCpu.nt));
+    EXPECT_LT(relDiff, 0.02) << "cpu=" << rCpu.nt << " gpu=" << rGpu.nt;
 }

@@ -62,11 +62,10 @@ public:
     /// 逐帧观测累加器（D GBA 读）
     FrameObsAccumulator& obs();
     /// 261206 五链体素生效值（单一事实源——实时链 start() 与终局遍激光重放
-    /// 02 ScanWorkflow::runFinalBA 同取）：档位 ≥ 下限 kVoxelFloorMm 用档位，否则
-    /// 用五链默认（FiveChainConfig::voxelSizeMm）。此前 02 重放自钳「低于 0.25
-    /// 用 0.25」而实时链落五链默认 0.5——界面档 0.1mm 时同趟重放点数虚高近一倍
-    ///（真机实证 12-06：实时 225 万 → 终版 417 万，飞点过滤 0.7s→8.9s）
-    static constexpr float kVoxelFloorMm = 0.25f;
+    /// 261212 跟随界面实际分辨率：档位 ≥ kVoxelFloorMm (0.01mm) 一律按实际设置生效，
+    /// 仅未设/非法（≤0）时回退五链默认（FiveChainConfig::voxelSizeMm=0.5）。
+    /// 实时融合、LiveMesh 预览、02 终局重放与 Z6 构网全部同源调用本函数。
+    static constexpr float kVoxelFloorMm = 0.01f;
     static float effectiveVoxelSizeMm(float configuredMm);
     /// 261206 全局优化「激光重放位姿一致性门」配置（config global_ba.laserPoseVoxelGate／
     /// laserPoseVoxelInflateMax，start() 读入；02 装配 GlobalOptimObject 时取用）

@@ -33,8 +33,9 @@ namespace jmw::livemesh {
 struct LiveMeshParams {
     bool enabled = false;             // 总开关（默认关＝产线零回归）
     std::string engine = "gpu";       // "gpu"（默认，失败自动回退 cpu）| "cpu"
-    bool followUiResolution = true;   // true＝格长自动跟随界面点云分辨率档（0.25/0.5/1.0mm）；false＝用下方固定 gridMm
-    float previewGridScale = 3.0f;    // 实时预览格长倍率（仅影响扫描期预览成面速度，不影响底层点云/终版精度；3.0→0.5mm档用1.5mm预览，成面快9倍）
+    bool followUiResolution = true;   // true＝格长自动跟随界面点云分辨率档（0.1/0.2/0.5/1.0mm）；false＝用下方固定 gridMm
+    float previewGridScale = 3.0f;    // 实时预览格长倍率（仅影响扫描期预览成面速度，不影响底层点云/终版精度）
+    float minGridMm = 0.01f;          // 261212 实时构网最小格长下限（mm；默认 0.01＝不钳制、严格与界面分辨率一致、所见即所得）
     float gridMm = 0.5f;              // 固定构网体素格长（mm，仅 followUiResolution=false 时生效）
     bool directGl = true;             // true＝三角留显存 CUDA-GL 直连画；false＝搬回内存画
     int queueCapacity = 64;           // 异步抄送有界队列容量（满丢不阻塞扫描链）
@@ -46,6 +47,7 @@ struct LiveMeshParams {
             {"engine", engine},
             {"followUiResolution", followUiResolution},
             {"previewGridScale", previewGridScale},
+            {"minGridMm", minGridMm},
             {"gridMm", gridMm},
             {"directGl", directGl},
             {"queueCapacity", queueCapacity},
@@ -62,8 +64,10 @@ struct LiveMeshParams {
         p.followUiResolution = j.value("followUiResolution", p.followUiResolution);
         p.previewGridScale = j.value("previewGridScale", p.previewGridScale);
         if (!(p.previewGridScale >= 0.5f && p.previewGridScale <= 8.0f)) p.previewGridScale = 3.0f;
+        p.minGridMm = j.value("minGridMm", p.minGridMm);
+        if (!(p.minGridMm >= 0.01f && p.minGridMm <= 20.0f)) p.minGridMm = 0.01f;
         p.gridMm = j.value("gridMm", p.gridMm);
-        if (!(p.gridMm >= 0.05f && p.gridMm <= 20.0f)) p.gridMm = 0.5f;
+        if (!(p.gridMm >= 0.01f && p.gridMm <= 20.0f)) p.gridMm = 0.5f;
         p.directGl = j.value("directGl", p.directGl);
         p.queueCapacity = j.value("queueCapacity", p.queueCapacity);
         if (p.queueCapacity < 2) p.queueCapacity = 2;

@@ -473,6 +473,21 @@ public:
         std::unique_ptr<calib::EpipolarInterpDualCuda> interpR_;
         // 261212 本帧 submitLaserFront 实际提交的延迟提取器种类：0=flat, 1=zg, 2=zgFine
         int lastDeferredKind_ = 0;
+        // 261212 提速项②：缓存上一帧注入 undistGL_/undistGR_ 的温补矫正矩阵——温档未变时
+        // 跳过 SetParams()（原每帧无条件 SetParams 重置 warmup 并同步显卡浪费 12~13ms/帧）
+        bool undistSnapValid_ = false;
+        cv::Matx33d undistSnapR1_{}, undistSnapR2_{};
+        cv::Matx34d undistSnapP1_{}, undistSnapP2_{};
+        // 261212 1b GPU 细分耗时事件（零额外同步：仅在 evD_ 排水后查询 elapsed，析构释放）
+        cudaEvent_t evExt0_ = nullptr, evExt1_ = nullptr, evUnd1_ = nullptr, evInt1_ = nullptr;
+        bool evTimingOk_ = false;
+        long long lastGpuExtUs_ = -1, lastGpuUndUs_ = -1, lastGpuIntUs_ = -1;
+        ~LaserOps() {
+            if (evExt0_) cudaEventDestroy(evExt0_);
+            if (evExt1_) cudaEventDestroy(evExt1_);
+            if (evUnd1_) cudaEventDestroy(evUnd1_);
+            if (evInt1_) cudaEventDestroy(evInt1_);
+        }
     };
     LaserOps laserOps_;
     // 261212 激光中心提取器选路（operators.laser_extractor.mode："flat" | "zg" | "steger"；默认 "flat"）

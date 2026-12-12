@@ -196,11 +196,21 @@ struct FcJob {
     int rleNL = 0, rleNR = 0;
     // D 载荷（v3 前段值语义产物）
     calib::LaserMatchSplitFrontV3 front;
+    // 261212 分体路径 T/V 相位自纠偏探查件：仅疑似滑相时由 1b 顺手算另一张表的 front
+    // （双表常驻显存，~1ms），正常帧为 nullptr 零开销；tvFlipUsed 记录 1b 计算本帧时的相位防双翻
+    std::unique_ptr<calib::LaserMatchSplitFrontV3> altFront;
+    int tvFlipUsed = 0;
     // E 载荷（锁页块句柄）
     int eSlot = -1;
     int eCount = 0;
     // 【指标】B 通道入队时间戳（链3 唤醒 P99 分子——生产者侧记录）
     long long bPushNs = 0;
+    // 261212 实时分段耗时探针（微秒，-1=未记；各段写专属槽位零竞态；collect 每 2s 汇总打一行）
+    // 0=rd 1=upl 2=1a 3=1b 4=mk 5=reg 6=ch2 7=fuse
+    long long stUs[8] = {-1, -1, -1, -1, -1, -1, -1, -1};
+    // 261212 1b 内部细分耗时（微秒，-1=未记）：
+    // 0=gate 1=sub 2=drain 3=fin 4=v3 5=rle 6=gWait1a 7=gExt 8=gUnd 9=gInt
+    long long st1bUs[10] = {-1, -1, -1, -1, -1, -1, -1, -1, -1, -1};
     // 【probe v2】命中帧宿主快照（产出线程分线程段 D2H 填充；E 段 maybeDump
     // 消费后 reset——仅命中帧分配，56 池槽不常驻几十 MB）
     std::unique_ptr<jmw::probe::ProbeSnapshot> probeSnap;
@@ -229,9 +239,13 @@ struct FcJob {
         front.cardLid.clear();
         front.cardRx.clear();
         front.cardRidx.clear();
+        altFront.reset();
+        tvFlipUsed = 0;
         eSlot = -1;
         eCount = 0;
         bPushNs = 0;
+        for (auto& x : stUs) x = -1;
+        for (auto& x : st1bUs) x = -1;
         probeSnap.reset();   // 【probe v2】快照随槽归还释放
         prod = CycleProducts{};
     }
@@ -514,7 +528,19 @@ private:
     cv::cuda::GpuMat d_pts_;                  // 融合上传设备中转（1×eCapPts CV_32FC3）
 
     // —— fivechain 专属算子（温表/参数与 harness v3 同源）——
+    // 261212 双管独立显卡表槽：T(odd)/V(even) 温表指针不同时为 V 管配独立实例，
+    // 消除每次 T↔V 切管 55~76ms 的 280MB GPU 表重传与 frontGraph 反复失效。
     std::unique_ptr<calib::LaserMatchScanSplitGpuV3> splitGpu_;
+    std::unique_ptr<calib::LaserMatchScanSplitGpuV3> splitGpuEven_;
+    int splitParamGroup_[2] = {-1, -1};
+    calib::LaserMatchScanSplitGpuV3* splitGpuFor_(int tubeIdx, int& slotOut) const {
+        if (tubeIdx == 1 && splitGpuEven_) {
+            slotOut = 1;
+            return splitGpuEven_.get();
+        }
+        slotOut = 0;
+        return splitGpu_.get();
+    }
     std::unique_ptr<calib::LaserMatchScanSplitCpuV3> splitCpu_;
     // 【V5 回迁接线 261115】后段 V5>V4>V3：V5 人工8步（零查表，仅 Q 供深度门
     // 可选）默认开；V4 裁判型回退臂（按管切温表）；V3 保底。结果切片赋入
@@ -570,6 +596,16 @@ private:
     //    E 锁页块（融合只吃 xyz 浮点——与分体路径 E 块契约一致）。
     bool fullGpu_ = false;
     std::unique_ptr<calib::LaserMatchScanCudaV3> matchFull_;
+    std::unique_ptr<calib::LaserMatchScanCudaV3> matchFullEven_;
+    int fullParamGroup_[2] = {-1, -1};
+    calib::LaserMatchScanCudaV3* matchFullFor_(int tubeIdx, int& slotOut) const {
+        if (tubeIdx == 1 && matchFullEven_) {
+            slotOut = 1;
+            return matchFullEven_.get();
+        }
+        slotOut = 0;
+        return matchFull_.get();
+    }
     // 261206 T/V 管号相位自纠偏（fc_tv_phase.h）：08 按交付计数奇偶推管号，滑相后
     // 整体反掉→拿错温表→激光匹配为 0。整体版臂在 ch2FullGpu_ 内「当前表匹配 0→另一张表
     // 同帧重试」，连续 3 帧证据即翻转软件相位（tubeFor 对 T/V 互换）。两表齐备且不同才启用。
@@ -577,6 +613,7 @@ private:
     // 87% 有效帧、3 帧 96%；代价是偶发误翻——380 帧里 1 次，丢 2~3 帧后自愈。）
     TvPhaseGuard tvPhase_{3};
     bool tvRetryOn_ = false;
+    std::atomic<bool> tvProbeReq_{false};       // 261212 分体路径 T/V 疑似滑相探查请求（ch2 置位、1b 响应）
     std::vector<float> tvZScratch_;             // 261207 诊断 rec 行：门后点深度取中位数的暂存（匹配线程私有）
     std::atomic<uint32_t> tvDiagErr_{0};        // 261207 诊断 rec 行出错的告警次数（只告警一次）
     std::unique_ptr<calib::LaserReconstructCuda> reconGpu_;
@@ -661,6 +698,16 @@ private:
                                               // 默认关——节拍线程每帧省 30-80μs 提交税）
     int dbgInterval_ = 0;                     // JMW_FCDBG 实时行（0=off）
     long long lastCollectNs_ = 0;
+    // 261212 实时模式每 2s 分段耗时汇总（collect 线程私有，零堆增长——专用于定位实时吞吐瓶颈）
+    long long rtStatWinStartNs_ = 0;
+    long long rtPrevCollectExitNs_ = 0;
+    int rtStatN_ = 0;
+    long long rtStSumUs_[10] = {};            // 0..7=rd/upl/1a/1b/mk/reg/ch2/fuse 8=popF 9=callerGap
+    long long rtStMaxUs_[10] = {};
+    int rtStCnt_[10] = {};
+    long long rt1bSumUs_[10] = {};            // 0..5=gate/sub/drain/fin/v3/rle 6..9=gWait1a/gExt/gUnd/gInt
+    long long rt1bMaxUs_[10] = {};
+    int rt1bCnt_[10] = {};
     // GPU busy 近似：timing 事件对（1a/1b 各 8 深度环；延迟 8 帧查询 elapsed）
     std::vector<cudaEvent_t> evBusy1aA_, evBusy1aB_, evBusy1bA_, evBusy1bB_;
     int busyRing_ = 8;

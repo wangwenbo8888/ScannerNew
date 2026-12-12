@@ -4921,9 +4921,11 @@ TEST(FcReplay, EffectiveVoxelSingleSourceForLiveAndReplay) {
     namespace sp = Scanner::pipeline;
     const float def = static_cast<float>(sp::FiveChainConfig{}.voxelSizeMm);   // 五链默认档
     EXPECT_GT(def, sp::ScanPipeline::kVoxelFloorMm) << "五链默认档应高于下限（否则下限形同虚设）";
-    EXPECT_EQ(sp::ScanPipeline::effectiveVoxelSizeMm(0.1f), def)
-        << "界面档 0.1mm：低于下限→五链默认（真机口径）";
+    // 261212 用户口径：界面设置多少分辨率软件内就按多少生效（仅 ≤0/低于 0.01mm 回退默认）
+    EXPECT_EQ(sp::ScanPipeline::effectiveVoxelSizeMm(0.1f), 0.1f) << "界面档 0.1mm 直接生效";
+    EXPECT_EQ(sp::ScanPipeline::effectiveVoxelSizeMm(0.2f), 0.2f) << "界面档 0.2mm 直接生效";
     EXPECT_EQ(sp::ScanPipeline::effectiveVoxelSizeMm(0.0f), def) << "未设档（0）→五链默认";
+    EXPECT_EQ(sp::ScanPipeline::effectiveVoxelSizeMm(-0.5f), def) << "非法负值→五链默认";
     EXPECT_EQ(sp::ScanPipeline::effectiveVoxelSizeMm(sp::ScanPipeline::kVoxelFloorMm),
               sp::ScanPipeline::kVoxelFloorMm) << "下限档位本身生效";
     EXPECT_EQ(sp::ScanPipeline::effectiveVoxelSizeMm(0.3f), 0.3f) << "高于下限：按档位";

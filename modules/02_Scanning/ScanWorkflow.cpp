@@ -420,6 +420,7 @@ Result ScanWorkflow::stop(bool withFinalBA) {
         if (withFinalBA) {
             runFinalBA();
         } else {
+            if (ctx_ && ctx_->sceneFeed()) ctx_->sceneFeed()->clearLiveMesh();
             JMW_LOG_WARN("02-ScanWorkflow",
                 "[ScanWorkflow] 收尾跳过终局遍（提交时刻取样=不走）——⑤重置「不落库」口径："
                 "不做全局优化／激光重放／入仓");
@@ -488,7 +489,7 @@ void ScanWorkflow::runFinalBA() {
             goCfg.frameHealth = pipeline_->gbaFrameHealthConfig();
             goCfg.zgOrigFusionEnabled = pipeline_->zgOrigFusionEnabled();
             goCfg.zgOrigFusionCfg = pipeline_->zgOrigFusionConfig();
-            if (pipeline_->zgOrigFusionFollowUiRes() && goCfg.laserVoxelSizeMm >= 0.05f) {
+            if (pipeline_->zgOrigFusionFollowUiRes() && goCfg.laserVoxelSizeMm >= 0.01f) {
                 goCfg.zgOrigFusionCfg.grid = static_cast<double>(goCfg.laserVoxelSizeMm);
             }
             goCfg.zgOrigFusionOutPath = pipeline_->zgOrigFusionOutPath();
@@ -681,7 +682,8 @@ void ScanWorkflow::runFinalBA() {
                     finalNrm.size(), finalLaser.size());
             }
         }
-        // 261212 Z6 原版复刻构网成品直接推主界面 3D 视图显示
+        // 261212 Z6 原版复刻构网成品直接推主界面 3D 视图显示（loadMeshFromMemory 内部一帧原子替换
+        // 实时三角面，优化期间不提前清场）；若本次未产出终局网格（如纯标点或 Z6 关闭），优化完再清场
         if (ctx_ && ctx_->sceneFeed() && !out.zgOrigVertsOcv.empty() && !out.zgOrigTrisOcv.empty()) {
             ctx_->sceneFeed()->notifyFreeze(false);
             auto vPtr = std::make_shared<std::vector<float>>(out.zgOrigVertsOcv);
@@ -690,6 +692,8 @@ void ScanWorkflow::runFinalBA() {
             JMW_LOG_INFO("02-ScanWorkflow",
                 "[终局遍] Z6 原版复刻成品网格推 3D 显示: 顶点={} 三角={}（落盘 {}）",
                 out.zgOrigMeshVerts, out.zgOrigMeshTris, out.zgOrigMeshPath);
+        } else if (ctx_ && ctx_->sceneFeed()) {
+            ctx_->sceneFeed()->clearLiveMesh();
         }
         // —— L4 产物仓库持久化（260920：优化后位姿＋GBA 标志点＋会话元信息
         //    落盘——隔天离线重优化/后处理重跑可用；仓目录=exe 旁 artifacts/）

@@ -75,3 +75,41 @@ TEST(TvPhaseGuard, ThresholdIsAtLeastTwoFrames) {
     g.note(0, 10);
     EXPECT_EQ(g.flip(), 1);
 }
+
+TEST(TvPhaseGuard, NoteRatioFlipsWhenWrongTableHasStrayCrossings) {
+    // 261212 真机 V5 分体路径：滑相后错表在交叉线交点残留 55~255 点，正表 6000~12000 点
+    TvPhaseGuard g(3);
+    EXPECT_FALSE(g.noteRatio(108, 11200));   // 证据 1
+    EXPECT_FALSE(g.noteRatio(0, 0));         // 暗帧：不打断连胜也不计数
+    EXPECT_EQ(g.streak(), 1);
+    EXPECT_FALSE(g.noteRatio(145, 9800));    // 证据 2
+    EXPECT_EQ(g.flip(), 0);
+    EXPECT_TRUE(g.noteRatio(95, 10500));     // 证据 3 → 翻转
+    EXPECT_EQ(g.flip(), 1);
+    EXPECT_EQ(g.flips(), 1);
+    EXPECT_EQ(g.tubeFor(0), 1);
+    EXPECT_EQ(g.tubeFor(1), 0);
+}
+
+TEST(TvPhaseGuard, NoteRatioHealthyOrLowSparseFramesNeverFlip) {
+    TvPhaseGuard g(3);
+    // 正常帧永不翻转
+    for (int i = 0; i < 50; ++i) {
+        EXPECT_FALSE(g.noteRatio(8500, 120));
+        EXPECT_FALSE(g.noteRatio(6000, 0));
+    }
+    EXPECT_EQ(g.flip(), 0);
+    // 稀疏边缘（两表都弱）不翻转
+    for (int i = 0; i < 10; ++i) {
+        EXPECT_FALSE(g.noteRatio(120, 180));
+        EXPECT_FALSE(g.noteRatio(80, 400));
+    }
+    EXPECT_EQ(g.flip(), 0);
+    // 中途恢复健康帧会清零连胜
+    EXPECT_FALSE(g.noteRatio(100, 9000));
+    EXPECT_FALSE(g.noteRatio(100, 9000));
+    EXPECT_EQ(g.streak(), 2);
+    EXPECT_FALSE(g.noteRatio(7000, 100));
+    EXPECT_EQ(g.streak(), 0);
+    EXPECT_EQ(g.flip(), 0);
+}

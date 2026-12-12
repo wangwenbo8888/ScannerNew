@@ -181,6 +181,44 @@ __global__ void CollectLiveTrisKernel(const imgpu::HashEntry* he, int nBuckets,
     }
 }
 
+// 261212 活三角面槽位紧缩核：消除 InsertOccupied 反复重扫同一体素时的 triSlotCursor 泄漏
+//（上游仅回收 DeleteEmpty 槽位、未回收更新驱逐槽位；98fps 下 ~1 分钟即撞 800 万上限并开始擦面变疏）。
+// 扫描持久占用表 he，把所有存活三角面紧缩拷到 dstTris[0..newCnt) 并原地回写新槽位下标。
+__global__ void CompactTriSlotsKernel(imgpu::HashEntry* he, int nBuckets,
+                                      const int3* srcTris, int3* dstTris,
+                                      int* newCnt, int triCap) {
+    const int total = static_cast<int>(gridDim.x * blockDim.x);
+    for (int b = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x); b < nBuckets;
+         b += total) {
+        imgpu::HashEntry* base = he + static_cast<size_t>(b) * 10;
+        for (int k = 0; k < 10; ++k) {
+            imgpu::HashEntry& e = base[k];
+            if (static_cast<int64_t>(e.key) < 1 || e.m2 == -2) continue;
+            if (e.m2 >= 0 && e.m2 < triCap) {
+                const int ns = atomicAdd(newCnt, 1);
+                if (ns < triCap) {
+                    dstTris[ns] = srcTris[e.m2];
+                    e.m2 = ns;
+                } else {
+                    e.m2 = -3;
+                }
+            }
+            for (int s = 0; s < 5; ++s) {
+                const int os = e.v[s];
+                if (os >= 0 && os < triCap) {
+                    const int ns = atomicAdd(newCnt, 1);
+                    if (ns < triCap) {
+                        dstTris[ns] = srcTris[os];
+                        e.v[s] = ns;
+                    } else {
+                        e.v[s] = -3;
+                    }
+                }
+            }
+        }
+    }
+}
+
 __global__ void CompactVertsKernel(int* tri, int nIdx, const float3* pos, int* mark,
                                    int* remap, float3* outPos, int* outCnt,
                                    int vtxCap) {
@@ -238,23 +276,18 @@ public:
         for (int a = 0; a < 256; ++a)
             for (int b = 0; b < 16; ++b) tri[a][b] = im::kTriTable[a][b];
         imgpu::UploadMCTables(edge, tri);
-        triCap_ = m_.dev.cardCap * 4;
-        const int vtxCap = m_.dev.vtxCap;
-        for (int s = 0; s < kOutSets; ++s) {
-            if (!alloc(reinterpret_cast<void**>(&dTri_[s]), static_cast<size_t>(triCap_) * 3 * sizeof(int), "dTri")) return;
-            if (!alloc(reinterpret_cast<void**>(&dPos_[s]), static_cast<size_t>(vtxCap) * sizeof(float3), "dPos")) return;
-        }
-        if (!alloc(reinterpret_cast<void**>(&dMark_), static_cast<size_t>(vtxCap) * sizeof(int), "dMark")) return;
-        if (!alloc(reinterpret_cast<void**>(&dRemap_), static_cast<size_t>(vtxCap) * sizeof(int), "dRemap")) return;
+        triCap_ = m_.dev.triCap;
+        // 仅分配一份 dTri_（同步消费，兼作活三角面槽位紧缩暂存；比 3 份省 288MB 显存）
+        if (!alloc(reinterpret_cast<void**>(&dTri_), static_cast<size_t>(triCap_) * 3 * sizeof(int), "dTri")) return;
         if (!alloc(reinterpret_cast<void**>(&dCnt_), 2 * sizeof(int), "dCnt")) return;
-        cudaError_t e = cudaMemset(dMark_, 0, static_cast<size_t>(vtxCap) * sizeof(int));
-        if (e != cudaSuccess) { failCuda("zero dMark", e); return; }
+        // Host 导出专用缓冲（dPos_/dMark_/dRemap_，10M 顶点占 200MB）按需在 extractHost 首次分配，
+        // GPU 直连模式零占用
     }
 
     ~GpuMeshWrapper() {
+        cudaFree(dTri_);
+        cudaFree(dPos_);
         for (int s = 0; s < kOutSets; ++s) {
-            cudaFree(dTri_[s]);
-            cudaFree(dPos_[s]);
             cudaFree(dSoup_[s]);
         }
         cudaFree(dMark_);
@@ -265,6 +298,40 @@ public:
 
     bool healthy() const { return ok_; }
     const std::string& lastError() const { return errMsg_; }
+
+    /// 261212 检查并紧缩 triSlotCursor：消除重复扫描同一体素时的槽位泄漏
+    bool maybeCompactTriSlots(bool force = false) {
+        if (!ok_) return false;
+        int curSlots = 0;
+        cudaError_t e = cudaMemcpy(&curSlots, m_.dev.triSlotCursor, sizeof(int), cudaMemcpyDeviceToHost);
+        if (e != cudaSuccess) return failCuda("readback triSlotCursor", e);
+        const int trigger = (triCap_ * 3) / 4;  // 75%（900 万）触发
+        if (!force && (curSlots < trigger || curSlots - lastCompactLive_ < 1000000)) {
+            return true;
+        }
+        e = cudaMemset(dCnt_, 0, sizeof(int));
+        if (e != cudaSuccess) return failCuda("memset compact cnt", e);
+        CompactTriSlotsKernel<<<256, 256>>>(m_.dev.he, m_.dev.bucketsMain, m_.dev.triScratch,
+                                            reinterpret_cast<int3*>(dTri_), dCnt_, triCap_);
+        e = cudaGetLastError();
+        if (e != cudaSuccess) return failCuda("CompactTriSlots", e);
+        int liveTris = 0;
+        e = cudaMemcpy(&liveTris, dCnt_, sizeof(int), cudaMemcpyDeviceToHost);
+        if (e != cudaSuccess) return failCuda("readback compact liveTris", e);
+        if (liveTris > triCap_) liveTris = triCap_;
+        if (liveTris > 0) {
+            e = cudaMemcpy(m_.dev.triScratch, dTri_,
+                           static_cast<size_t>(liveTris) * sizeof(int3),
+                           cudaMemcpyDeviceToDevice);
+            if (e != cudaSuccess) return failCuda("copy compacted tris", e);
+        }
+        e = cudaMemcpy(m_.dev.triSlotCursor, &liveTris, sizeof(int), cudaMemcpyHostToDevice);
+        if (e != cudaSuccess) return failCuda("reset triSlotCursor", e);
+        lastCompactLive_ = liveTris;
+        std::fprintf(stderr, "[LiveMesh][GPU] compactTriSlots: %d -> %d (reclaimed %d slots)\n",
+                     curSlots, liveTris, std::max(0, curSlots - liveTris));
+        return true;
+    }
 
     bool feedAndConstruct(const im::PointRecord* cards, int n) {
         if (!ok_) return false;
@@ -277,7 +344,12 @@ public:
             (void)cudaGetLastError();
             int rc = m_.InsertFramePoints(reinterpret_cast<const imgpu::PointRecord*>(cards), n);
             if (rc == 0) rc = m_.Construct();
-            if (rc == 0) return true;
+            if (rc == 0) {
+                if ((++constructCalls_ & 15) == 0) {
+                    if (!maybeCompactTriSlots(false)) return false;
+                }
+                return true;
+            }
             const cudaError_t ce = cudaGetLastError();
             if (ce == cudaErrorStreamCaptureUnsupported ||
                 ce == cudaErrorStreamCaptureInvalidated ||
@@ -298,7 +370,7 @@ public:
         cudaError_t e = cudaMemset(dCnt_, 0, 2 * sizeof(int));
         if (e != cudaSuccess) return failCuda("memset cnt", e);
         CollectLiveTrisKernel<<<256, 256>>>(m_.dev.he, m_.dev.bucketsMain, m_.dev.triScratch,
-                                            dTri_[S], dCnt_, triCap_);
+                                            dTri_, dCnt_, triCap_);
         e = cudaGetLastError();
         if (e != cudaSuccess) return failCuda("CollectLiveTris", e);
         int nt = 0;
@@ -322,7 +394,7 @@ public:
             if (e != cudaSuccess) { soupCap_[S] = 0; return failCuda("malloc soup", e); }
             soupCap_[S] = needFloat;
         }
-        ExpandRawSoupKernel<<<256, 256>>>(dTri_[S], reinterpret_cast<const float3*>(m_.dev.pos),
+        ExpandRawSoupKernel<<<256, 256>>>(dTri_, reinterpret_cast<const float3*>(m_.dev.pos),
                                           m_.dev.vtxCap, dSoup_[S], nt * 3);
         e = cudaGetLastError();
         if (e != cudaSuccess) return failCuda("ExpandRawSoup", e);
@@ -337,11 +409,18 @@ public:
 
     bool extractHost(LiveMeshUpdate& out) {
         if (!ok_) return false;
-        const int S = outSet_;
+        const int vtxCap = m_.dev.vtxCap;
+        if (!dPos_) {
+            if (!alloc(reinterpret_cast<void**>(&dPos_), static_cast<size_t>(vtxCap) * sizeof(float3), "dPos")) return false;
+            if (!alloc(reinterpret_cast<void**>(&dMark_), static_cast<size_t>(vtxCap) * sizeof(int), "dMark")) return false;
+            if (!alloc(reinterpret_cast<void**>(&dRemap_), static_cast<size_t>(vtxCap) * sizeof(int), "dRemap")) return false;
+            cudaError_t e0 = cudaMemset(dMark_, 0, static_cast<size_t>(vtxCap) * sizeof(int));
+            if (e0 != cudaSuccess) return failCuda("zero dMark", e0);
+        }
         cudaError_t e = cudaMemset(dCnt_, 0, 2 * sizeof(int));
         if (e != cudaSuccess) return failCuda("memset cnt", e);
         CollectLiveTrisKernel<<<256, 256>>>(m_.dev.he, m_.dev.bucketsMain, m_.dev.triScratch,
-                                            dTri_[S], dCnt_, triCap_);
+                                            dTri_, dCnt_, triCap_);
         e = cudaGetLastError();
         if (e != cudaSuccess) return failCuda("CollectLiveTris", e);
         int nt = 0;
@@ -359,10 +438,9 @@ public:
             out.nt = 0;
             return true;
         }
-        const int vtxCap = m_.dev.vtxCap;
-        CompactVertsKernel<<<256, 256>>>(dTri_[S], nt * 3, reinterpret_cast<const float3*>(m_.dev.pos),
-                                         dMark_, dRemap_, dPos_[S], dCnt_ + 1, vtxCap);
-        RemapTriKernel<<<256, 256>>>(dTri_[S], nt * 3, dRemap_);
+        CompactVertsKernel<<<256, 256>>>(dTri_, nt * 3, reinterpret_cast<const float3*>(m_.dev.pos),
+                                         dMark_, dRemap_, dPos_, dCnt_ + 1, vtxCap);
+        RemapTriKernel<<<256, 256>>>(dTri_, nt * 3, dRemap_);
         e = cudaGetLastError();
         if (e != cudaSuccess) return failCuda("Compact/Remap", e);
         int nv = 0;
@@ -379,10 +457,10 @@ public:
         }
         out.verts.resize(static_cast<size_t>(nv) * 3);
         out.tris.resize(static_cast<size_t>(nt) * 3);
-        e = cudaMemcpy(out.verts.data(), dPos_[S], static_cast<size_t>(nv) * 3 * sizeof(float),
+        e = cudaMemcpy(out.verts.data(), dPos_, static_cast<size_t>(nv) * 3 * sizeof(float),
                        cudaMemcpyDeviceToHost);
         if (e != cudaSuccess) return failCuda("D2H verts", e);
-        e = cudaMemcpy(out.tris.data(), dTri_[S], static_cast<size_t>(nt) * 3 * sizeof(int),
+        e = cudaMemcpy(out.tris.data(), dTri_, static_cast<size_t>(nt) * 3 * sizeof(int),
                        cudaMemcpyDeviceToHost);
         if (e != cudaSuccess) return failCuda("D2H tris", e);
         out.nv = nv;
@@ -419,9 +497,11 @@ private:
     float grid_ = 0.5f;
     imgpu::GpuMesh m_;
     int triCap_ = 0;
+    int constructCalls_ = 0;
+    int lastCompactLive_ = 0;
     static constexpr int kOutSets = 3;
-    int* dTri_[kOutSets] = {};
-    float3* dPos_[kOutSets] = {};
+    int* dTri_ = nullptr;
+    float3* dPos_ = nullptr;
     float* dSoup_[kOutSets] = {};
     size_t soupCap_[kOutSets] = {0, 0, 0};
     int outSet_ = 0;
@@ -753,6 +833,9 @@ LiveMeshSyncResult runLiveMeshSyncCheck(
                 framesCamXyz[i].data(), static_cast<int>(framesCamXyz[i].size() / 3),
                 R, T, gridMm, cards, bbValid, bb);
             if (nc > 0 && !gpu.feedAndConstruct(cards.data(), nc)) return r;
+            if (framesCamXyz.size() >= 10 && i == framesCamXyz.size() / 2) {
+                if (!gpu.maybeCompactTriSlots(true)) return r;
+            }
         }
         LiveMeshUpdate upd;
         if (!gpu.extractHost(upd)) return r;

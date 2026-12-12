@@ -27,7 +27,7 @@ public:
     /// 生效管号：只翻 T(0)/V(1)；C(2)/D(3) 不动。多线程可读（flip 为原子量）
     int tubeFor(int tubeIdx) const {
         return (tubeIdx == 0 || tubeIdx == 1)
-                   ? (tubeIdx ^ flip_.load(std::memory_order_relaxed))
+                   ? (tubeIdx ^ flip_.load(std::memory_order_acquire))
                    : tubeIdx;
     }
 
@@ -42,12 +42,31 @@ public:
         if (otherMatched <= 0) return false;  // 两张表都零：无信息
         if (++streak_ < streakToFlip_) return false;
         streak_ = 0;
-        flip_.fetch_xor(1, std::memory_order_relaxed);
+        flip_.fetch_xor(1, std::memory_order_release);
         ++flips_;
         return true;
     }
 
-    int flip() const { return flip_.load(std::memory_order_relaxed); }
+    /// 261212 比例判据版（分体 V5/ZG 路径用）：错表在交叉线交点处仍可残留 50~250 个杂点
+    ///（不严格归零），而正表为数千~上万点。另一张表 ≥ minOther 且 ≥ curMatched*ratio
+    /// 视作强反相证据，连续 streakToFlip_ 帧即翻转；当前表 ≥ minOther 且非强反相则清零连胜；
+    /// 两边都低（暗帧/无激光）保持现状。
+    bool noteRatio(int curMatched, int otherMatched, int minOther = 500, int ratio = 4) {
+        const long long thr = static_cast<long long>(curMatched) * static_cast<long long>(ratio);
+        if (otherMatched >= minOther && static_cast<long long>(otherMatched) >= thr) {
+            if (++streak_ < streakToFlip_) return false;
+            streak_ = 0;
+            flip_.fetch_xor(1, std::memory_order_release);
+            ++flips_;
+            return true;
+        }
+        if (curMatched >= minOther) {
+            streak_ = 0;
+        }
+        return false;
+    }
+
+    int flip() const { return flip_.load(std::memory_order_acquire); }
     int streak() const { return streak_; }
     int flips() const { return flips_; }
 

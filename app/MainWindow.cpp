@@ -167,6 +167,10 @@ void ArrowSlider::paintEvent(QPaintEvent *event)
     }
 }
 
+namespace {
+QString fmtCloudCount(qulonglong n);
+}
+
 MainWindow::MainWindow(AppContext* appCtx, QWidget *parent) : QMainWindow(parent), m_appCtx(appCtx)
 {
     setObjectName("mainWindow");
@@ -294,13 +298,13 @@ MainWindow::MainWindow(AppContext* appCtx, QWidget *parent) : QMainWindow(parent
                     }
                 }
                 if (m_meshItem001)
-                    m_meshItem001->setText(0, QStringLiteral("三角面 001 (%1)").arg(qulonglong(tris)));
+                    m_meshItem001->setText(0, QStringLiteral("三角面 001 (%1)").arg(fmtCloudCount(qulonglong(tris))));
                 // 261121 网格回显：后处理产物直接加载进 3D 视图（用户口径：点完
                 // 导出即见网格）；计数以视图实读为准（文件计数为其回退）
                 if (m_3dView && m_3dView->loadMesh(QString::fromStdString(stlPath))) {
                     const size_t lt = m_3dView->lastMeshTriangleCount();
                     if (m_meshItem001 && lt > 0)
-                        m_meshItem001->setText(0, QStringLiteral("三角面 001 (%1)").arg(qulonglong(lt)));
+                        m_meshItem001->setText(0, QStringLiteral("三角面 001 (%1)").arg(fmtCloudCount(qulonglong(lt))));
                 }
                 statusBar()->showMessage(
                     QStringLiteral("后处理完成——点云已三角化：%1 三角面（%2）")
@@ -402,6 +406,7 @@ MainWindow::MainWindow(AppContext* appCtx, QWidget *parent) : QMainWindow(parent
                     [this](Scanner::pipeline::LiveMeshHandle mh) {
                         if (!m_3dView) return;
                         if (!mh.showBackdropPoints) m_3dView->setLaserCloudVisible(false);
+                        const int liveNt = mh.nt;
                         if (mh.direct) {
                             m_3dView->updateLiveMeshDirect(
                                 mh.dVerts, mh.nv, mh.nt, mh.gen,
@@ -411,6 +416,14 @@ MainWindow::MainWindow(AppContext* appCtx, QWidget *parent) : QMainWindow(parent
                         } else if (mh.verts && mh.tris) {
                             m_3dView->updateLiveMeshHost(*mh.verts, *mh.tris,
                                                          mh.bboxValid, mh.bbox);
+                        }
+                        if (m_meshItem001 && liveNt >= 0) {
+                            static int sLastLiveTris = -1;
+                            if (liveNt != sLastLiveTris) {
+                                sLastLiveTris = liveNt;
+                                m_meshItem001->setText(
+                                    0, QStringLiteral("三角面 001 (%1)").arg(fmtCloudCount(qulonglong(liveNt))));
+                            }
                         }
                     });
             connect(feed, &SceneFeedAdapter::liveMeshCleared, this, [this] {
@@ -429,6 +442,10 @@ MainWindow::MainWindow(AppContext* appCtx, QWidget *parent) : QMainWindow(parent
                            std::shared_ptr<const std::vector<uint32_t>> tris) {
                         if (!m_3dView || !verts || !tris) return;
                         m_3dView->loadMeshFromMemory(*verts, *tris);
+                        if (m_meshItem001) {
+                            m_meshItem001->setText(
+                                0, QStringLiteral("三角面 001 (%1)").arg(fmtCloudCount(qulonglong(tris->size() / 3))));
+                        }
                     });
             connect(feed, &SceneFeedAdapter::laserCloudUpdated, this,
                     [this](const std::vector<cv::Point3f>& pts, const std::vector<cv::Vec3f>& nrm) {
@@ -700,9 +717,13 @@ MainWindow::MainWindow(AppContext* appCtx, QWidget *parent) : QMainWindow(parent
                             // 只刷标签不回调 setVoxelLadderIndex，无环路）
                             if (m_voxelSlider) {
                                 auto* dm113 = m_appCtx ? m_appCtx->deviceManager() : nullptr;
-                                if (dm113) m_voxelSlider->setValue(
-                                    static_cast<int>(p2) > 0 ? static_cast<int>(p2)
-                                                             : dm113->voxelLadderIndex());
+                                if (dm113) {
+                                    m_voxelSlider->setProperty("_syncing113", true);
+                                    m_voxelSlider->setValue(
+                                        static_cast<int>(p2) > 0 ? static_cast<int>(p2)
+                                                                 : dm113->voxelLadderIndex());
+                                    m_voxelSlider->setProperty("_syncing113", false);
+                                }
                             }
                         } else if (p1 == 114) {     // 景深直切
                             showBanner(p2 == 1 ? QStringLiteral("景深 ▸ 远")
@@ -2225,6 +2246,7 @@ void MainWindow::showVirtualKeypad(bool force) {
         m_vkeyPad->setWindowTitle(QStringLiteral("虚拟按键表盘"));
         m_vkeyPad->setObjectName("benchCardVkeyPad");
         m_vkeyPad->setModal(false);
+        m_vkeyPad->installEventFilter(this);   // 261212 支持鼠标拖动任意挪动位置
         m_vkeyPad->setStyleSheet(
             "QDialog { background-color: white; border: 1px solid #e0e0e0;"
             " border-radius: 8px; }");
@@ -2687,12 +2709,15 @@ void MainWindow::changeEvent(QEvent *event)
     }
 }
 
-// 261017 表盘跟随：贴主窗口左缘垂直居中（原贴屏幕左缘常驻——改挂主窗几何）
+// 261212 表盘跟随：改贴主窗口右缘垂直居中（避开左侧参数栏分辨率/亮度滑条与底部编辑工具栏；支持鼠标自由拖动）
 void MainWindow::repositionVkeyPad()
 {
     if (!m_vkeyPad) return;
+    if (m_vkeyPad->property("_userMoved").toBool()) return;
     const QRect g = geometry();
-    m_vkeyPad->move(g.left() + 12, g.top() + (g.height() - m_vkeyPad->height()) / 2);
+    const int x = std::max(g.left() + 12, g.right() - m_vkeyPad->width() - 16);
+    const int y = g.top() + std::max(80, (g.height() - m_vkeyPad->height()) / 2);
+    m_vkeyPad->move(x, y);
 }
 
 // ============================================================================
@@ -3514,7 +3539,7 @@ QWidget *MainWindow::createToolBar()
                             if (m_meshItem001)
                                 m_meshItem001->setText(
                                     0, QStringLiteral("三角面 001 (%1)")
-                                              .arg(m_3dView->lastMeshTriangleCount()));
+                                              .arg(fmtCloudCount(qulonglong(m_3dView->lastMeshTriangleCount()))));
                         } else {
                             statusBar()->showMessage(QStringLiteral("\xe5\xaf\xbc\xe5\x85\xa5\xe7\xbd\x91\xe6\xa0\xbc\xe5\xa4\xb1\xe8\xb4\xa5"));
                             QMessageBox::warning(this, "Import", "Failed to read mesh.");
@@ -3959,8 +3984,20 @@ QWidget *MainWindow::createParamSection()
                         ? QString::number(s0[static_cast<size_t>(i0 - 1)], 'f', 2) + "mm"
                         : QStringLiteral("--"));
             }
+            // 261212 点击滑条轨道/滚轮/方向键也会触发 valueChanged（不触发 sliderReleased），
+            // 用静态重入守卫区分「113 事件回显」与「用户操作」，避免点滑条却不落盘到 DeviceManager
+            auto applyVoxelFromUi = [this](int idx) {
+                auto* d = m_appCtx ? m_appCtx->deviceManager() : nullptr;
+                if (!d) return;
+                d->setVoxelLadderIndex(idx);
+                if (m_3dView) {
+                    const auto s = Scanner::device::VoxelDensityLadder().steps();
+                    if (idx >= 1 && idx <= static_cast<int>(s.size()))
+                        m_3dView->setLaserPointWorldSize(static_cast<float>(s[static_cast<size_t>(idx - 1)]));
+                }
+            };
             QObject::connect(voxSlider, &QSlider::valueChanged, this,
-                             [this, voxVal](int val) {
+                             [this, voxVal, voxSlider, applyVoxelFromUi](int val) {
                 const auto s = Scanner::device::VoxelDensityLadder().steps();
                 const QString txt =
                     val >= 1 && val <= static_cast<int>(s.size())
@@ -3969,18 +4006,15 @@ QWidget *MainWindow::createParamSection()
                 voxVal->setText(txt);
                 statusBar()->showMessage(
                     QStringLiteral("分辨率滑条→ %1（档 %2）").arg(txt).arg(val), 2000);
+                // 非拖动中且非 113 外部回显（点击轨道/滚轮/键盘）→ 立即下发后台
+                if (!voxSlider->isSliderDown() && !voxSlider->property("_syncing113").toBool()) {
+                    applyVoxelFromUi(val);
+                }
             });
             voxCtl->addWidget(voxVal);
             m_voxelSlider = voxSlider;              // 成员存（113 事件回显＋扫描锁）
-            QObject::connect(voxSlider, &QSlider::sliderReleased, this, [this]() {
-                auto* d = m_appCtx ? m_appCtx->deviceManager() : nullptr;
-                if (d && m_voxelSlider) {
-                    d->setVoxelLadderIndex(m_voxelSlider->value());
-                    // 261017 方块点：换档即时重设显示边长（不等下一次点云推送）
-                    if (m_3dView)
-                        m_3dView->setLaserPointWorldSize(
-                            static_cast<float>(d->voxelLadderValue()));
-                }
+            QObject::connect(voxSlider, &QSlider::sliderReleased, this, [this, applyVoxelFromUi]() {
+                if (m_voxelSlider) applyVoxelFromUi(m_voxelSlider->value());
             });
             voxRowLay->addLayout(voxCtl);
             slidersLayout->addWidget(voxRow);
@@ -4475,7 +4509,7 @@ bool MainWindow::eventFilter(QObject *obj, QEvent *event)
         return QMainWindow::eventFilter(obj, event);
     }
 
-    if (obj->objectName() == "floatingToolbar") {
+    if (obj->objectName() == "floatingToolbar" || obj->objectName() == "benchCardVkeyPad") {
         if (event->type() == QEvent::MouseButtonPress) {
             QMouseEvent *mouseEvent = static_cast<QMouseEvent*>(event);
             if (mouseEvent->button() == Qt::LeftButton) {
@@ -4514,6 +4548,9 @@ bool MainWindow::eventFilter(QObject *obj, QEvent *event)
                     QWidget *widget = qobject_cast<QWidget*>(obj);
                     if (widget) {
                         widget->window()->move(newPos);
+                        if (obj->objectName() == "benchCardVkeyPad") {
+                            obj->setProperty("_userMoved", true);
+                        }
                     }
                     
                     return true;
@@ -4555,6 +4592,24 @@ void MainWindow::startInfoTimer()
         //     if (dmVox && m_voxelSlider->value() != dmVox->voxelLadderIndex())
         //         m_voxelSlider->setValue(dmVox->voxelLadderIndex());
         // }
+        // 261212 开机一次性体素档同步：面板构造早于 DeviceManager::open() 读 device_params.txt，
+        // 导致滑条停在默认 0.50mm 而后台已载入持久化档（如 0.10mm）。open() 完成后仅同步一次，
+        // 不每秒轮询，因此不会与用户拖动/post() 产生竞态。
+        {
+            static bool sBootVoxelSynced = false;
+            if (!sBootVoxelSynced && m_voxelSlider && !m_voxelSlider->isSliderDown()) {
+                auto* dmVox = m_appCtx ? m_appCtx->deviceManager() : nullptr;
+                if (dmVox && dmVox->isCameraOpen()) {
+                    sBootVoxelSynced = true;
+                    const int bootIdx = dmVox->voxelLadderIndex();
+                    if (bootIdx >= 1 && m_voxelSlider->value() != bootIdx) {
+                        m_voxelSlider->setProperty("_syncing113", true);
+                        m_voxelSlider->setValue(bootIdx);
+                        m_voxelSlider->setProperty("_syncing113", false);
+                    }
+                }
+            }
+        }
         // 显示远近档差锚自愈同步（261004 首按反向二修）：面板构建时快照可能
         // 尚未刷新（成员初值 1≠持久化真档）→ 锚错首按方向反。每秒跟随 DM
         // 快照收敛——112 事件到来时锚必等于 DM 当前真档（跨事件无其他写者，
@@ -4593,6 +4648,7 @@ void MainWindow::startInfoTimer()
         }
         // 3D 快照重载仅非扫描期（扫描期激光由 laserCloudUpdated 直渲——
         // 此处再拉同份点＝双份顶点/内存；会话结束后（含导入云）才走此路）
+        if (m_finalBADlg) return;                  // 261212 全局优化期间不提前刷新 3D，等优化完再切
         if (curCount == 0 || curCount == lastCount) return;
         if (m_appCtx->isScanSessionActive()) {
             lastCount = curCount;                  // 会话期只跟计数不重载

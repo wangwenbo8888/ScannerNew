@@ -4233,21 +4233,26 @@ public:
                     if (devAlive->load(std::memory_order_acquire)) {
                         copied = interop_.copyDeviceToVbo(vbo_, vboBytes_, dv, needBytes);
                     } else {
-                        return;  // 会话已停，不再访问设备指针
+                        // 261212 会话已停（进入全局优化）：不再碰已释放的 CUDA 指针，
+                        // 但保留当前已有 OpenGL VBO 继续绘制，等优化完成后再一帧替换
+                        drawnGen_ = gen;
+                        copied = false;
                     }
                 } else {
                     copied = interop_.copyDeviceToVbo(vbo_, vboBytes_, dv, needBytes);
                 }
-                if (!copied) {
+                if (copied) {
+                    drawnNv_ = nv;
+                    drawnGen_ = gen;
+                } else if (drawnGen_ != gen) {
                     const char* detail = interop_.lastError();
                     triggerFail((detail && detail[0]) ? detail : "CUDA-GL copyDeviceToVbo failed");
                     return;
                 }
-                drawnNv_ = nv;
             } else {
                 drawnNv_ = 0;
+                drawnGen_ = gen;
             }
-            drawnGen_ = gen;
         }
 
         if (vbo_ != 0 && drawnNv_ > 0) {
