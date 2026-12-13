@@ -1493,6 +1493,10 @@ void MainWindow::syncEditDeletionsToWarehouse(const char* cause) {
                                     .arg(fmtCloudCount(static_cast<qulonglong>(unifiedCount))));
     if (m_infoPointCloudLabel)
         m_infoPointCloudLabel->setText(fmtCloudCount(static_cast<qulonglong>(unifiedCount)));
+    // 261213 删除/撤销同步刷新工程树「三角面 001」计数（m_3dView 已在 rebuildLiveEditIndices 更新剩余活面数）
+    if (m_meshItem001 && m_3dView)
+        m_meshItem001->setText(0, QStringLiteral("三角面 001 (%1)")
+                                    .arg(fmtCloudCount(static_cast<qulonglong>(m_3dView->lastMeshTriangleCount()))));
 }
 
 // 261128 客户端标定 UI 刷新：读数来自 AppContext 互斥快照（相机帧回调线程写）

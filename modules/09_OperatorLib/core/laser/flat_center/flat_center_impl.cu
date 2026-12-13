@@ -633,6 +633,16 @@ StegerResult FlatCenterExtractor::Impl::extractFlatSubmit(
 }
 
 void FlatCenterExtractor::Impl::finishFlat(StegerResult& result) {
+    if (!h_stats_) {
+        result.success = false;
+        result.totalPointCount = 0;
+        result.lineCount = 0;
+        result.mergedCount = 0;
+        result.d_centerPoints.reset();
+        result.d_line_ids.reset();
+        result.message = "flat_center: finishFlat called before buffers initialized";
+        return;
+    }
     result.success = true;   // 【修复】原尾段置位随拆分遗漏——成功路径两分叉通用
     // 【E5】出点容量截断口径：K1 槽位≥kOutCap 不写但计数照加——min(N,kOutCap)
     // 与写入侧一致（超出容量点静默弃——实测 N max≈34k，2×余量下不触发）

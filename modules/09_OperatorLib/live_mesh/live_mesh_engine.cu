@@ -55,6 +55,10 @@ static_assert(offsetof(im::PointRecord, t) == offsetof(imgpu::PointRecord, t), "
 constexpr int kMaxCellsPerFrame = 200000;
 constexpr uint64_t kEmptyKey = std::numeric_limits<uint64_t>::max();
 constexpr float kMaxVoxelWeight = 48.0f;  // 单格累计权重上限：既防换视角单帧打穿旧面，又允许持续重扫平滑修正
+// 261213 孤立角点导出门限：单颗孤立点在 2×2×2 窄带里均摊到 8 个角点仅 ~0.145/角；
+// 要求累计权重 >= 0.25（约 ≥2 颗邻点支撑或贴近角点）才导出卡片，避免 0.1/0.2mm 稀疏扫描时
+// 每颗孤立点凭空裹出 ~4 倍碎三角面，而 0.4/1.0mm 正常曲面和扫密后的 0.1mm 区域零损失。
+constexpr float kMinExportWeight = 0.25f;
 
 /// 261212 跨帧加权 TSDF 窄带（2×2×2 格点）累积器：
 ///   - 每个三维点写入其所在立方体的 8 个角点（表面两侧一正一负，激活上游 InterpSDKernel
@@ -149,7 +153,7 @@ public:
         out.reserve(touched_.size());
         for (uint32_t idx : touched_) {
             const Slot& s = slots_[idx];
-            if (s.weight <= 0.0f) continue;
+            if (s.weight < kMinExportWeight) continue;
             const float nl = std::sqrt(s.nx * s.nx + s.ny * s.ny + s.nz * s.nz);
             if (nl < 1e-6f) continue;
             const float invNl = 1.0f / nl;
@@ -256,7 +260,7 @@ public:
         if (size_ == 0) return;
         out.reserve(size_);
         for (const Slot& s : slots_) {
-            if (s.key == kEmptyKey || s.weight <= 0.0f) continue;
+            if (s.key == kEmptyKey || s.weight < kMinExportWeight) continue;
             const float nl = std::sqrt(s.nx * s.nx + s.ny * s.ny + s.nz * s.nz);
             if (nl < 1e-6f) continue;
             const float invNl = 1.0f / nl;
@@ -395,8 +399,13 @@ private:
 
 // ---- GPU 构网导出内核 ----------------------------------------------------
 
+// 261213 CollectLiveTrisKernel 增加几何合法性守门：任意 Marching Cubes 三角形均产自单个
+// grid×grid×grid 立方体，其三条边长理论上严格 <= 4.5*grid；凡越界、非有限或超长拉丝边直接拦截，
+// 杜绝任何跨空间超长细线落入渲染流（outCnt[0]=有效面数，outCnt[2]=拦截拉丝面数）
 __global__ void CollectLiveTrisKernel(const imgpu::HashEntry* he, int nBuckets,
-                                      const int3* tris, int* outTri, int* outCnt,
+                                      const int3* tris, const float3* pos,
+                                      int vtxCap, float maxEdgeSq,
+                                      int* outTri, int* outCnt,
                                       int triCap) {
     const int total = static_cast<int>(gridDim.x * blockDim.x);
     for (int b = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x); b < nBuckets;
@@ -407,10 +416,33 @@ __global__ void CollectLiveTrisKernel(const imgpu::HashEntry* he, int nBuckets,
             if (static_cast<int64_t>(e.key) < 1 || e.m2 == -2) continue;
             int f[6] = {e.m2, e.v[0], e.v[1], e.v[2], e.v[3], e.v[4]};
             for (int s = 0; s < 6; ++s) {
-                if (f[s] < 0) continue;
+                if (f[s] < 0 || f[s] >= triCap) continue;
+                const int3 t = tris[f[s]];
+                if (t.x < 0 || t.x >= vtxCap || t.y < 0 || t.y >= vtxCap ||
+                    t.z < 0 || t.z >= vtxCap) {
+                    atomicAdd(outCnt + 2, 1);
+                    continue;
+                }
+                const float3 p0 = pos[t.x];
+                const float3 p1 = pos[t.y];
+                const float3 p2 = pos[t.z];
+                if (!(isfinite(p0.x) && isfinite(p0.y) && isfinite(p0.z) &&
+                      isfinite(p1.x) && isfinite(p1.y) && isfinite(p1.z) &&
+                      isfinite(p2.x) && isfinite(p2.y) && isfinite(p2.z))) {
+                    atomicAdd(outCnt + 2, 1);
+                    continue;
+                }
+                const float dx01 = p0.x - p1.x, dy01 = p0.y - p1.y, dz01 = p0.z - p1.z;
+                const float dx12 = p1.x - p2.x, dy12 = p1.y - p2.y, dz12 = p1.z - p2.z;
+                const float dx20 = p2.x - p0.x, dy20 = p2.y - p0.y, dz20 = p2.z - p0.z;
+                if (dx01 * dx01 + dy01 * dy01 + dz01 * dz01 > maxEdgeSq ||
+                    dx12 * dx12 + dy12 * dy12 + dz12 * dz12 > maxEdgeSq ||
+                    dx20 * dx20 + dy20 * dy20 + dz20 * dz20 > maxEdgeSq) {
+                    atomicAdd(outCnt + 2, 1);
+                    continue;
+                }
                 const int slot = atomicAdd(outCnt, 1);
                 if (slot >= triCap) continue;
-                const int3 t = tris[f[s]];
                 outTri[3 * slot + 0] = t.x;
                 outTri[3 * slot + 1] = t.y;
                 outTri[3 * slot + 2] = t.z;
@@ -517,7 +549,7 @@ public:
         triCap_ = m_.dev.triCap;
         // 仅分配一份 dTri_（同步消费，兼作活三角面槽位紧缩暂存；比 3 份省 288MB 显存）
         if (!alloc(reinterpret_cast<void**>(&dTri_), static_cast<size_t>(triCap_) * 3 * sizeof(int), "dTri")) return;
-        if (!alloc(reinterpret_cast<void**>(&dCnt_), 2 * sizeof(int), "dCnt")) return;
+        if (!alloc(reinterpret_cast<void**>(&dCnt_), 3 * sizeof(int), "dCnt")) return;
         // Host 导出专用缓冲（dPos_/dMark_/dRemap_，10M 顶点占 200MB）按需在 extractHost 首次分配，
         // GPU 直连模式零占用
     }
@@ -528,8 +560,8 @@ public:
         for (int s = 0; s < kOutSets; ++s) {
             cudaFree(dSoup_[s]);
         }
-        for (float* p : retiredSoups_) {
-            cudaFree(p);
+        for (const RetiredSoup& r : retiredSoups_) {
+            cudaFree(r.ptr);
         }
         retiredSoups_.clear();
         cudaFree(dMark_);
@@ -620,18 +652,27 @@ public:
         return true;
     }
 
-    bool extractDirect(LiveMeshUpdate& out) {
+    bool extractDirect(LiveMeshUpdate& out, std::mutex* devMtx = nullptr) {
         if (!ok_) return false;
         const int S = outSet_;
-        cudaError_t e = cudaMemset(dCnt_, 0, 2 * sizeof(int));
+        cudaError_t e = cudaMemset(dCnt_, 0, 3 * sizeof(int));
         if (e != cudaSuccess) return failCuda("memset cnt", e);
+        const float maxEdge = 4.5f * grid_;
         CollectLiveTrisKernel<<<256, 256>>>(m_.dev.he, m_.dev.bucketsMain, m_.dev.triScratch,
+                                            reinterpret_cast<const float3*>(m_.dev.pos),
+                                            m_.dev.vtxCap, maxEdge * maxEdge,
                                             dTri_, dCnt_, triCap_);
         e = cudaGetLastError();
         if (e != cudaSuccess) return failCuda("CollectLiveTris", e);
-        int nt = 0;
-        e = cudaMemcpy(&nt, dCnt_, sizeof(int), cudaMemcpyDeviceToHost);
+        int cntHost[3] = {0, 0, 0};
+        e = cudaMemcpy(cntHost, dCnt_, 3 * sizeof(int), cudaMemcpyDeviceToHost);
         if (e != cudaSuccess) return failCuda("readback nt", e);
+        int nt = cntHost[0];
+        if (cntHost[2] > 0 && longEdgeLogCount_ < 5) {
+            ++longEdgeLogCount_;
+            std::fprintf(stderr, "[LiveMesh][GPU] CollectLiveTris guarded %d long/invalid tris (grid=%.3fmm)\n",
+                         cntHost[2], grid_);
+        }
         if (nt > triCap_) nt = triCap_;
         outSet_ = (outSet_ + 1) % kOutSets;
         out.direct = true;
@@ -642,20 +683,22 @@ public:
             out.nt = 0;
             return true;
         }
+        // 261213 持渲染侧同源显存锁保护 dSoup_[S] 写入与旧槽回收：与 OSGWidget::copyDeviceToVbo
+        // 严格互斥，彻底消除“128Hz 突发绕圈覆写 dSoup_[S] 撕裂出跨空间蜘蛛网长丝”与回收竞态
+        std::unique_lock<std::mutex> dlk;
+        if (devMtx) dlk = std::unique_lock<std::mutex>(*devMtx);
+
+        // 261213 安全回收超期旧顶点流（推进 >=16 代 ≈ >0.5s，且持锁互斥，彻底清零 4.4GB 僵尸显存）
+        reclaimRetiredSoups_(16);
         const size_t needFloat = static_cast<size_t>(nt) * 9;
         if (soupCap_[S] < needFloat) {
-            // 261212 根治 CUDA 显存 UAF（cudaErrorIllegalAddress 崩溃）：
-            // ① 原按精确 needFloat 分配导致每 33ms 都在 cudaFree(dSoup_[S])，一旦 UI 渲染线程
-            //   正在 copyDeviceToVbo(旧 dSoup_[S]) 即踩释放显存、毒化全进程 CUDA 上下文；
-            // ② 改 2× 几何扩容（起步 ≥256k 三角，整趟仅扩 3~4 次），旧指针移入 retiredSoups_
-            //   延迟到停机析构（devAlive=false 护栏已落锁）再统一 cudaFree，运行期零释放。
             if (dSoup_[S] != nullptr) {
-                retiredSoups_.push_back(dSoup_[S]);
+                retiredSoups_.push_back(RetiredSoup{dSoup_[S], gen_});
                 dSoup_[S] = nullptr;
                 soupCap_[S] = 0;
             }
             const size_t maxFloat = static_cast<size_t>(triCap_) * 9;
-            // 小规模（<=200 万三角）2× 几何扩容；大规模改 1.35× 步进，避免 3000 万档位下 4 槽翻倍撑爆 12GB 显存
+            // 小规模（<=200 万三角）2× 几何扩容；大规模改 1.35× 步进，控制显存尖峰
             size_t allocFloat = (needFloat > 2000000ull * 9)
                 ? (needFloat + needFloat / 3 + 262144ull * 9)
                 : std::max<size_t>(needFloat * 2, 262144ull * 9);
@@ -663,7 +706,9 @@ public:
             if (allocFloat < needFloat) allocFloat = needFloat;
             e = cudaMalloc(&dSoup_[S], allocFloat * sizeof(float));
             if (e != cudaSuccess) {
-                // 显存紧张时退回精确大小尝试一次
+                // 显存紧张时提前回收超 4 代（>130ms）的旧槽并退回精确大小重试
+                (void)cudaGetLastError();
+                reclaimRetiredSoups_(4);
                 allocFloat = needFloat;
                 e = cudaMalloc(&dSoup_[S], allocFloat * sizeof(float));
             }
@@ -674,7 +719,7 @@ public:
                                           m_.dev.vtxCap, dSoup_[S], nt * 3);
         e = cudaGetLastError();
         if (e != cudaSuccess) return failCuda("ExpandRawSoup", e);
-        // 确保写顶点流在渲染线程拷贝前已完成（仅同步默认流，禁用全局 cudaDeviceSynchronize 避免冲撞五链图捕获）
+        // 确保写顶点流在释放锁、渲染线程拷贝前已完成（仅同步默认流，禁用全局 cudaDeviceSynchronize）
         e = cudaStreamSynchronize(0);
         if (e != cudaSuccess) return failCuda("sync soup", e);
         out.dVerts = dSoup_[S];
@@ -693,9 +738,12 @@ public:
             cudaError_t e0 = cudaMemset(dMark_, 0, static_cast<size_t>(vtxCap) * sizeof(int));
             if (e0 != cudaSuccess) return failCuda("zero dMark", e0);
         }
-        cudaError_t e = cudaMemset(dCnt_, 0, 2 * sizeof(int));
+        cudaError_t e = cudaMemset(dCnt_, 0, 3 * sizeof(int));
         if (e != cudaSuccess) return failCuda("memset cnt", e);
+        const float maxEdge = 4.5f * grid_;
         CollectLiveTrisKernel<<<256, 256>>>(m_.dev.he, m_.dev.bucketsMain, m_.dev.triScratch,
+                                            reinterpret_cast<const float3*>(m_.dev.pos),
+                                            m_.dev.vtxCap, maxEdge * maxEdge,
                                             dTri_, dCnt_, triCap_);
         e = cudaGetLastError();
         if (e != cudaSuccess) return failCuda("CollectLiveTris", e);
@@ -770,19 +818,39 @@ private:
         return false;
     }
 
+    struct RetiredSoup {
+        float* ptr = nullptr;
+        long long retireGen = 0;
+    };
+
+    void reclaimRetiredSoups_(long long minAgeGens) {
+        if (retiredSoups_.empty()) return;
+        std::vector<RetiredSoup> keep;
+        keep.reserve(retiredSoups_.size());
+        for (const RetiredSoup& r : retiredSoups_) {
+            if (gen_ - r.retireGen >= minAgeGens) {
+                cudaFree(r.ptr);
+            } else {
+                keep.push_back(r);
+            }
+        }
+        retiredSoups_.swap(keep);
+    }
+
     float grid_ = 0.5f;
     imgpu::GpuMesh m_;
     int triCap_ = 0;
     int constructCalls_ = 0;
     int lastCompactLive_ = 0;
-    static constexpr int kOutSets = 4;
+    static constexpr int kOutSets = 3;  // 3 槽 × 33ms ≈ 100ms 轮换安全窗（较 4 槽省 25% 直连显存）
     int* dTri_ = nullptr;
     float3* dPos_ = nullptr;
     float* dSoup_[kOutSets] = {};
-    size_t soupCap_[kOutSets] = {0, 0, 0, 0};
-    std::vector<float*> retiredSoups_;
+    size_t soupCap_[kOutSets] = {0, 0, 0};
+    std::vector<RetiredSoup> retiredSoups_;
     int outSet_ = 0;
     long long gen_ = 0;
+    int longEdgeLogCount_ = 0;
     int* dMark_ = nullptr;
     int* dRemap_ = nullptr;
     int* dCnt_ = nullptr;
@@ -825,6 +893,8 @@ struct LiveMeshSession::Impl {
     Clock::time_point lmWinStart = Clock::now();
     mutable std::mutex errMtx;
     std::string lastGpuErr;
+    // 261213 与渲染侧 copyDeviceToVbo 共用的显存互斥锁（setDeviceMutex 注入）
+    std::shared_ptr<std::mutex> devMtx;
     // 261212 续采删除定案同步通道（qMtx 保护请求位，eraseCv 通知调用方完成）
     std::condition_variable eraseCv;
     bool erasePending = false;
@@ -869,20 +939,91 @@ struct LiveMeshSession::Impl {
         double bbox[6] = {0, 0, 0, 0, 0, 0};
         long long cpuGen = 0;
         auto lastPublish = Clock::now() - std::chrono::milliseconds(100);
-        constexpr auto kPublishInterval = std::chrono::milliseconds(33);  // ≥30Hz 定时刷新，避免连续喂帧时 !hasMore 永假饿死画面
+        constexpr auto kPublishInterval = std::chrono::milliseconds(33);  // 严格 <=30Hz 节流，杜绝空队列时 128Hz 狂刷撕裂轮换槽
+        bool pendingPublish = false;
+
+        auto publishCurrent = [&]() {
+            std::mutex* dMtxPtr = nullptr;
+            {
+                std::lock_guard<std::mutex> lk(qMtx);
+                dMtxPtr = devMtx.get();
+            }
+            if (useGpu && gpu) {
+                auto upd = std::make_shared<LiveMeshUpdate>();
+                const bool wantDirect = directActive.load();
+                const bool ok = wantDirect ? gpu->extractDirect(*upd, dMtxPtr)
+                                           : gpu->extractHost(*upd);
+                if (!ok && !gpu->healthy()) {
+                    setGpuErr(gpu->lastError());
+                    gpu.reset();
+                    useGpu = false;
+                    gpuActive.store(false);
+                    directActive.store(false);
+                    cpu = std::make_unique<ZGAPI_InstantMesh>();
+                    cpu->Initialize(params.gridMm);
+                    cpu->SetTriangleMemoryGPU(nullptr, nullptr, 4000000 * 12, nullptr, 4000000 * 12);
+                } else if (ok) {
+                    upd->bboxValid = bboxValid;
+                    for (int k = 0; k < 6; ++k) upd->bbox[k] = bbox[k];
+                    lastTris.store(upd->nt, std::memory_order_relaxed);
+                    lastPublish = Clock::now();
+                    pendingPublish = false;
+                    if (cb) cb(std::move(upd));
+                }
+            } else if (!useGpu && cpu) {
+                const int nt = cpu->GetRealTriangleNum();
+                const int nv = cpu->GetVertexPointNum();
+                auto upd = std::make_shared<LiveMeshUpdate>();
+                upd->direct = false;
+                upd->gen = ++cpuGen;
+                upd->bboxValid = bboxValid;
+                for (int k = 0; k < 6; ++k) upd->bbox[k] = bbox[k];
+                if (nt > 0 && nv > 0) {
+                    cpuIdx.assign(static_cast<size_t>(nt) * 3, 0);
+                    cpuVtx.assign(static_cast<size_t>(nv) * 3, 0.0f);
+                    int nvOut = 0;
+                    const int ntOut = cpu->GetTrianglesCPU(cpuIdx.data(), cpuVtx.data(), nvOut);
+                    if (ntOut > 0 && nvOut > 0) {
+                        upd->nv = nvOut;
+                        upd->nt = ntOut;
+                        upd->verts.assign(cpuVtx.begin(),
+                                          cpuVtx.begin() + static_cast<size_t>(nvOut) * 3);
+                        upd->tris.resize(static_cast<size_t>(ntOut) * 3);
+                        for (size_t i = 0; i < upd->tris.size(); ++i)
+                            upd->tris[i] = static_cast<uint32_t>(cpuIdx[i]);
+                    }
+                }
+                lastTris.store(upd->nt, std::memory_order_relaxed);
+                lastPublish = Clock::now();
+                pendingPublish = false;
+                if (cb) cb(std::move(upd));
+            }
+        };
 
         while (true) {
             FramePacket pkt;
-            bool hasMore = false;
             size_t qDepthAfterPop = 0;
             bool doErase = false;
+            bool doFlushPublish = false;
             const float* eXyz = nullptr;
             size_t eNPts = 0;
             float eTol = 0.5f;
             {
                 std::unique_lock<std::mutex> lk(qMtx);
-                qCv.wait(lk, [&] { return stopReq.load() || erasePending || !queue.empty(); });
-                if (erasePending) {
+                if (pendingPublish && queue.empty() && !erasePending && !stopReq.load()) {
+                    const auto due = lastPublish + kPublishInterval;
+                    qCv.wait_until(lk, due, [&] {
+                        return stopReq.load() || erasePending || !queue.empty();
+                    });
+                    if (!erasePending && queue.empty() && !stopReq.load()) {
+                        doFlushPublish = true;
+                    }
+                } else {
+                    qCv.wait(lk, [&] { return stopReq.load() || erasePending || !queue.empty(); });
+                }
+                if (doFlushPublish) {
+                    // 无新帧到达且已满 33ms 节流窗 → 补发最后一遍干净画面
+                } else if (erasePending) {
                     doErase = true;
                     eXyz = eraseXyz;
                     eNPts = eraseNPts;
@@ -893,8 +1034,12 @@ struct LiveMeshSession::Impl {
                     pkt = std::move(queue.front());
                     queue.pop_front();
                     qDepthAfterPop = queue.size();
-                    hasMore = (qDepthAfterPop > 0);
                 }
+            }
+
+            if (doFlushPublish) {
+                publishCurrent();
+                continue;
             }
 
             if (doErase) {
@@ -943,17 +1088,7 @@ struct LiveMeshSession::Impl {
                         feedBatches([&](const im::PointRecord* c, int n) {
                             return gpu->feedAndConstruct(c, n);
                         });
-                        auto upd = std::make_shared<LiveMeshUpdate>();
-                        const bool wantDirect = directActive.load();
-                        const bool ok = wantDirect ? gpu->extractDirect(*upd)
-                                                   : gpu->extractHost(*upd);
-                        if (ok) {
-                            upd->bboxValid = bboxValid;
-                            for (int k = 0; k < 6; ++k) upd->bbox[k] = bbox[k];
-                            lastTris.store(upd->nt, std::memory_order_relaxed);
-                            lastPublish = Clock::now();
-                            if (cb) cb(std::move(upd));
-                        }
+                        publishCurrent();
                     }
                 } else if (cpu) {
                     cpu = std::make_unique<ZGAPI_InstantMesh>();
@@ -964,30 +1099,7 @@ struct LiveMeshSession::Impl {
                         cpu->ConstructAndUpdateTriangles();
                         return true;
                     });
-                    auto upd = std::make_shared<LiveMeshUpdate>();
-                    upd->direct = false;
-                    upd->gen = ++cpuGen;
-                    upd->bboxValid = bboxValid;
-                    for (int k = 0; k < 6; ++k) upd->bbox[k] = bbox[k];
-                    const int nt = cpu->GetRealTriangleNum();
-                    const int nv = cpu->GetVertexPointNum();
-                    if (nt > 0 && nv > 0) {
-                        cpuIdx.resize(static_cast<size_t>(nt) * 3);
-                        cpuVtx.resize(static_cast<size_t>(nv) * 3);
-                        int nvOut = 0;
-                        const int ntOut = cpu->GetTrianglesCPU(cpuIdx.data(), cpuVtx.data(), nvOut);
-                        if (ntOut > 0 && nvOut > 0) {
-                            upd->nv = nvOut;
-                            upd->nt = ntOut;
-                            upd->verts.assign(cpuVtx.begin(), cpuVtx.begin() + static_cast<size_t>(nvOut) * 3);
-                            upd->tris.resize(static_cast<size_t>(ntOut) * 3);
-                            for (size_t i = 0; i < upd->tris.size(); ++i)
-                                upd->tris[i] = static_cast<uint32_t>(cpuIdx[i]);
-                        }
-                    }
-                    lastTris.store(upd->nt, std::memory_order_relaxed);
-                    lastPublish = Clock::now();
-                    if (cb) cb(std::move(upd));
+                    publishCurrent();
                 }
 
                 {
@@ -1008,8 +1120,9 @@ struct LiveMeshSession::Impl {
             lmQDepthSum += static_cast<long long>(qDepthAfterPop);
             if (nc <= 0) continue;
             framesFed.fetch_add(1, std::memory_order_relaxed);
+            pendingPublish = true;
             const auto now = Clock::now();
-            const bool shouldPublish = (!hasMore) || (now - lastPublish >= kPublishInterval);
+            const bool shouldPublish = (now - lastPublish >= kPublishInterval);
 
             if (useGpu && gpu) {
                 if (!gpu->feedAndConstruct(cards.data(), nc)) {
@@ -1023,57 +1136,14 @@ struct LiveMeshSession::Impl {
                     cpu->Initialize(params.gridMm);
                     cpu->SetTriangleMemoryGPU(nullptr, nullptr, 4000000 * 12, nullptr, 4000000 * 12);
                 } else if (shouldPublish) {
-                    auto upd = std::make_shared<LiveMeshUpdate>();
-                    const bool wantDirect = directActive.load();
-                    const bool ok = wantDirect ? gpu->extractDirect(*upd)
-                                               : gpu->extractHost(*upd);
-                    if (!ok && !gpu->healthy()) {
-                        setGpuErr(gpu->lastError());
-                        gpu.reset();
-                        useGpu = false;
-                        gpuActive.store(false);
-                        directActive.store(false);
-                        cpu = std::make_unique<ZGAPI_InstantMesh>();
-                        cpu->Initialize(params.gridMm);
-                        cpu->SetTriangleMemoryGPU(nullptr, nullptr, 4000000 * 12, nullptr, 4000000 * 12);
-                    } else if (ok) {
-                        upd->bboxValid = bboxValid;
-                        for (int k = 0; k < 6; ++k) upd->bbox[k] = bbox[k];
-                        lastTris.store(upd->nt, std::memory_order_relaxed);
-                        lastPublish = Clock::now();
-                        if (cb) cb(std::move(upd));
-                    }
+                    publishCurrent();
                 }
             }
             if (!useGpu && cpu) {
                 cpu->InsertFramePoints(cards.data(), nc);
                 cpu->ConstructAndUpdateTriangles();
                 if (shouldPublish) {
-                    const int nt = cpu->GetRealTriangleNum();
-                    const int nv = cpu->GetVertexPointNum();
-                    auto upd = std::make_shared<LiveMeshUpdate>();
-                    upd->direct = false;
-                    upd->gen = ++cpuGen;
-                    upd->bboxValid = bboxValid;
-                    for (int k = 0; k < 6; ++k) upd->bbox[k] = bbox[k];
-                    if (nt > 0 && nv > 0) {
-                        cpuIdx.assign(static_cast<size_t>(nt) * 3, 0);
-                        cpuVtx.assign(static_cast<size_t>(nv) * 3, 0.0f);
-                        int nvOut = 0;
-                        const int ntOut = cpu->GetTrianglesCPU(cpuIdx.data(), cpuVtx.data(), nvOut);
-                        if (ntOut > 0 && nvOut > 0) {
-                            upd->nv = nvOut;
-                            upd->nt = ntOut;
-                            upd->verts.assign(cpuVtx.begin(),
-                                              cpuVtx.begin() + static_cast<size_t>(nvOut) * 3);
-                            upd->tris.resize(static_cast<size_t>(ntOut) * 3);
-                            for (size_t i = 0; i < upd->tris.size(); ++i)
-                                upd->tris[i] = static_cast<uint32_t>(cpuIdx[i]);
-                        }
-                    }
-                    lastTris.store(upd->nt, std::memory_order_relaxed);
-                    lastPublish = Clock::now();
-                    if (cb) cb(std::move(upd));
+                    publishCurrent();
                 }
             }
             // 261212 构网线程耗时画像（每 ~2s 一行 [FC-LM]，与五链 [FC-STAGE] 互为佐证）
@@ -1154,6 +1224,11 @@ size_t LiveMeshSession::eraseRegions(const float* worldXyz, size_t nPts, float t
 
 void LiveMeshSession::requestHostFallback() {
     impl_->directActive.store(false);
+}
+
+void LiveMeshSession::setDeviceMutex(std::shared_ptr<std::mutex> mtx) {
+    std::lock_guard<std::mutex> lk(impl_->qMtx);
+    impl_->devMtx = std::move(mtx);
 }
 
 void LiveMeshSession::pushFrame(int frameIdx, const float* xyzCam, int nPts,

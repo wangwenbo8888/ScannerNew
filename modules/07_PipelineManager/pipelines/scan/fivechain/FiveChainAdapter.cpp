@@ -495,11 +495,13 @@ int FcHarnessCompat::submitLaserFront(LaserOps& L, scr::CycleProductsCompat& p,
         } else if (!useSteger && L.flatL_ && L.flatR_) {
             // flat 路径（细线＝列模式 deferred；D 精细＝flatRow 行模式质心——
             // 261107 终版双实例选路：零切换零 SetParams）
-            auto& flL = fineTube && L.flatRowL_ ? L.flatRowL_ : L.flatL_;
-            auto& flR = fineTube && L.flatRowR_ ? L.flatRowR_ : L.flatR_;
+            const bool useFlatRow = (fineTube && L.flatRowL_ && L.flatRowR_);
+            auto& flL = useFlatRow ? L.flatRowL_ : L.flatL_;
+            auto& flR = useFlatRow ? L.flatRowR_ : L.flatR_;
             p.stegerL = flL->ExecuteDeferred(gL, *p.sepL.d_laserMask, ls);
             p.stegerR = flR->ExecuteDeferred(gR, *p.sepR.d_laserMask, ls);
             deferred = true;
+            L.lastDeferredKind_ = useFlatRow ? 3 : 0;
             if (!p.stegerL.success || !p.stegerR.success) {
                 fail("steger_fast", p, p.stegerL.message + " | " + p.stegerR.message);
                 return 0;
@@ -658,6 +660,9 @@ void FcHarnessCompat::finishLaserFront(LaserOps& L, scr::CycleProductsCompat& p,
         } else if (L.lastDeferredKind_ == 2 && L.zgFineL_ && L.zgFineR_) {
             L.zgFineL_->FinishDeferred(p.stegerL);
             L.zgFineR_->FinishDeferred(p.stegerR);
+        } else if (L.lastDeferredKind_ == 3 && L.flatRowL_ && L.flatRowR_) {
+            L.flatRowL_->FinishDeferred(p.stegerL);
+            L.flatRowR_->FinishDeferred(p.stegerR);
         } else if (L.flatL_ && L.flatR_) {
             L.flatL_->FinishDeferred(p.stegerL);
             L.flatR_->FinishDeferred(p.stegerR);
@@ -3760,6 +3765,7 @@ Scanner::Result FiveChainAdapter::startRealtime(
                         }
                         feed->pushLiveMesh(std::move(h));
                     });
+                liveMeshSession_->setDeviceMutex(devLock);
                 liveMeshSession_->start();
                 executor_->setLiveMeshSink(
                     [this](int frameIdx, const float* xyzCam, int nPts,
@@ -4130,7 +4136,17 @@ void FiveChainAdapter::collectorLoop() {
                 rsNext = nowS + std::chrono::seconds(1);
             }
         }
-        if (!firstRegPushed_ && regOkNow && fuse_
+        // 261213 暂停排水超时兜底：若 pauseRealtime 超时先返回，收割线程追上最后在飞帧时立刻补全量同步仓库
+        const bool pauseDrainDone =
+            pauseFullPushPending_.load(std::memory_order_acquire)
+            && bridge_ && bridge_->paused.load(std::memory_order_acquire)
+            && (static_cast<uint64_t>(idx) + 1 >= bridge_->taken.load(std::memory_order_acquire));
+        if (pauseDrainDone && pauseFullPushPending_.exchange(false, std::memory_order_acq_rel)) {
+            JMW_LOG_INFO("07-FiveChain",
+                "[FiveChainAdapter] 暂停尾帧收割完毕，自动补发全量点云同步仓库（融合云 {} 点）",
+                fuse_ ? fuse_->GetFusedPointCount() : 0);
+            renderPushIfDue(/*forceFull=*/true);
+        } else if (!firstRegPushed_ && regOkNow && fuse_
                               && fuse_->GetFusedPointCount() > 0) {
             firstRegPushed_ = true;
             JMW_LOG_INFO("07-FiveChain",
@@ -4576,9 +4592,19 @@ void FiveChainAdapter::pauseRealtime() {
     // 就绪态编辑看到的是完整点云。超时则不补——续采后的首个结果照常推增量。
     //（「续采后只认地图配准」的标记在 resumeRealtime 才置——此处置会让暂停瞬间还在处理
     // 的最后几帧被强制改走地图配准，地图配准不成的帧会白丢）
-    const bool drained = waitDrained(1500);
+    // 261213 排水上限由 1.5s 放宽到 5s（0.1mm 精细重载/rehash 尾帧常需 2~3s；正常仍 20~50ms 即返）；
+    // 若仍超时则挂 pauseFullPushPending_ 让 collectorLoop 收割完最后在飞帧时自动补发全量同步仓库，
+    // 彻底杜绝纯三角面模式下仓库停在首帧 4535 点（删完只剩 1905、与 813 万面片脱节）
+    pauseFullPushPending_.store(false, std::memory_order_release);
+    const bool drained = waitDrained(5000);
     if (drained) {
         renderPushIfDue(true);
+    } else {
+        pauseFullPushPending_.store(true, std::memory_order_release);
+        // 双检：若挂标瞬间 collector 恰已收割完，则本线程顺手收口防漏触发
+        if (waitDrained(200) && pauseFullPushPending_.exchange(false, std::memory_order_acq_rel)) {
+            renderPushIfDue(true);
+        }
     }
     // 261212 P11 选 B：暂停时保持当前实时三角面显示（绝不突然蹦出隐藏的 243 万原始点云）；
     // 仅当用户主动点击进入圈选/编辑工具时才由 OSGWidget::enterLassoMode 切出点云。
@@ -4596,6 +4622,7 @@ Scanner::Result FiveChainAdapter::resumeRealtime() {
     if (!rtActive_.load() || !bridge_)
         return Scanner::Result::fail("五链实时链已停止（会话已关闭）——续扫请关闭会话后新开会话");
     const bool wasPaused = bridge_->paused.load(std::memory_order_acquire);
+    pauseFullPushPending_.store(false, std::memory_order_release);
     // 续采＝此前的删除定案（静默态、恢复出帧之前）：已删点从融合算子里真正移除——不动
     // 扫描仪重扫，已删区域的点才能重新出来。失败（链未排空/下载失败）则保留待定案，
     // 下次续采再定案；期间已删点仍按显示侧过滤与仓库记忆拦着

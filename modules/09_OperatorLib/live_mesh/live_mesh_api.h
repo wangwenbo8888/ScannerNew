@@ -13,6 +13,7 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -106,6 +107,9 @@ public:
     void stop();
     /// 通知构网线程退回 Host 拷贝模式（当 GL 直连登记/拷贝失败时由渲染侧调用）
     void requestHostFallback();
+    /// 261213 注入与渲染侧 copyDeviceToVbo 共用的显存互斥锁，彻底杜绝直连顶点流轮换写与
+    /// GL 拷贝并发撕裂（此前 128Hz 突发发布绕圈覆写同一 dSoup_ 槽，导致跨空间蜘蛛网长丝）
+    void setDeviceMutex(std::shared_ptr<std::mutex> mtx);
 
     /// 非阻塞抄送一帧相机系点云（OpenCV 相机系交错 xyz）＋相机→世界位姿（R 3×3 行主，T 3）
     void pushFrame(int frameIdx, const float* xyzCam, int nPts,

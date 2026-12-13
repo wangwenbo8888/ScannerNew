@@ -2421,9 +2421,11 @@ void FiveChainExecutor::chain2Loop() {
                     return splitCpu_->Execute(fr);
                 };
                 if (j->tvFlipUsed != tvPhase_.flip()) {
-                    // 刚翻相前的在飞帧：若已带另一张表的 altFront 直接切用，否则跳过投票防双翻
+                    // 刚翻相前的在飞帧：若已带另一张表的 altFront 直接切用，否则为旧错相位→直接拦截不入融合
                     if (j->altFront && j->altFront->success) {
                         cr = runBackend(*j->altFront, j->tubeIdx ^ 1);
+                    } else {
+                        cr.matchedCount = 0;
                     }
                 } else {
                     const int minIn = std::min(j->front.leftCount, j->front.rightCount);
@@ -2450,6 +2452,8 @@ void FiveChainExecutor::chain2Loop() {
                             tvProbeReq_.store(false, std::memory_order_release);
                         }
                     } else if (suspect) {
+                        // 261213 匹配率塌陷首帧（疑似滑相首帧）：立刻置探查并拦截这批极少错配点不入融合
+                        cr.matchedCount = 0;
                         tvProbeReq_.store(true, std::memory_order_release);
                     } else if (cr.matchedCount >= 500) {
                         tvPhase_.noteRatio(cr.matchedCount, 0, 500, 4);

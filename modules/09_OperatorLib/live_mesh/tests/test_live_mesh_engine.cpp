@@ -705,3 +705,51 @@ TEST(LiveMeshEngineTest, EraseRegionsRemovesDeletedHalfAndAllowsRescan) {
 
     sess.stop();
 }
+
+// 261213 0.1mm 稀疏孤立点不虚高 4 倍碎面验证：
+// 稀疏点（间距 0.35mm > 0.1mm 格长）不得凭空裹出 4× 三角面；扫密后正常连成满面。
+TEST(LiveMeshEngineTest, SparseSubVoxelPointsDoNotInflate4xTriangles) {
+    const float grid = 0.1f;
+    const double R[9] = {1, 0, 0, 0, 1, 0, 0, 0, 1};
+    const double T[3] = {0, 0, 0};
+
+    // 1) 稀疏点阵：30x30 = 900 点，间距 0.35mm（> 3× 格长）
+    std::vector<float> sparse;
+    for (int iy = 0; iy < 30; ++iy)
+        for (int ix = 0; ix < 30; ++ix) {
+            sparse.push_back(ix * 0.35f + 0.05f);
+            sparse.push_back(iy * 0.35f + 0.05f);
+            sparse.push_back(300.05f);
+        }
+    {
+        LiveMeshGpuBuilder b(grid);
+        ASSERT_TRUE(b.healthy());
+        ASSERT_TRUE(b.feedFrame(sparse.data(), static_cast<int>(sparse.size() / 3), R, T));
+        std::vector<float> v; std::vector<uint32_t> t;
+        (void)b.finish(v, t);
+        const size_t nPts = sparse.size() / 3;
+        const size_t nt = t.size() / 3;
+        fprintf(stderr, "[Sparse0.1mm] 稀疏 %zu 点 -> 三角面=%zu (倍率=%.2fx)\n",
+                nPts, nt, static_cast<double>(nt) / static_cast<double>(nPts));
+        EXPECT_LE(nt, nPts) << "0.1mm 稀疏孤立点不应再裹出数倍碎三角面";
+    }
+
+    // 2) 同一区域扫密（间距 0.05mm，0.1mm 格内有足够邻点支撑）：应正常成满面（~2× 格面积）
+    std::vector<float> dense;
+    for (int iy = 0; iy <= 60; ++iy)
+        for (int ix = 0; ix <= 60; ++ix) {
+            dense.push_back(ix * 0.05f);
+            dense.push_back(iy * 0.05f);
+            dense.push_back(300.05f);
+        }
+    {
+        LiveMeshGpuBuilder b(grid);
+        ASSERT_TRUE(b.healthy());
+        ASSERT_TRUE(b.feedFrame(dense.data(), static_cast<int>(dense.size() / 3), R, T));
+        std::vector<float> v; std::vector<uint32_t> t;
+        ASSERT_TRUE(b.finish(v, t));
+        const size_t nt = t.size() / 3;
+        fprintf(stderr, "[Dense0.1mm] 3x3mm 扫密(期望 ~1800~1922 面) -> 三角面=%zu\n", nt);
+        EXPECT_GE(nt, 1700u) << "0.1mm 真正扫密后应正常连成满面";
+    }
+}

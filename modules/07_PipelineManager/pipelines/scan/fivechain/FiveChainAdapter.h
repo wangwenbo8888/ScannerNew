@@ -273,6 +273,7 @@ private:
     // 261206 会话内续采
     std::atomic<bool> collectorIdle_{true};         // 收割线程阻塞在 collect（暂停排水判据）
     std::atomic<uint64_t> collectorProcessed_{0};   // 收割线程已收割帧数（与桥 taken 相等＝链内已排空）
+    std::atomic<bool> pauseFullPushPending_{false}; // 261213 暂停排水超时兜底：收割完最后在飞帧立刻补全量同步仓库
     mutable std::mutex liveDeletedMtx_;             // liveDeleted_ 读写互斥（UI 线程写/收割线程读）
     std::shared_ptr<const fc::FcDeletedPositions> liveDeleted_;   // 已删位置索引（空＝不过滤）
     std::vector<cv::Point3f> liveDeletedPositions_;                // 同上——待定案的已删位置（定案时入删除账）

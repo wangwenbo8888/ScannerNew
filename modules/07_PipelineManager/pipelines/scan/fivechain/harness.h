@@ -471,7 +471,7 @@ public:
         std::unique_ptr<calib::UndistortPointsCuda> undistGR_;
         std::unique_ptr<calib::EpipolarInterpDualCuda> interpL_;
         std::unique_ptr<calib::EpipolarInterpDualCuda> interpR_;
-        // 261212 本帧 submitLaserFront 实际提交的延迟提取器种类：0=flat, 1=zg, 2=zgFine
+        // 261212 本帧 submitLaserFront 实际提交的延迟提取器种类：0=flat, 1=zg, 2=zgFine, 3=flatRow(精细D帧)
         int lastDeferredKind_ = 0;
         // 261212 提速项②：缓存上一帧注入 undistGL_/undistGR_ 的温补矫正矩阵——温档未变时
         // 跳过 SetParams()（原每帧无条件 SetParams 重置 warmup 并同步显卡浪费 12~13ms/帧）
