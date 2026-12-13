@@ -123,6 +123,8 @@ public:
         zfo::OrigFusionConfig zgOrigFusionCfg{};
         std::string zgOrigFusionOutPath = "artifacts/zg_orig_fusion_mesh.ply";
         int zgOrigFusionMaxFrames = 300;   // 均匀抽帧上限（仅 CPU 后端使用；GPU 全量不抽帧）
+        int zgOrigFusionMinHitFrames = 1;  // 261213 终局 GPU 构网跨帧最小命中数（同 live_mesh_preview）
+        int zgOrigFusionCarveSteps = 0;    // 261213 终局 GPU 构网自由空间雕刻步数（同 live_mesh_preview）
     };
 
     /// GBA 执行函数（测试注入假 09 适配；空=真 GlobalBundleAdjustmentCPU::Execute）

@@ -756,3 +756,112 @@ TEST(LiveMeshEngineTest, SparseSubVoxelPointsDoNotInflate4xTriangles) {
         EXPECT_GE(nt, 1700u) << "0.1mm 真正扫密后应正常连成满面";
     }
 }
+
+// 261213 方案 A 验证①：1.0mm 粗分辨率下，单帧单条错线（每 1mm 格砸进 7~8 点）在 minHitFrames=2
+// 下不得凝成噪声团，而两帧一致命中的真表面正常满面导出。
+TEST(LiveMeshEngineTest, MinHitFramesBlocksSingleFrameCoarseNoiseClump) {
+    const float grid = 1.0f;
+    const double R[9] = {1, 0, 0, 0, 1, 0, 0, 0, 1};
+    const double T[3] = {0, 0, 0};
+
+    // 单帧 1.0mm 粗栅格里的致密噪点团（模拟 1 帧错配激光线：0.13mm 间距每 1mm 格砸 ~8 点）
+    std::vector<float> clump;
+    for (float y = 5.0f; y <= 15.0f; y += 0.25f)
+        for (float x = 5.0f; x <= 15.0f; x += 0.13f) {
+            clump.push_back(x);
+            clump.push_back(y);
+            clump.push_back(295.3f);   // 浮在表面前方的噪声团
+        }
+    // 真表面（另一区域，2 帧稳定扫到）
+    std::vector<float> surf;
+    for (float y = 25.0f; y <= 40.0f; y += 0.5f)
+        for (float x = 5.0f; x <= 20.0f; x += 0.5f) {
+            surf.push_back(x);
+            surf.push_back(y);
+            surf.push_back(300.3f);
+        }
+
+    // 对照：minHitFrames=1 时，单帧噪点团会直接凝出上百个三角面
+    {
+        LiveMeshGpuBuilder b1(grid, /*minHitFrames=*/1, /*carveSteps=*/0);
+        ASSERT_TRUE(b1.healthy());
+        ASSERT_TRUE(b1.feedFrame(clump.data(), static_cast<int>(clump.size() / 3), R, T));
+        std::vector<float> v; std::vector<uint32_t> t;
+        ASSERT_TRUE(b1.finish(v, t));
+        EXPECT_GT(t.size() / 3, 100u) << "基线 minHitFrames=1 应复现单帧噪点成团";
+    }
+
+    // 启用 minHitFrames=2：单帧噪点团 0 面，2 帧真表面正常满面
+    {
+        LiveMeshGpuBuilder b2(grid, /*minHitFrames=*/2, /*carveSteps=*/0);
+        ASSERT_TRUE(b2.healthy());
+        ASSERT_TRUE(b2.feedFrame(clump.data(), static_cast<int>(clump.size() / 3), R, T));
+        ASSERT_TRUE(b2.feedFrame(surf.data(), static_cast<int>(surf.size() / 3), R, T));
+        ASSERT_TRUE(b2.feedFrame(surf.data(), static_cast<int>(surf.size() / 3), R, T));
+        std::vector<float> v; std::vector<uint32_t> t;
+        ASSERT_TRUE(b2.finish(v, t));
+        size_t noiseTris = 0, surfTris = 0;
+        for (size_t i = 0; i + 2 < t.size(); i += 3) {
+            const float zc = (v[t[i] * 3 + 2] + v[t[i + 1] * 3 + 2] + v[t[i + 2] * 3 + 2]) / 3.0f;
+            if (zc < 297.5f) ++noiseTris;
+            else ++surfTris;
+        }
+        fprintf(stderr, "[MinHitFrames] 1.0mm 单帧噪点面=%zu (期望 0)｜2帧真表面=%zu\n",
+                noiseTris, surfTris);
+        EXPECT_EQ(noiseTris, 0u) << "minHitFrames=2 必须完全挡住单帧噪点团";
+        EXPECT_GT(surfTris, 350u) << "2 帧一致命中的真表面应正常满面";
+    }
+}
+
+// 261213 方案 A 验证②：视线自由空间雕刻——先用 2 帧在真表面前方 3.0mm 处种一团浮噪面，
+// 再用 6 帧扫其后方的真表面（z=300mm），浮噪团应被自动雕刻驱逐，且真表面 0 孔洞完好。
+TEST(LiveMeshEngineTest, FreeSpaceCarvingErasesFloatingNoiseClumpInFrontOfSurface) {
+    const float grid = 0.5f;
+    const double R[9] = {1, 0, 0, 0, 1, 0, 0, 0, 1};
+    const double T[3] = {0, 0, 0};
+
+    // 浮在真表面前方 3.0mm（z=297.0）的 6×6mm 噪声团（x,y ∈ [7,13]）
+    std::vector<float> noise;
+    for (float y = 7.0f; y <= 13.0f; y += 0.25f)
+        for (float x = 7.0f; x <= 13.0f; x += 0.25f) {
+            noise.push_back(x);
+            noise.push_back(y);
+            noise.push_back(297.1f);
+        }
+    // 后方真表面（z=300.1，x,y ∈ [0,20]）
+    std::vector<float> surf;
+    for (float y = 0.0f; y <= 20.0f; y += 0.25f)
+        for (float x = 0.0f; x <= 20.0f; x += 0.25f) {
+            surf.push_back(x);
+            surf.push_back(y);
+            surf.push_back(300.1f);
+        }
+
+    // 1) 先种 2 帧浮噪，确认确实长出噪声三角面
+    LiveMeshGpuBuilder b(grid, /*minHitFrames=*/2, /*carveSteps=*/8);
+    ASSERT_TRUE(b.healthy());
+    ASSERT_TRUE(b.feedFrame(noise.data(), static_cast<int>(noise.size() / 3), R, T));
+    ASSERT_TRUE(b.feedFrame(noise.data(), static_cast<int>(noise.size() / 3), R, T));
+    std::vector<float> v0; std::vector<uint32_t> t0;
+    ASSERT_TRUE(b.finish(v0, t0));
+    const size_t initialNoiseTris = t0.size() / 3;
+    ASSERT_GT(initialNoiseTris, 200u) << "2 帧浮噪应先长出噪点面以便验证雕刻清除";
+
+    // 2) 再扫 6 帧后方真表面（第 1 帧达 minHit=1，第 2..6 帧为已确认真表面、每帧穿透浮噪，
+    //    carveHits 达 5 >= 2*2=4 → 浮噪体素被雕刻驱逐）
+    for (int f = 0; f < 6; ++f) {
+        ASSERT_TRUE(b.feedFrame(surf.data(), static_cast<int>(surf.size() / 3), R, T));
+    }
+    std::vector<float> v1; std::vector<uint32_t> t1;
+    ASSERT_TRUE(b.finish(v1, t1));
+    size_t remainNoise = 0, surfTris = 0;
+    for (size_t i = 0; i + 2 < t1.size(); i += 3) {
+        const float zc = (v1[t1[i] * 3 + 2] + v1[t1[i + 1] * 3 + 2] + v1[t1[i + 2] * 3 + 2]) / 3.0f;
+        if (zc < 298.5f) ++remainNoise;
+        else ++surfTris;
+    }
+    fprintf(stderr, "[FreeSpaceCarve] 初始浮噪=%zu -> 雕刻后残留=%zu｜后方真表面=%zu\n",
+            initialNoiseTris, remainNoise, surfTris);
+    EXPECT_LT(remainNoise, initialNoiseTris / 10) << "表面前方浮噪团应被视线自由空间雕刻清除 90%+";
+    EXPECT_GE(surfTris, 3000u) << "后方真表面 20x20mm 应保持完整满面（~3200），无孔洞损伤";
+}

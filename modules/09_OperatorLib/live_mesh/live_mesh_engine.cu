@@ -72,7 +72,17 @@ public:
         slots_.resize(kInitCap);
         mask_ = kInitCap - 1;
         touched_.reserve(32768);
+        carvedEvict_.reserve(4096);
     }
+
+    /// 261213 配置抗噪参数：minHitFrames＝跨帧最小独立命中帧数（1..16）；
+    /// carveSteps＝视线自由空间雕刻步数（0..16，0＝关）
+    void setNoiseFilter(int minHitFrames, int carveSteps) {
+        minHitFrames_ = static_cast<uint16_t>(std::max(1, std::min(16, minHitFrames)));
+        carveSteps_ = std::max(0, std::min(16, carveSteps));
+    }
+
+    size_t carvedTotal() const noexcept { return carvedTotal_; }
 
     int ingestFrame(const float* xyzCam, int nPts,
                     const double R[9], const double T[3],
@@ -82,10 +92,14 @@ public:
         if (!xyzCam || nPts <= 0 || grid <= 0.0f) return 0;
 
         if (++frameGen_ == 0) {
-            for (auto& s : slots_) s.touchGen = 0;
+            for (auto& s : slots_) {
+                s.touchGen = 0;
+                s.carveGen = 0;
+            }
             frameGen_ = 1;
         }
         touched_.clear();
+        carvedEvict_.clear();
 
         const double invGrid = 1.0 / static_cast<double>(grid);
         const double r00 = R[0], r01 = R[1], r02 = R[2], t0 = T[0];
@@ -150,10 +164,68 @@ public:
             }
         }
 
-        out.reserve(touched_.size());
+        // 261213 视线自由空间雕刻（Free-Space Carving）：
+        // 仅允许已达跨帧支撑门的真表面格向相机方向回退 step=2..(2+carveSteps-1) 格只读探测；
+        // 命中同朝向（dot>0.3）且本帧未作为表面命中的旧格时累加独立穿透帧数 carveHits；
+        // 当穿透帧数 >= max(2, 2*hitFrames) 时判为表面前方浮噪，置空并向 im 发 -2*grid 驱逐卡
+        //（find_neighbors FallbackSd 保证 -2*grid 在所有 8 角均 <0，直接清除旧三角面且零假面）
+        if (carveSteps_ > 0 && !touched_.empty()) {
+            const float evictW = -2.0f * grid;
+            for (uint32_t idx : touched_) {
+                const Slot& u = slots_[idx];
+                if (u.carved || u.weight < kMinExportWeight || u.hitFrames < minHitFrames_) continue;
+                const float unl = std::sqrt(u.nx * u.nx + u.ny * u.ny + u.nz * u.nz);
+                if (unl < 1e-6f) continue;
+                const float unx = u.nx / unl;
+                const float uny = u.ny / unl;
+                const float unz = u.nz / unl;
+                int32_t ux = 0, uy = 0, uz = 0;
+                im::UnpackCube(u.key, ux, uy, uz);
+                for (int step = 2; step < 2 + carveSteps_; ++step) {
+                    const int32_t qx = ux + static_cast<int32_t>(std::lround(unx * static_cast<float>(step)));
+                    const int32_t qy = uy + static_cast<int32_t>(std::lround(uny * static_cast<float>(step)));
+                    const int32_t qz = uz + static_cast<int32_t>(std::lround(unz * static_cast<float>(step)));
+                    const uint64_t qk = im::PackCube(qx, qy, qz);
+                    if (static_cast<int64_t>(qk) < 1) continue;
+                    size_t pos = hashKey_(qk) & mask_;
+                    while (true) {
+                        Slot& c = slots_[pos];
+                        if (c.key == kEmptyKey) break;
+                        if (c.key == qk) {
+                            if (!c.carved && c.touchGen != frameGen_) {
+                                const float cnl = std::sqrt(c.nx * c.nx + c.ny * c.ny + c.nz * c.nz);
+                                const float cdot = (cnl > 1e-6f)
+                                    ? (c.nx * unx + c.ny * uny + c.nz * unz) / cnl
+                                    : 1.0f;
+                                if (cdot > 0.3f && c.carveGen != frameGen_) {
+                                    c.carveGen = frameGen_;
+                                    if (c.carveHits < 65000u) ++c.carveHits;
+                                    const uint32_t need = std::max<uint32_t>(
+                                        2u, static_cast<uint32_t>(c.hitFrames) * 2u);
+                                    if (static_cast<uint32_t>(c.carveHits) >= need) {
+                                        c.carved = 1;
+                                        c.weight = 0.0f;
+                                        c.w = evictW;
+                                        ++carvedTotal_;
+                                        if (c.exported) {
+                                            c.exported = 0;
+                                            carvedEvict_.push_back(static_cast<uint32_t>(pos));
+                                        }
+                                    }
+                                }
+                            }
+                            break;
+                        }
+                        pos = (pos + 1) & mask_;
+                    }
+                }
+            }
+        }
+
+        out.reserve(touched_.size() + carvedEvict_.size());
         for (uint32_t idx : touched_) {
-            const Slot& s = slots_[idx];
-            if (s.weight < kMinExportWeight) continue;
+            Slot& s = slots_[idx];
+            if (s.carved || s.weight < kMinExportWeight || s.hitFrames < minHitFrames_) continue;
             const float nl = std::sqrt(s.nx * s.nx + s.ny * s.ny + s.nz * s.nz);
             if (nl < 1e-6f) continue;
             const float invNl = 1.0f / nl;
@@ -163,6 +235,24 @@ public:
             r.n1[0] = s.nx * invNl;
             r.n1[1] = s.ny * invNl;
             r.n1[2] = s.nz * invNl;
+            r.s = 0.0f;
+            r.w2 = im::kValidBound;
+            r.n2[0] = r.n2[1] = r.n2[2] = 0.0f;
+            r.t = 0.0f;
+            s.exported = 1;
+            out.push_back(r);
+        }
+        for (uint32_t idx : carvedEvict_) {
+            if (out.size() >= static_cast<size_t>(kMaxCellsPerFrame)) break;
+            const Slot& s = slots_[idx];
+            const float nl = std::sqrt(s.nx * s.nx + s.ny * s.ny + s.nz * s.nz);
+            const float invNl = (nl > 1e-6f) ? (1.0f / nl) : 0.0f;
+            im::PointRecord r{};
+            r.key = s.key;
+            r.w1 = -2.0f * grid;
+            r.n1[0] = (invNl > 0.0f) ? (s.nx * invNl) : 0.0f;
+            r.n1[1] = (invNl > 0.0f) ? (s.ny * invNl) : 0.0f;
+            r.n1[2] = (invNl > 0.0f) ? (s.nz * invNl) : 1.0f;
             r.s = 0.0f;
             r.w2 = im::kValidBound;
             r.n2[0] = r.n2[1] = r.n2[2] = 0.0f;
@@ -260,7 +350,7 @@ public:
         if (size_ == 0) return;
         out.reserve(size_);
         for (const Slot& s : slots_) {
-            if (s.key == kEmptyKey || s.weight < kMinExportWeight) continue;
+            if (s.key == kEmptyKey || s.carved || s.weight < kMinExportWeight || s.hitFrames < minHitFrames_) continue;
             const float nl = std::sqrt(s.nx * s.nx + s.ny * s.ny + s.nz * s.nz);
             if (nl < 1e-6f) continue;
             const float invNl = 1.0f / nl;
@@ -312,6 +402,11 @@ private:
         float nx = 0.0f, ny = 0.0f, nz = 0.0f;
         float weight = 0.0f;
         uint32_t touchGen = 0;
+        uint32_t carveGen = 0;
+        uint16_t hitFrames = 0;    // 独立命中帧数（同帧多点只计 1 帧）
+        uint16_t carveHits = 0;    // 独立穿透帧数（后方已确认表面视线穿过次数）
+        uint8_t  exported = 0;     // 是否曾导出给 im（雕刻时仅曾导出过的格需发驱逐卡）
+        uint8_t  carved = 0;       // 是否已被自由空间雕刻清空
     };
 
     static inline size_t hashKey_(uint64_t k) noexcept {
@@ -351,6 +446,23 @@ private:
         while (true) {
             Slot& s = slots_[pos];
             if (s.key == key) {
+                if (s.carved) {
+                    // 曾被自由空间雕刻清空的格若再次被真实扫到，从第 1 帧重新起计
+                    //（单帧偶发噪点 hitFrames=1 仍被 minHitFrames 挡住，真表面多帧重扫可恢复）
+                    s.carved = 0;
+                    s.w = wVal;
+                    s.nx = fnx;
+                    s.ny = fny;
+                    s.nz = fnz;
+                    s.weight = wt;
+                    s.hitFrames = 1;
+                    s.carveHits = 0;
+                    s.touchGen = frameGen_;
+                    if (touched_.size() < static_cast<size_t>(kMaxCellsPerFrame)) {
+                        touched_.push_back(static_cast<uint32_t>(pos));
+                    }
+                    return;
+                }
                 // 已有体素：同面门（夹角 <= 90°）防薄壁反面污染，跨帧加权平滑
                 const float dot = s.nx * fnx + s.ny * fny + s.nz * fnz;
                 if (dot < 0.0f) return;
@@ -363,8 +475,9 @@ private:
                 s.nz += (fnz - s.nz) * alpha;
                 s.weight = (wSum < kMaxVoxelWeight) ? wSum : kMaxVoxelWeight;
                 if (s.touchGen != frameGen_) {
+                    s.touchGen = frameGen_;
+                    if (s.hitFrames < 65000u) ++s.hitFrames;
                     if (touched_.size() < static_cast<size_t>(kMaxCellsPerFrame)) {
-                        s.touchGen = frameGen_;
                         touched_.push_back(static_cast<uint32_t>(pos));
                     }
                 }
@@ -379,9 +492,14 @@ private:
                 s.ny = fny;
                 s.nz = fnz;
                 s.weight = wt;
+                s.touchGen = frameGen_;
+                s.carveGen = 0;
+                s.hitFrames = 1;
+                s.carveHits = 0;
+                s.exported = 0;
+                s.carved = 0;
                 ++size_;
                 if (touched_.size() < static_cast<size_t>(kMaxCellsPerFrame)) {
-                    s.touchGen = frameGen_;
                     touched_.push_back(static_cast<uint32_t>(pos));
                 }
                 return;
@@ -394,7 +512,11 @@ private:
     size_t mask_ = 0;
     size_t size_ = 0;
     uint32_t frameGen_ = 0;
+    uint16_t minHitFrames_ = 1;
+    int carveSteps_ = 0;
+    size_t carvedTotal_ = 0;
     std::vector<uint32_t> touched_;
+    std::vector<uint32_t> carvedEvict_;
 };
 
 // ---- GPU 构网导出内核 ----------------------------------------------------
@@ -877,6 +999,7 @@ struct LiveMeshSession::Impl {
         directActive.store(useGpu && params.directGl);
 
         VoxelTsdfAccumulator tsdf;
+        tsdf.setNoiseFilter(params.minHitFrames, params.carveSteps);
         std::vector<im::PointRecord> cards;
         std::vector<int> cpuIdx;
         std::vector<float> cpuVtx;
@@ -1382,8 +1505,9 @@ struct LiveMeshGpuBuilder::Impl {
     long long fed = 0;
 };
 
-LiveMeshGpuBuilder::LiveMeshGpuBuilder(float gridMm) : impl_(new Impl) {
+LiveMeshGpuBuilder::LiveMeshGpuBuilder(float gridMm, int minHitFrames, int carveSteps) : impl_(new Impl) {
     impl_->gridMm = (gridMm >= 0.01f && gridMm <= 20.0f) ? gridMm : 0.5f;
+    impl_->tsdf.setNoiseFilter(minHitFrames, carveSteps);
     impl_->gpu = std::make_unique<GpuMeshWrapper>(impl_->gridMm);
 }
 

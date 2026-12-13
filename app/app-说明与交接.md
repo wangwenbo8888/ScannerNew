@@ -39,6 +39,11 @@
 
 ## 4. 日志
 
+- 261213｜左相机视角跟随修复、分辨率拒因回弹、增量删除同步与全局优化弹窗收口（已提交推送 `78f03c4`、`7ec33bd`）：
+  - **① 左相机视角跟随跨线程信号全丢修复**（`SceneFeedAdapter.h/.cpp`、`CMakeLists.txt`、`tests/qt_test_scene_feed_pose.cpp`，`78f03c4`）：**问题描述**——扫描长时间视角不按左相机跟随，全天 163,996 帧 `[FC-POSE]` 下 `applyScannerPoseView` 0 次触发；**原因分析**——Qt 5.15 不预注册 `QVector<double>` 运行时元类型，跨线程 `QueuedConnection` 每次 emit 均被 Qt 静默丢弃；**解决方案**——`SceneFeedAdapter` 补 `qRegisterMetaType<QVector<double>>("QVector<double>")`，`notifyScannerPose` 加 `frozen_` 门控与 30 ms（~30 Hz）节流，`clearCache()` 清零节流戳；**测试结果**——新增 `test_scene_feed_pose` **2/2 通过**（真实工作线程跨线程投递＋节流＋复位＋冻结＋OSG 滚转插值），真机左相机视角跟随验收通过。
+  - **② 分辨率锁定拒因 `(120,6)` 滑条回弹**（`MainWindow.cpp`，`78f03c4`）：**问题描述**——分辨率被锁后拖动滑条静默拒，界面仍停在新档位误导用户；**原因分析**——`p1==120, p2==6` 分支仅弹红幅未同步回滑条；**解决方案**——收到 `(120,6)` 时置 `_syncing113` 将 `m_voxelSlider` 回弹到 `dm->voxelLadderIndex()`；**测试结果**——构建通过，真机验收通过。
+  - **③ 圈选删除改增量同步 ＋ 全局优化弹窗延至 `sessionEnded` 关闭**（`MainWindow.h/.cpp`，`7ec33bd`）：**问题描述**——大点数连续圈选每次全量合并千万已删位置致单次删耗时 6~9 s；全局优化 100% 提前关弹窗，用户随即点后处理撞 `ScanMarkerLaser` 门禁拒绝；**原因分析**——`syncEditDeletionsToWarehouse` 正常删除也走全量 `editDeletedPositionsUnion()`；进度回调 `percent>=100` 早于后台飞点过滤与 `Standby` 状态切换；**解决方案**——新增 `m_syncedHiddenBatchCount`/`m_syncedViewLaserDelCount`，正常圈选删除走增量 `appendEditExclusions`/`appendLiveLaserEditExclusions`（Ctrl+Z/定案/关闭仍走全量）；100% 时仅更新文案「正在收尾入库…」，统一由 `sessionEnded`（已切 `Standby` 后）关弹窗；**测试结果**——真机连续圈选删 102 万点全链路降至 **0.46 s**（原 6~9 s），弹窗关闭后点后处理不再门禁拒绝。
+
 - 261213｜删除顶点同步入账、点云计数口径统一与三角面计数同步（已提交 `505e363`、`c95bd75`）：
   - **① 隐藏三角面顶点并入删除账**（`LassoRegionDelete.h`/`MainWindow.cpp`）：**问题描述**——纯三角面圈选删除后全局优化仍蹦出残片；**原因分析**——三角面隐藏顶点未入 `m_lassoHiddenBatches` 且仓库同步容差写死 0.5 mm（1.0 mm 格偏小）；**解决方案**——新增 `registerPositionBatch` 接 `OSGWidget::setLassoMeshPosSink` 同动作号登记并随 Ctrl+Z 同批撤销，仓库同步容差改 `max(0.5mm, 0.75×voxel)` 与终局删除账同口径；**测试结果**——`test_lasso_region_delete` 新增 `RegisterPositionBatchAndUndoPrune` 5/5 全绿，真机优化后不再蹦点。
   - **② 统计与系统信息点云计数不一致、删除未更新三角面数**（`MainWindow.h/.cpp`）：**问题描述**——工程树「点云数据 001」与系统信息「点云数量」读数打架（扫描期系统信息停在 0/旧值、暂停删点后工程树跳回旧总数），圈删/撤销不刷新「三角面 001」；**原因分析**——两处各自读不同源（融合计数 vs 仓库快照），`syncEditDeletionsToWarehouse` 漏刷 `m_meshItem001`；**解决方案**——新增单一事实源 `effectiveCloudPointCount()`（采集中读实时融合数，暂停/删点/停机后读仓库真值），两处共用；`syncEditDeletionsToWarehouse` 补充刷新 `m_meshItem001`；**测试结果**——构建通过，真机扫描/暂停/删除/撤销三处计数同步一致。

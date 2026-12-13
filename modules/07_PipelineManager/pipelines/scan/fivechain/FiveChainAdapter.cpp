@@ -3788,10 +3788,11 @@ Scanner::Result FiveChainAdapter::startRealtime(
                 JMW_LOG_INFO("07-FiveChain",
                     "[FiveChainAdapter] 实时三角面预览（live_mesh_preview）已启动: "
                     "engine={} grid={}mm (followUi={} baseVoxel={}mm × scale={} minGrid={}mm) "
-                    "directGl={} queue={} showBackdrop={}",
+                    "directGl={} queue={} showBackdrop={} minHitFrames={} carveSteps={}",
                     lmParams.engine, lmParams.gridMm, lmParams.followUiResolution,
                     cfg_.voxelSizeMm, lmParams.previewGridScale, lmParams.minGridMm,
-                    lmParams.directGl, lmParams.queueCapacity, lmParams.showBackdropPoints);
+                    lmParams.directGl, lmParams.queueCapacity, lmParams.showBackdropPoints,
+                    lmParams.minHitFrames, lmParams.carveSteps);
             }
         }
 

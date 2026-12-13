@@ -41,6 +41,8 @@ struct LiveMeshParams {
     bool directGl = true;             // true＝三角留显存 CUDA-GL 直连画；false＝搬回内存画
     int queueCapacity = 64;           // 异步抄送有界队列容量（满丢不阻塞扫描链）
     bool showBackdropPoints = false;  // 开启实时三角面时是否同时保留激光点云显示
+    int minHitFrames = 1;             // 261213 跨帧最小独立命中帧数（1..16；默认 1＝零回归；设 2~3 拦截粗分辨率单帧错线噪声团）
+    int carveSteps = 0;               // 261213 视线自由空间雕刻步数（0..16；0＝关；>0 时从已确认表面沿视线前向擦除浮在表面的旧噪点体素）
 
     nlohmann::json toJson() const {
         return nlohmann::json{
@@ -53,6 +55,8 @@ struct LiveMeshParams {
             {"directGl", directGl},
             {"queueCapacity", queueCapacity},
             {"showBackdropPoints", showBackdropPoints},
+            {"minHitFrames", minHitFrames},
+            {"carveSteps", carveSteps},
         };
     }
 
@@ -74,6 +78,12 @@ struct LiveMeshParams {
         if (p.queueCapacity < 2) p.queueCapacity = 2;
         if (p.queueCapacity > 1024) p.queueCapacity = 1024;
         p.showBackdropPoints = j.value("showBackdropPoints", p.showBackdropPoints);
+        p.minHitFrames = j.value("minHitFrames", p.minHitFrames);
+        if (p.minHitFrames < 1) p.minHitFrames = 1;
+        if (p.minHitFrames > 16) p.minHitFrames = 16;
+        p.carveSteps = j.value("carveSteps", p.carveSteps);
+        if (p.carveSteps < 0) p.carveSteps = 0;
+        if (p.carveSteps > 16) p.carveSteps = 16;
         return p;
     }
 };
@@ -177,7 +187,7 @@ LIVE_MESH_API LiveMeshSyncResult runLiveMeshSyncCheck(
 /// ~1ms/帧，1.3 万帧 ~10 秒出与实时同等致密的终局三角网格；直接输出 OpenCV 世界系）
 class LIVE_MESH_API LiveMeshGpuBuilder {
 public:
-    explicit LiveMeshGpuBuilder(float gridMm);
+    explicit LiveMeshGpuBuilder(float gridMm, int minHitFrames = 1, int carveSteps = 0);
     ~LiveMeshGpuBuilder();
     LiveMeshGpuBuilder(const LiveMeshGpuBuilder&) = delete;
     LiveMeshGpuBuilder& operator=(const LiveMeshGpuBuilder&) = delete;

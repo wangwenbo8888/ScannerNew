@@ -1143,12 +1143,15 @@ Scanner::Result GlobalOptimObject::runLocked(FrameObsAccumulator& obsAcc,
                 if (cfg_.zgOrigFusionUseGpu) {
                     try {
                         auto gb = std::make_unique<jmw::livemesh::LiveMeshGpuBuilder>(
-                            static_cast<float>(cfg_.zgOrigFusionCfg.grid));
+                            static_cast<float>(cfg_.zgOrigFusionCfg.grid),
+                            cfg_.zgOrigFusionMinHitFrames,
+                            cfg_.zgOrigFusionCarveSteps);
                         if (gb->healthy()) {
                             gpuFinalMesh = std::move(gb);
                             JMW_LOG_INFO("07-GlobalOptim",
-                                "[GlobalOptim] Z6 GPU 全量帧终局构网已启用: grid={}mm (stride=1 零抽帧) out={}",
-                                cfg_.zgOrigFusionCfg.grid, cfg_.zgOrigFusionOutPath);
+                                "[GlobalOptim] Z6 GPU 全量帧终局构网已启用: grid={}mm minHitFrames={} carveSteps={} (stride=1 零抽帧) out={}",
+                                cfg_.zgOrigFusionCfg.grid, cfg_.zgOrigFusionMinHitFrames,
+                                cfg_.zgOrigFusionCarveSteps, cfg_.zgOrigFusionOutPath);
                         } else {
                             JMW_LOG_WARN("07-GlobalOptim",
                                 "[GlobalOptim] GPU 终局构网初始化失败（回退 CPU Z6）: {}",

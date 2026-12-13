@@ -236,6 +236,8 @@ Scanner::Result ScanPipeline::start() {
             zgOrigFusionCfg_ = zfo::OrigFusionConfig{};
             zgOrigFusionOutPath_ = "artifacts/zg_orig_fusion_mesh.ply";
             zgOrigFusionMaxFrames_ = 300;
+            liveMeshMinHitFrames_ = 1;
+            liveMeshCarveSteps_ = 0;
             if (fcOpsLoaded_ && fcOpsJson_.contains("zg_orig_fusion")
                 && fcOpsJson_.at("zg_orig_fusion").is_object()) {
                 const auto& zj = fcOpsJson_.at("zg_orig_fusion");
@@ -245,6 +247,12 @@ Scanner::Result ScanPipeline::start() {
                 zgOrigFusionCfg_ = zfo::OrigFusionConfig::fromJson(zj);
                 zgOrigFusionOutPath_ = zj.value("outPath", zgOrigFusionOutPath_);
                 zgOrigFusionMaxFrames_ = zj.value("maxFrames", zgOrigFusionMaxFrames_);
+            }
+            if (fcOpsLoaded_ && fcOpsJson_.contains("live_mesh_preview")
+                && fcOpsJson_.at("live_mesh_preview").is_object()) {
+                const auto& lj = fcOpsJson_.at("live_mesh_preview");
+                liveMeshMinHitFrames_ = std::max(1, std::min(16, lj.value("minHitFrames", 1)));
+                liveMeshCarveSteps_ = std::max(0, std::min(16, lj.value("carveSteps", 0)));
             }
             JMW_LOG_INFO("07-ScanPipeline",
                 "[ScanPipeline] Z6 终局构网：{}（backend={} grid={}mm windowScale={} maxFrames={} out={}）",

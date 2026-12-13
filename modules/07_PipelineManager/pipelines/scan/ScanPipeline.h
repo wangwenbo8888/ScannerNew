@@ -80,6 +80,8 @@ public:
     zfo::OrigFusionConfig zgOrigFusionConfig() const { return zgOrigFusionCfg_; }
     std::string zgOrigFusionOutPath() const { return zgOrigFusionOutPath_; }
     int zgOrigFusionMaxFrames() const { return zgOrigFusionMaxFrames_; }
+    int liveMeshMinHitFrames() const { return liveMeshMinHitFrames_; }
+    int liveMeshCarveSteps() const { return liveMeshCarveSteps_; }
     /// 261206 会话内续采（config session_resume.keepChainAlive，start() 读入）：true＝M 停采
     /// 为链保活暂停、M 启采原链续跑（pause()/resume()）；缺省 false＝原行为（停采即停链）
     bool resumeKeepAlive() const { return resumeKeepAlive_; }
@@ -151,6 +153,8 @@ private:
     zfo::OrigFusionConfig zgOrigFusionCfg_{};      // 261212 config zg_orig_fusion 参数
     std::string zgOrigFusionOutPath_ = "artifacts/zg_orig_fusion_mesh.ply";
     int    zgOrigFusionMaxFrames_ = 300;           // 261212 均匀抽帧上限（0＝不限）
+    int    liveMeshMinHitFrames_ = 1;              // 261213 live_mesh_preview.minHitFrames（同步终局 GPU 构网）
+    int    liveMeshCarveSteps_ = 0;                // 261213 live_mesh_preview.carveSteps（同步终局 GPU 构网）
     bool   resumeKeepAlive_ = false;               // 261206 config session_resume.keepChainAlive（缺省关＝停采即停链）
 
     // —— 运行时观测 ——

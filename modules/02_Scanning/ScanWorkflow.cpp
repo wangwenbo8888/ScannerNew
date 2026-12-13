@@ -501,6 +501,8 @@ void ScanWorkflow::runFinalBA() {
             }
             goCfg.zgOrigFusionOutPath = pipeline_->zgOrigFusionOutPath();
             goCfg.zgOrigFusionMaxFrames = pipeline_->zgOrigFusionMaxFrames();
+            goCfg.zgOrigFusionMinHitFrames = pipeline_->liveMeshMinHitFrames();
+            goCfg.zgOrigFusionCarveSteps = pipeline_->liveMeshCarveSteps();
         }
         sp::GlobalOptimObject go(goCfg);
         // 261206 激光编辑排除（按来源帧）：被删融合点所在体素格里的原料点不参与重放——
