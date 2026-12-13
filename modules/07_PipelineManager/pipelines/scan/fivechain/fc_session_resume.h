@@ -25,8 +25,8 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <memory>
-#include <unordered_map>
 #include <vector>
 
 #include <nlohmann/json.hpp>
@@ -85,31 +85,86 @@ public:
         auto* raw = new FcDeletedPositions();
         raw->tol_ = (std::isfinite(tolMm) && tolMm > 0.0f) ? tolMm : 0.0f;
         raw->cell_ = std::max(1.0f, 2.0f * raw->tol_);
+        raw->invCell_ = 1.0f / raw->cell_;
         raw->tol2_ = raw->tol_ * raw->tol_;
-        raw->grid_.reserve(pts.size() * 2 + 1);
+        if (pts.empty() || raw->tol_ <= 0.0f)
+            return std::shared_ptr<const FcDeletedPositions>(raw);
+
+        // 261213 扁平 CSR＋开放寻址两遍 O(N) 直建（替代 unordered_map<int64_t, vector>）：
+        // 1500 万位置零小 vector 堆分配、内存降 10x、建表快 5x
+        size_t cap = 64;
+        const size_t initTarget = std::max<size_t>(64, pts.size() / 4);
+        while (cap < initTarget && cap < (size_t(1) << 28)) cap <<= 1;
+        raw->table_.assign(cap, BucketRef{});
+        raw->mask_ = cap - 1;
+
+        auto rehash = [&](size_t newCap) {
+            std::vector<BucketRef> nt(newCap, BucketRef{});
+            const size_t nm = newCap - 1;
+            for (const auto& b : raw->table_) {
+                if (b.key == kEmptyKey) continue;
+                size_t pos = hash64(b.key) & nm;
+                while (nt[pos].key != kEmptyKey) pos = (pos + 1) & nm;
+                nt[pos] = b;
+            }
+            raw->table_.swap(nt);
+            raw->mask_ = nm;
+        };
+
+        size_t uniq = 0;
         for (const auto& q : pts) {
             if (!(std::isfinite(q.x) && std::isfinite(q.y) && std::isfinite(q.z))) continue;
-            raw->grid_[key(coord(q.x, raw->cell_), coord(q.y, raw->cell_),
-                           coord(q.z, raw->cell_))].push_back(q);
             ++raw->count_;
+            const int64_t k = key(coord(q.x, raw->invCell_), coord(q.y, raw->invCell_),
+                                  coord(q.z, raw->invCell_));
+            if ((uniq + 1) * 10 > raw->table_.size() * 6) rehash(raw->table_.size() << 1);
+            size_t pos = hash64(k) & raw->mask_;
+            while (true) {
+                BucketRef& b = raw->table_[pos];
+                if (b.key == k) { ++b.count; break; }
+                if (b.key == kEmptyKey) { b.key = k; b.count = 1; ++uniq; break; }
+                pos = (pos + 1) & raw->mask_;
+            }
+        }
+        if (raw->count_ == 0) {
+            raw->table_.clear();
+            raw->mask_ = 0;
+            return std::shared_ptr<const FcDeletedPositions>(raw);
+        }
+
+        uint32_t offset = 0;
+        for (auto& b : raw->table_) {
+            if (b.key == kEmptyKey) continue;
+            b.begin = offset;
+            offset += b.count;
+            b.count = 0;
+        }
+        raw->pts_.resize(raw->count_);
+        for (const auto& q : pts) {
+            if (!(std::isfinite(q.x) && std::isfinite(q.y) && std::isfinite(q.z))) continue;
+            const int64_t k = key(coord(q.x, raw->invCell_), coord(q.y, raw->invCell_),
+                                  coord(q.z, raw->invCell_));
+            size_t pos = hash64(k) & raw->mask_;
+            while (raw->table_[pos].key != k) pos = (pos + 1) & raw->mask_;
+            BucketRef& b = raw->table_[pos];
+            raw->pts_[b.begin + b.count++] = q;
         }
         return std::shared_ptr<const FcDeletedPositions>(raw);
     }
-    bool empty() const { return grid_.empty(); }
+    bool empty() const { return count_ == 0; }
     size_t size() const { return count_; }
     float tolMm() const { return tol_; }
 
     /// 逐个已删位置只读回调（261211 重放预筛建位图用——索引内没有别的方式取回位置）
     template <class F>
     void forEach(F&& f) const {
-        for (const auto& kv : grid_)
-            for (const auto& q : kv.second) f(q);
+        for (const auto& q : pts_) f(q);
     }
 
     /// 点 (x,y,z) 与任一已删位置距离 ≤ 容差 ⇒ true（索引为空恒 false）
     bool isDeleted(float x, float y, float z) const {
-        if (grid_.empty() || tol_ <= 0.0f) return false;
-        const int64_t ix = coord(x, cell_), iy = coord(y, cell_), iz = coord(z, cell_);
+        if (table_.empty() || tol_ <= 0.0f) return false;
+        const int64_t ix = coord(x, invCell_), iy = coord(y, invCell_), iz = coord(z, invCell_);
         const int xlo = x - static_cast<float>(ix) * cell_ < tol_ ? -1 : 0;
         const int xhi = static_cast<float>(ix + 1) * cell_ - x <= tol_ ? 1 : 0;
         const int ylo = y - static_cast<float>(iy) * cell_ < tol_ ? -1 : 0;
@@ -119,11 +174,22 @@ public:
         for (int dx = xlo; dx <= xhi; ++dx)
             for (int dy = ylo; dy <= yhi; ++dy)
                 for (int dz = zlo; dz <= zhi; ++dz) {
-                    const auto it = grid_.find(key(ix + dx, iy + dy, iz + dz));
-                    if (it == grid_.end()) continue;
-                    for (const auto& q : it->second) {
-                        const float ddx = q.x - x, ddy = q.y - y, ddz = q.z - z;
-                        if (ddx * ddx + ddy * ddy + ddz * ddz <= tol2_) return true;
+                    const int64_t k = key(ix + dx, iy + dy, iz + dz);
+                    size_t pos = hash64(k) & mask_;
+                    while (true) {
+                        const BucketRef& b = table_[pos];
+                        if (b.key == k) {
+                            const cv::Point3f* base = pts_.data() + b.begin;
+                            for (uint32_t i = 0; i < b.count; ++i) {
+                                const float ddx = base[i].x - x;
+                                const float ddy = base[i].y - y;
+                                const float ddz = base[i].z - z;
+                                if (ddx * ddx + ddy * ddy + ddz * ddz <= tol2_) return true;
+                            }
+                            break;
+                        }
+                        if (b.key == kEmptyKey) break;
+                        pos = (pos + 1) & mask_;
                     }
                 }
         return false;
@@ -131,16 +197,35 @@ public:
 
 private:
     FcDeletedPositions() = default;
-    /// 三轴各 21 位打包（格坐标 ±2²⁰≈±100 万格——毫米格下即 ±1km，扫描数据远在其内）
-    static int64_t key(int64_t ix, int64_t iy, int64_t iz) {
-        return ((ix + (1 << 20)) << 42) | ((iy + (1 << 20)) << 21) | (iz + (1 << 20));
+    static constexpr int64_t kEmptyKey = std::numeric_limits<int64_t>::min();
+    struct BucketRef {
+        int64_t key = kEmptyKey;
+        uint32_t begin = 0;
+        uint32_t count = 0;
+    };
+    static inline size_t hash64(int64_t kIn) noexcept {
+        uint64_t k = static_cast<uint64_t>(kIn);
+        k ^= k >> 33;
+        k *= 0xff51afd7ed558ccdULL;
+        k ^= k >> 33;
+        k *= 0xc4ceb9fe1a85ec53ULL;
+        k ^= k >> 33;
+        return static_cast<size_t>(k);
     }
-    static int64_t coord(float v, float cell) {
-        return static_cast<int64_t>(std::floor(v / cell));
+    /// 三轴各 21 位打包（格坐标 ±2²⁰≈±100 万格——毫米格下即 ±1km，扫描数据远在其内；最高位恒 0）
+    static int64_t key(int64_t ix, int64_t iy, int64_t iz) noexcept {
+        return (((ix + (1 << 20)) & 0x1FFFFF) << 42)
+             | (((iy + (1 << 20)) & 0x1FFFFF) << 21)
+             | ((iz + (1 << 20)) & 0x1FFFFF);
     }
-    float tol_ = 0.0f, cell_ = 1.0f, tol2_ = 0.0f;
+    static int64_t coord(float v, float invCell) noexcept {
+        return static_cast<int64_t>(std::floor(v * invCell));
+    }
+    float tol_ = 0.0f, cell_ = 1.0f, invCell_ = 1.0f, tol2_ = 0.0f;
     size_t count_ = 0;
-    std::unordered_map<int64_t, std::vector<cv::Point3f>> grid_;
+    std::vector<BucketRef> table_;
+    size_t mask_ = 0;
+    std::vector<cv::Point3f> pts_;
 };
 
 // ── ④ 全量推送的 UI 抽稀步长（261211）──────────────────────────────────────

@@ -531,6 +531,11 @@ void ScanPipeline::setLiveEditExclusions(const std::vector<cv::Point3f>& deleted
     if (fcActive_ && fcAdapter_) fcAdapter_->setLiveEditExclusions(deletedPositions, tolMm);
 }
 
+void ScanPipeline::appendLiveEditExclusions(const std::vector<cv::Point3f>& newlyDeletedPositions,
+                                            float tolMm) {
+    if (fcActive_ && fcAdapter_) fcAdapter_->appendLiveEditExclusions(newlyDeletedPositions, tolMm);
+}
+
 LaserEditLedger ScanPipeline::sealedLaserEditLedger() const {
     return fcAdapter_ ? fcAdapter_->sealedLaserEditLedger() : LaserEditLedger{};
 }

@@ -233,10 +233,15 @@ MainWindow::MainWindow(AppContext* appCtx, QWidget *parent) : QMainWindow(parent
                         "全局优化中（%1%）——%2</div>"))
                                                .arg(percent)
                                                .arg(QString::fromStdString(stage)));
-                if (percent >= 100) {               // 完成（点云入库后）——延迟一拍关
-                    QMetaObject::invokeMethod(this, [this]() {
-                        if (m_finalBADlg) { m_finalBADlg->close(); m_finalBADlg = nullptr; }
-                    }, Qt::QueuedConnection);
+                if (percent >= 100) {
+                    // 261213：GlobalOptim 100% 后 ScanWorkflow 还有飞点过滤/落库/切回 Standby，
+                    // 此处不再提前关弹窗（否则用户以为已完成、立刻点后处理会被 CommandGate 拒在
+                    // ScanMarkerLaser 态），交由下方 sessionEnded（已切 Standby 后）统一关闭
+                    m_finalBADlg->setLabelText(QStringLiteral(
+                        "<div style='color:#8B1A2B; font-weight:bold; font-size:15px;'>"
+                        "全局优化</div>"
+                        "<div style='color:#444; font-size:14px; padding-top:6px;'>"
+                        "全局优化完成（100%）——正在收尾入库…</div>"));
                 }
             }, Qt::QueuedConnection);
         });
@@ -671,6 +676,8 @@ MainWindow::MainWindow(AppContext* appCtx, QWidget *parent) : QMainWindow(parent
                             // 261206 重置＝全部数据丢弃：圈选补删的隐藏点批次与全量点缓存同清
                             m_lassoHiddenBatches.clear();
                             m_lassoFullCloud.clear();
+                            m_syncedHiddenBatchCount = 0;
+                            m_syncedViewLaserDelCount = 0;
                             if (m_markerRootItem) {
                                 while (m_markerRootItem->childCount() > 0)
                                     m_markerRootItem->removeChild(m_markerRootItem->child(0));
@@ -1469,6 +1476,8 @@ void MainWindow::sealEditsAfterResume(bool deletionsSealed) {
     m_3dView->forgetDeleteHistory();
     m_lassoHiddenBatches.clear();
     m_lassoFullCloud.clear();
+    m_syncedHiddenBatchCount = 0;
+    m_syncedViewLaserDelCount = 0;
     syncEditDeletionsToWarehouse("续采定案");
 }
 
@@ -1476,26 +1485,62 @@ void MainWindow::sealEditsAfterResume(bool deletionsSealed) {
 void MainWindow::syncEditDeletionsToWarehouse(const char* cause) {
     auto* pcb = m_appCtx ? m_appCtx->pointCloudBuffer() : nullptr;
     if (!m_3dView || !pcb) return;
-    const size_t shownCnt = m_3dView->laserDeletedPositions().size();
-    // 261206：含圈内未上屏的补删批次（显示减负隐藏的点）
-    const auto cvPos = editDeletedPositionsUnion();
-    const size_t hiddenCnt = cvPos.size() > shownCnt ? cvPos.size() - shownCnt : 0;
     // 261212 同步容差与终局 LaserEditLedger 同口径：max(0.5mm, 0.75×当前体素格长)
     float editTolMm = 0.5f;
     if (auto* dmTol = m_appCtx ? m_appCtx->deviceManager() : nullptr) {
         const float vx = static_cast<float>(dmTol->voxelLadderValue());
         if (vx > 0.0f && vx * 0.75f > editTolMm) editTolMm = vx * 0.75f;
     }
-    const size_t removed = pcb->syncEditExclusions(cvPos, editTolMm);
-    // 261206 同一全集同步给实时链：融合算子里的点云不随圈选删除而变——M 停采（链保活）
-    // 后 M 启采续跑期间的推送会把已删点重新画出来；实时推送按已删位置过滤（同容差）
-    if (auto* swLive = m_appCtx ? m_appCtx->scanWorkflow() : nullptr)
-        swLive->setLiveLaserEditExclusions(cvPos, editTolMm);
+
+    const auto viewPos = m_3dView->laserDeletedPositions();
+    const size_t shownCnt = viewPos.size();
+    const bool tryIncremental =
+        (cause && std::strcmp(cause, "圈选删除") == 0)
+        && shownCnt >= m_syncedViewLaserDelCount
+        && m_lassoHiddenBatches.size() >= m_syncedHiddenBatchCount;
+
+    size_t removed = 0;
+    size_t hiddenCnt = 0;
+    if (tryIncremental) {
+        // 261213 增量快路径（正常圈选删除只增不减）：仅提取本次新增的批次与视图点，
+        // 走 appendEditExclusions / appendLiveLaserEditExclusions，避免重复拷贝和重排千万级历史位置
+        size_t deltaCount = shownCnt - m_syncedViewLaserDelCount;
+        for (size_t b = m_syncedHiddenBatchCount; b < m_lassoHiddenBatches.size(); ++b)
+            deltaCount += m_lassoHiddenBatches[b].positions.size() / 3;
+        std::vector<cv::Point3f> deltaPos;
+        deltaPos.reserve(deltaCount);
+        for (size_t i = m_syncedViewLaserDelCount; i < shownCnt; ++i)
+            deltaPos.emplace_back(viewPos[i].x(), viewPos[i].y(), viewPos[i].z());
+        for (size_t b = m_syncedHiddenBatchCount; b < m_lassoHiddenBatches.size(); ++b) {
+            const auto& flat = m_lassoHiddenBatches[b].positions;
+            for (size_t i = 0; i + 2 < flat.size(); i += 3)
+                deltaPos.emplace_back(flat[i], flat[i + 1], flat[i + 2]);
+        }
+        m_syncedViewLaserDelCount = shownCnt;
+        m_syncedHiddenBatchCount = m_lassoHiddenBatches.size();
+        hiddenCnt = deltaPos.size() > (shownCnt > 0 ? shownCnt : 0) ? deltaPos.size() : deltaCount;
+        if (!deltaPos.empty()) {
+            removed = pcb->appendEditExclusions(deltaPos, editTolMm);
+            if (auto* swLive = m_appCtx ? m_appCtx->scanWorkflow() : nullptr)
+                swLive->appendLiveLaserEditExclusions(deltaPos, editTolMm);
+        }
+    } else {
+        // 全量路径（Ctrl+Z 撤销 / 续采定案 / 关闭会话）：按撤销账本收敛并全量对齐
+        const auto cvPos = editDeletedPositionsUnion();
+        hiddenCnt = cvPos.size() > shownCnt ? cvPos.size() - shownCnt : 0;
+        m_syncedViewLaserDelCount = shownCnt;
+        m_syncedHiddenBatchCount = m_lassoHiddenBatches.size();
+        removed = pcb->syncEditExclusions(cvPos, editTolMm);
+        // 261206 同一全集同步给实时链（惰性建索引，暂停期零建表开销）
+        if (auto* swLive = m_appCtx ? m_appCtx->scanWorkflow() : nullptr)
+            swLive->setLiveLaserEditExclusions(cvPos, editTolMm);
+    }
     if (removed > 0)
         JMW_LOG_WARN("app-MainWindow",
-            "[编辑真删] 来源={}：三维视图已删激光位置 {} 个（另含圈内未上屏补删 {} 个）→ "
+            "[编辑真删] 来源={}（{}）：三维视图已删激光位置 {} 个（本次增量/补删 {} 个）→ "
             "仓库本次真删 {} 点（仓库余 {} 点）——导出口径与显示一致",
-            cause, shownCnt, hiddenCnt, removed, pcb->getTotalPointCount());
+            cause, tryIncremental ? "增量" : "全量", shownCnt, hiddenCnt, removed,
+            pcb->getTotalPointCount());
     // 点云计数刷新（仓库计数为准——261205 起显示级删除即改仓库；261212 与系统信息同步）
     const size_t unifiedCount = effectiveCloudPointCount();
     if (m_cloudItem001)
@@ -3274,6 +3319,8 @@ QWidget *MainWindow::createToolBar()
                     // 261206 隐藏点批次随之出账（已在上面的同步与排除集里生效）
                     m_lassoHiddenBatches.clear();
                     m_lassoFullCloud.clear();
+                    m_syncedHiddenBatchCount = 0;
+                    m_syncedViewLaserDelCount = 0;
                     const auto pending = m_3dView->pendingMarkerDeleteIndices();
                     if (!pending.empty()) {
                         auto* sw = m_appCtx ? m_appCtx->scanWorkflow() : nullptr;

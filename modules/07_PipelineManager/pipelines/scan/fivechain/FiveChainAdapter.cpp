@@ -3330,6 +3330,8 @@ Scanner::Result FiveChainAdapter::startRealtime(
             liveDeleted_.reset();
             liveDeletedPositions_.clear();
             liveDeletedBeforeCount_ = 0;
+            liveDeletedDirty_ = false;
+            ++liveDeletedGen_;
             sealedEdits_ = LaserEditLedger{};
         }
         {
@@ -4489,13 +4491,9 @@ void FiveChainAdapter::renderPushIfDue(bool forceFull) {
     //（周期性 fullEvery／暂停／收尾）会把已删的旧点重新画出来。只滤「登记待删集时已在融合
     // 云里的旧点」（下标 < 登记时的融合点数）——之后新长出来的点不在删除之列；续采定案时
     // 旧点已从融合算子移除，待删集清空，本过滤随之不再生效。仓库侧另有同款记忆
-    std::shared_ptr<const fc::FcDeletedPositions> deleted;
     size_t deletedBeforeCount = 0;
-    {
-        std::lock_guard<std::mutex> lk(liveDeletedMtx_);
-        deleted = liveDeleted_;
-        deletedBeforeCount = liveDeletedBeforeCount_;
-    }
+    std::shared_ptr<const fc::FcDeletedPositions> deleted =
+        ensureLiveDeletedIndex(nullptr, nullptr, &deletedBeforeCount);
     const size_t nAll = fusedXyz.size() / 3;
     const bool filterOn = deleted && !deleted->empty() && nAll > 0;
     std::vector<uint8_t> keep;                      // 与下载段逐点对齐（filterOn 时有效）
@@ -4644,7 +4642,7 @@ Scanner::Result FiveChainAdapter::resumeRealtime() {
     bool pendingLeft = false;
     {
         std::lock_guard<std::mutex> lk(liveDeletedMtx_);
-        pendingLeft = liveDeleted_ && !liveDeleted_->empty();
+        pendingLeft = !liveDeletedPositions_.empty();
     }
     lastResumeSealed_.store(sealed && !pendingLeft, std::memory_order_release);
     bridge_->paused.store(false, std::memory_order_release);
@@ -4665,14 +4663,60 @@ Scanner::Result FiveChainAdapter::resumeRealtime() {
     return Scanner::Result::ok(wasPaused ? "五链续采：链保活，原链续跑" : "五链续采：链在运行");
 }
 
+std::shared_ptr<const fc::FcDeletedPositions> FiveChainAdapter::ensureLiveDeletedIndex(
+    uint64_t* genOut, std::vector<cv::Point3f>* positionsOut, size_t* beforeCountOut) {
+    std::vector<cv::Point3f> snapPos;
+    float tol = 0.0f;
+    uint64_t snapGen = 0;
+    {
+        std::lock_guard<std::mutex> lk(liveDeletedMtx_);
+        if (beforeCountOut) *beforeCountOut = liveDeletedBeforeCount_;
+        if (genOut) *genOut = liveDeletedGen_;
+        if (!liveDeletedDirty_) {
+            if (positionsOut) *positionsOut = liveDeletedPositions_;
+            return liveDeleted_;
+        }
+        snapPos = liveDeletedPositions_;
+        tol = liveDeletedTolMm_;
+        snapGen = liveDeletedGen_;
+    }
+    auto built = fc::FcDeletedPositions::build(snapPos, tol);
+    {
+        std::lock_guard<std::mutex> lk(liveDeletedMtx_);
+        if (liveDeletedGen_ == snapGen) {
+            liveDeleted_ = built;
+            liveDeletedDirty_ = false;
+        }
+    }
+    if (positionsOut) *positionsOut = std::move(snapPos);
+    return built;
+}
+
 void FiveChainAdapter::setLiveEditExclusions(const std::vector<cv::Point3f>& deletedPositions,
                                              float tolMm) {
-    auto ex = fc::FcDeletedPositions::build(deletedPositions, tolMm);
+    // 261213 惰性建表：暂停编辑期连续圈选不再在 UI 线程每次重建千万级哈希表（省 1.6s/次），
+    // 只记位置并置脏；真正推流过滤或续采定案时再按需 O(N) 建一次
     std::lock_guard<std::mutex> lk(liveDeletedMtx_);
-    liveDeleted_ = std::move(ex);
+    liveDeleted_.reset();
     liveDeletedPositions_ = deletedPositions;
     liveDeletedTolMm_ = tolMm;
+    liveDeletedDirty_ = !liveDeletedPositions_.empty();
+    ++liveDeletedGen_;
     // 登记时刻的融合点数：过滤只对下标小于它的旧点（之后新长出来的点不在删除之列）
+    liveDeletedBeforeCount_ = fuse_ ? fuse_->GetFusedPointCount() : 0;
+}
+
+void FiveChainAdapter::appendLiveEditExclusions(
+    const std::vector<cv::Point3f>& newlyDeletedPositions, float tolMm) {
+    if (newlyDeletedPositions.empty()) return;
+    std::lock_guard<std::mutex> lk(liveDeletedMtx_);
+    liveDeleted_.reset();
+    liveDeletedPositions_.insert(liveDeletedPositions_.end(),
+                                 newlyDeletedPositions.begin(), newlyDeletedPositions.end());
+    if (tolMm > liveDeletedTolMm_ || liveDeletedPositions_.size() == newlyDeletedPositions.size())
+        liveDeletedTolMm_ = tolMm;
+    liveDeletedDirty_ = true;
+    ++liveDeletedGen_;
     liveDeletedBeforeCount_ = fuse_ ? fuse_->GetFusedPointCount() : 0;
 }
 
@@ -4710,13 +4754,10 @@ bool FiveChainAdapter::downloadFusedAll(std::vector<float>& out) {
 // 静默态调用（暂停排水后：收割线程阻塞在 collect、融合线程空闲）。
 // ---------------------------------------------------------------------------
 bool FiveChainAdapter::sealPendingDeletions() {
-    std::shared_ptr<const fc::FcDeletedPositions> pending;
+    uint64_t snapGen = 0;
     std::vector<cv::Point3f> positions;
-    {
-        std::lock_guard<std::mutex> lk(liveDeletedMtx_);
-        pending = liveDeleted_;
-        positions = liveDeletedPositions_;
-    }
+    std::shared_ptr<const fc::FcDeletedPositions> pending =
+        ensureLiveDeletedIndex(&snapGen, &positions, nullptr);
     if (!pending || pending->empty()) return false;
     if (!waitDrained(1500)) {
         JMW_LOG_WARN("07-FiveChain",
@@ -4784,17 +4825,20 @@ bool FiveChainAdapter::sealPendingDeletions() {
         std::lock_guard<std::mutex> lk(liveDeletedMtx_);
         // 复核：定案期间（排水等待可达 1.5s）界面若又同步过（再删/撤销），以新的一份为准继续
         // 留作待定案——本次只定案开头取的快照
-        if (liveDeleted_ != pending)
+        const bool updatedDuringSeal = (liveDeletedGen_ != snapGen);
+        if (updatedDuringSeal)
             JMW_LOG_WARN("07-FiveChain",
                 "[FiveChainAdapter] 删除定案: 期间待删集有更新（现 {} 个位置）——新的一份留待下次续采定案",
-                liveDeleted_ ? liveDeleted_->size() : 0);
+                liveDeletedPositions_.size());
         // 删除账按融合算子的实际体素建格（重放查表须用同一口径）
         sealedEdits_.voxelSizeMm = fuse_
             ? static_cast<double>(fuse_->GetParams().voxelSize) : static_cast<double>(cfg_.voxelSizeMm);
         sealedEdits_.add(positions, watermark, liveDeletedTolMm_);
-        liveDeleted_ = (liveDeleted_ == pending) ? nullptr : liveDeleted_;
-        if (liveDeleted_ == nullptr) {
+        if (!updatedDuringSeal) {
+            liveDeleted_.reset();
             liveDeletedPositions_.clear();
+            liveDeletedDirty_ = false;
+            ++liveDeletedGen_;
         } else {
             // 新的一份留着：压缩后下标前移，把「旧点」水位压到当前融合点数
             liveDeletedBeforeCount_ = std::min(liveDeletedBeforeCount_,
@@ -4855,7 +4899,7 @@ FiveChainAdapter::ResumeStats FiveChainAdapter::resumeStats() const {
     s.idRestarts = bridge_ ? bridge_->sessionIds.restarts() : 0;
     {
         std::lock_guard<std::mutex> lk(liveDeletedMtx_);
-        s.deletedPositions = liveDeleted_ ? liveDeleted_->size() : 0;
+        s.deletedPositions = liveDeletedPositions_.size();
         s.sealedGroups = sealedEdits_.groupCount();
     }
     return s;

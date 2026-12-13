@@ -86,6 +86,8 @@ public:
     /// 261206 实时推送显示侧过滤：已删激光位置全集同步给实时链（与仓库 syncEditExclusions
     /// 同源同容差；链未运行＝空操作）
     void setLiveEditExclusions(const std::vector<cv::Point3f>& deletedPositions, float tolMm);
+    /// 261213 增量追加待定案已删位置（暂停编辑态快路径）
+    void appendLiveEditExclusions(const std::vector<cv::Point3f>& newlyDeletedPositions, float tolMm);
     /// 261206 已定案的删除账（续采时定案的删除带帧水位——关闭会话的重放只对此前的帧
     /// 排除；02 终局遍与未定案的删除合并后交给 GlobalOptimObject）。链未装配＝空账；
     /// 停链后仍可取（账随适配器存活到会话对象销毁）

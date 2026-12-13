@@ -194,6 +194,9 @@ public:
     /// 已删位置（不放回）、进「删除账」只对此刻之前的帧生效——此后不动扫描仪重扫，已删
     /// 区域的点能重新出来
     void setLiveEditExclusions(const std::vector<cv::Point3f>& deletedPositions, float tolMm);
+    /// 261213 增量追加实时链待定案已删位置（暂停编辑态快路径：零全量拷贝、零即时建索引，
+    /// 索引在真正需要过滤推送或续采定案时按需惰性构建一次）
+    void appendLiveEditExclusions(const std::vector<cv::Point3f>& newlyDeletedPositions, float tolMm);
     /// 已定案的删除账（关闭会话的重放按帧水位排除；02 终局遍取用，与未定案的删除合并）
     LaserEditLedger sealedLaserEditLedger() const;
     /// 最近一次 resumeRealtime 是否做了删除定案（有待定案的删除且成功移除）。app 据此决定
@@ -275,10 +278,15 @@ private:
     std::atomic<uint64_t> collectorProcessed_{0};   // 收割线程已收割帧数（与桥 taken 相等＝链内已排空）
     std::atomic<bool> pauseFullPushPending_{false}; // 261213 暂停排水超时兜底：收割完最后在飞帧立刻补全量同步仓库
     mutable std::mutex liveDeletedMtx_;             // liveDeleted_ 读写互斥（UI 线程写/收割线程读）
-    std::shared_ptr<const fc::FcDeletedPositions> liveDeleted_;   // 已删位置索引（空＝不过滤）
+    std::shared_ptr<const fc::FcDeletedPositions> liveDeleted_;   // 已删位置索引（惰性构建；空＝未建或无删）
     std::vector<cv::Point3f> liveDeletedPositions_;                // 同上——待定案的已删位置（定案时入删除账）
     size_t liveDeletedBeforeCount_ = 0;                            // 登记待删集时的融合点数（过滤只对下标小于它的旧点）
     float liveDeletedTolMm_ = 0.5f;                                // 待删集容差（定案时带进删除账）
+    bool liveDeletedDirty_ = false;                                // 261213 惰性建表脏标志（暂停期连续圈选不建表）
+    uint64_t liveDeletedGen_ = 0;                                  // 261213 版本代号（替代指针比较判并发更新）
+    std::shared_ptr<const fc::FcDeletedPositions> ensureLiveDeletedIndex(
+        uint64_t* genOut = nullptr, std::vector<cv::Point3f>* positionsOut = nullptr,
+        size_t* beforeCountOut = nullptr);
     LaserEditLedger sealedEdits_;                                  // 已定案的删除账（带帧水位；02 终局遍取用）
     std::atomic<bool> lastResumeSealed_{false};                    // 最近一次续采是否做了删除定案
     // 261205 启停互斥：startRealtime/stopRealtime 串行化——两条停止路径（M 键停采

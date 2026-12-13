@@ -410,6 +410,42 @@ TEST(PostProcessGolden, ContractBasicsAllOps) {
     bp.Destroy(); hf.Destroy(); sr.Destroy();
 }
 
+// 261213 回归：大包围盒（1000mm 跨度）＋极细点距（0.1mm）下稀疏哈希 UniGrid 不溢出/不 OOM
+//（旧版 3D 稠密数组 cellStart[gx*gy*gz] 在此场景要分配 370 亿格＝148GB，直接抛 _Xlength 崩溃）
+TEST(PostProcessGolden, NormalEstLargeBboxFineSpacingDoesNotOverflow) {
+    calib::IndexedMesh mesh;
+    const int side = 20;
+    const float step = 0.1f;
+    // 两块相距 1000mm 的 0.1mm 精细平面片（总计 800 点，包围盒 1000×1000×1000mm）
+    auto addPatch = [&](float ox, float oy, float oz) {
+        for (int iy = 0; iy < side; ++iy) {
+            for (int ix = 0; ix < side; ++ix) {
+                mesh.xyz.push_back(ox + ix * step);
+                mesh.xyz.push_back(oy + iy * step);
+                mesh.xyz.push_back(oz);
+                mesh.normals.push_back(0.0f);
+                mesh.normals.push_back(0.0f);
+                mesh.normals.push_back(1.0f);
+            }
+        }
+    };
+    addPatch(0.0f, 0.0f, 0.0f);
+    addPatch(1000.0f, 1000.0f, 1000.0f);
+
+    calib::MeshNormalEstParams prm;
+    prm.knownSpacingMm = 0.1f;
+    calib::MeshNormalEst ne(prm);
+    const auto r = ne.Execute(mesh);
+    ASSERT_TRUE(r.success) << r.message;
+    ASSERT_EQ(mesh.normals.size(), mesh.xyz.size());
+    size_t goodZ = 0;
+    for (size_t i = 0; i < mesh.vertexCount(); ++i) {
+        const float nz = mesh.normals[3 * i + 2];
+        if (nz > 0.99f) ++goodZ;
+    }
+    EXPECT_GT(goodZ, mesh.vertexCount() * 9 / 10) << "两块平面法线均应朝 +Z";
+}
+
 // ============================================================
 // 3.5) 阶段 0 法线对拍（NE 已实装即激活；不依赖 BPV 进度）
 // ============================================================

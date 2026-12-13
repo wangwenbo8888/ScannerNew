@@ -38,66 +38,167 @@ constexpr size_t kGateSamples = 2000;
 constexpr int    kGateK = 10;
 
 // ============================================================
-// CSR 均匀栅格（CPU，沙盒 UniformGrid 语义等价实现）
+// 稀疏开放寻址哈希 CSR 栅格（261213 替换 3D 稠密数组 UniGrid）：
+//   旧版 cellStart[gx*gy*gz] 在 0.1mm 900 万点云下需要 15~28 亿格子（12~22GB 空气内存）
+//   且 32-bit int 索引溢出 / 抛 vector::_Xlength 崩溃。
+//   稀疏哈希 CSR 仅给非空体素分配桶（~15MB），零 32-bit 溢出，邻域语义 100% 数值等价。
 // ============================================================
 struct UniGrid {
-    double bbMinX = 0, bbMinY = 0, bbMinZ = 0, cell = 1.0;
-    int gx = 1, gy = 1, gz = 1;
-    std::vector<int> cellStart;   // (gx*gy*gz + 1)
-    std::vector<int> entries;     // 按格排序的点索引
+    struct Bucket {
+        int32_t x = 0, y = 0, z = 0;
+        uint32_t begin = 0, count = 0;
+        uint8_t occupied = 0;
+    };
 
-    int cellOf(const double* p) const {
-        int cx = std::max(0, std::min(gx - 1, (int)((p[0] - bbMinX) / cell)));
-        int cy = std::max(0, std::min(gy - 1, (int)((p[1] - bbMinY) / cell)));
-        int cz = std::max(0, std::min(gz - 1, (int)((p[2] - bbMinZ) / cell)));
-        return (cx * gy + cy) * gz + cz;
+    double bbMinX = 0, bbMinY = 0, bbMinZ = 0, cell = 1.0, invCell = 1.0;
+    int32_t minCx = 0, maxCx = 0, minCy = 0, maxCy = 0, minCz = 0, maxCz = 0;
+    std::vector<Bucket> table;
+    size_t mask = 0;
+    std::vector<uint32_t> occupiedSlots;
+    std::vector<int> entries;     // 按非空格连续排列的点索引
+
+    static inline size_t hashCell(int32_t x, int32_t y, int32_t z) noexcept {
+        uint64_t h = static_cast<uint64_t>(static_cast<uint32_t>(x)) * 0x9E3779B97F4A7C15ULL
+                   ^ static_cast<uint64_t>(static_cast<uint32_t>(y)) * 0xBF58476D1CE4E5B9ULL
+                   ^ static_cast<uint64_t>(static_cast<uint32_t>(z)) * 0x94D049BB133111EBULL;
+        h ^= h >> 30; h *= 0xBF58476D1CE4E5B9ULL;
+        h ^= h >> 27; h *= 0x94D049BB133111EBULL;
+        h ^= h >> 31;
+        return static_cast<size_t>(h);
+    }
+
+    static inline int32_t clampCoord(double v) noexcept {
+        if (!std::isfinite(v)) return 0;
+        if (v < -2.0e9) return -2000000000;
+        if (v >  2.0e9) return  2000000000;
+        return static_cast<int32_t>(std::floor(v));
     }
 
     void build(const double* xyz, size_t n, double cellSize) {
-        double mn[3] = {xyz[0], xyz[1], xyz[2]}, mx[3] = {xyz[0], xyz[1], xyz[2]};
-        for (size_t i = 0; i < n; ++i) {
-            for (int k = 0; k < 3; ++k) {
-                mn[k] = std::min(mn[k], xyz[3 * i + k]);
-                mx[k] = std::max(mx[k], xyz[3 * i + k]);
-            }
+        table.clear();
+        occupiedSlots.clear();
+        entries.clear();
+        mask = 0;
+        if (n == 0) return;
+
+        double mn[3] = {xyz[0], xyz[1], xyz[2]};
+        for (size_t i = 1; i < n; ++i) {
+            for (int k = 0; k < 3; ++k) mn[k] = std::min(mn[k], xyz[3 * i + k]);
         }
         bbMinX = mn[0]; bbMinY = mn[1]; bbMinZ = mn[2];
-        cell = std::max(cellSize, 1e-12);
-        gx = std::max(1, (int)((mx[0] - mn[0]) / cell) + 1);
-        gy = std::max(1, (int)((mx[1] - mn[1]) / cell) + 1);
-        gz = std::max(1, (int)((mx[2] - mn[2]) / cell) + 1);
-        const size_t nc = (size_t)gx * gy * gz;
-        cellStart.assign(nc + 1, 0);
-        std::vector<int> cellOfIdx(n);
+        cell = std::max(cellSize, 1e-6);
+        invCell = 1.0 / cell;
+
+        size_t cap = 64;
+        const size_t initTarget = std::max<size_t>(64, n / 4);
+        while (cap < initTarget && cap < (size_t(1) << 28)) cap <<= 1;
+        table.assign(cap, Bucket{});
+        mask = cap - 1;
+
+        auto rehash = [&](size_t newCap) {
+            std::vector<Bucket> nt(newCap);
+            const size_t nm = newCap - 1;
+            for (const auto& b : table) {
+                if (!b.occupied) continue;
+                size_t pos = hashCell(b.x, b.y, b.z) & nm;
+                while (nt[pos].occupied) pos = (pos + 1) & nm;
+                nt[pos] = b;
+            }
+            table.swap(nt);
+            mask = nm;
+        };
+
+        minCx = minCy = minCz = std::numeric_limits<int32_t>::max();
+        maxCx = maxCy = maxCz = std::numeric_limits<int32_t>::min();
+        size_t uniq = 0;
         for (size_t i = 0; i < n; ++i) {
-            int c = cellOf(xyz + 3 * i);
-            cellOfIdx[i] = c;
-            ++cellStart[c + 1];
+            const int32_t cx = clampCoord((xyz[3 * i + 0] - bbMinX) * invCell);
+            const int32_t cy = clampCoord((xyz[3 * i + 1] - bbMinY) * invCell);
+            const int32_t cz = clampCoord((xyz[3 * i + 2] - bbMinZ) * invCell);
+            if (cx < minCx) minCx = cx; if (cx > maxCx) maxCx = cx;
+            if (cy < minCy) minCy = cy; if (cy > maxCy) maxCy = cy;
+            if (cz < minCz) minCz = cz; if (cz > maxCz) maxCz = cz;
+            if ((uniq + 1) * 10 > table.size() * 6) rehash(table.size() << 1);
+            size_t pos = hashCell(cx, cy, cz) & mask;
+            while (true) {
+                Bucket& b = table[pos];
+                if (!b.occupied) {
+                    b.x = cx; b.y = cy; b.z = cz; b.count = 1; b.occupied = 1;
+                    ++uniq;
+                    break;
+                }
+                if (b.x == cx && b.y == cy && b.z == cz) {
+                    ++b.count;
+                    break;
+                }
+                pos = (pos + 1) & mask;
+            }
         }
-        for (size_t c = 0; c < nc; ++c) cellStart[c + 1] += cellStart[c];
+
+        occupiedSlots.reserve(uniq);
+        uint32_t off = 0;
+        for (size_t s = 0; s < table.size(); ++s) {
+            if (!table[s].occupied) continue;
+            occupiedSlots.push_back(static_cast<uint32_t>(s));
+            table[s].begin = off;
+            off += table[s].count;
+            table[s].count = 0;
+        }
         entries.resize(n);
-        std::vector<int> cursor(cellStart.begin(), cellStart.end() - 1);
-        for (size_t i = 0; i < n; ++i)
-            entries[(size_t)cursor[cellOfIdx[i]]++] = (int)i;
+        for (size_t i = 0; i < n; ++i) {
+            const int32_t cx = clampCoord((xyz[3 * i + 0] - bbMinX) * invCell);
+            const int32_t cy = clampCoord((xyz[3 * i + 1] - bbMinY) * invCell);
+            const int32_t cz = clampCoord((xyz[3 * i + 2] - bbMinZ) * invCell);
+            size_t pos = hashCell(cx, cy, cz) & mask;
+            while (!(table[pos].x == cx && table[pos].y == cy && table[pos].z == cz))
+                pos = (pos + 1) & mask;
+            Bucket& b = table[pos];
+            entries[b.begin + b.count++] = static_cast<int>(i);
+        }
     }
 
-    /// 半径检索：按 [p−r, p+r] 盒裁剪计算格范围（任意 r ≤ cell 或 r > cell 均正确）
+    /// 半径检索：按 [p−r, p+r] 盒裁剪计算格范围（任意 r ≤ cell 或 r > cell 均正确且零溢出）
     template <typename F>
     void forNeighbors(const double* p, double r, F&& fn) const {
+        if (table.empty()) return;
         const double r2 = r * r;
-        int cx0 = (int)std::floor((p[0] - r - bbMinX) / cell), cx1 = (int)std::floor((p[0] + r - bbMinX) / cell);
-        int cy0 = (int)std::floor((p[1] - r - bbMinY) / cell), cy1 = (int)std::floor((p[1] + r - bbMinY) / cell);
-        int cz0 = (int)std::floor((p[2] - r - bbMinZ) / cell), cz1 = (int)std::floor((p[2] + r - bbMinZ) / cell);
-        cx0 = std::max(0, cx0); cx1 = std::min(gx - 1, cx1);
-        cy0 = std::max(0, cy0); cy1 = std::min(gy - 1, cy1);
-        cz0 = std::max(0, cz0); cz1 = std::min(gz - 1, cz1);
-        for (int z = cz0; z <= cz1; ++z)
-            for (int y = cy0; y <= cy1; ++y)
-                for (int x = cx0; x <= cx1; ++x) {
-                    const int c = (x * gy + y) * gz + z;
-                    for (int e = cellStart[c]; e < cellStart[c + 1]; ++e)
-                        fn(entries[e], r2);
-                }
+        int32_t cx0 = std::max(minCx, clampCoord((p[0] - r - bbMinX) * invCell));
+        int32_t cx1 = std::min(maxCx, clampCoord((p[0] + r - bbMinX) * invCell));
+        int32_t cy0 = std::max(minCy, clampCoord((p[1] - r - bbMinY) * invCell));
+        int32_t cy1 = std::min(maxCy, clampCoord((p[1] + r - bbMinY) * invCell));
+        int32_t cz0 = std::max(minCz, clampCoord((p[2] - r - bbMinZ) * invCell));
+        int32_t cz1 = std::min(maxCz, clampCoord((p[2] + r - bbMinZ) * invCell));
+        if (cx0 > cx1 || cy0 > cy1 || cz0 > cz1) return;
+
+        const double spanX = static_cast<double>(cx1) - static_cast<double>(cx0) + 1.0;
+        const double spanY = static_cast<double>(cy1) - static_cast<double>(cy0) + 1.0;
+        const double spanZ = static_cast<double>(cz1) - static_cast<double>(cz0) + 1.0;
+        const double qCells = spanX * spanY * spanZ;
+        if (qCells <= static_cast<double>(occupiedSlots.size())) {
+            for (int32_t z = cz0; z <= cz1; ++z)
+                for (int32_t y = cy0; y <= cy1; ++y)
+                    for (int32_t x = cx0; x <= cx1; ++x) {
+                        size_t pos = hashCell(x, y, z) & mask;
+                        while (table[pos].occupied) {
+                            const Bucket& b = table[pos];
+                            if (b.x == x && b.y == y && b.z == z) {
+                                const uint32_t end = b.begin + b.count;
+                                for (uint32_t e = b.begin; e < end; ++e) fn(entries[e], r2);
+                                break;
+                            }
+                            pos = (pos + 1) & mask;
+                        }
+                    }
+        } else {
+            // 极少见的大半径环扩（孤立野点 r 扩至 1024×）：直扫非空桶，防空洞枚举卡死
+            for (uint32_t s : occupiedSlots) {
+                const Bucket& b = table[s];
+                if (b.x < cx0 || b.x > cx1 || b.y < cy0 || b.y > cy1 || b.z < cz0 || b.z > cz1)
+                    continue;
+                const uint32_t end = b.begin + b.count;
+                for (uint32_t e = b.begin; e < end; ++e) fn(entries[e], r2);
+            }
+        }
     }
 };
 
@@ -132,7 +233,8 @@ double estimateSpacing(const std::vector<double>& xyz) {
         double best = std::numeric_limits<double>::max();
         grid.forNeighbors(p, volSpacing * 4.0, [&](int j, double) {
             if ((size_t)j == si) return;
-            best = std::min(best, dotDist2(p, xyz.data() + 3 * j));
+            const double d2 = dotDist2(p, xyz.data() + 3 * j);
+            if (d2 > 1e-12) best = std::min(best, d2);   // 261213 忽略重合点防点距坍缩近零
         });
         nnD[s] = (best < std::numeric_limits<double>::max()) ? std::sqrt(best) : 0.0;
     }

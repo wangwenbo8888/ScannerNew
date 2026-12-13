@@ -66,6 +66,11 @@ public:
     /// 新点（五链融合云不做物理移除，全量推送会把被删点带回）。beginCloudSession()/
     /// clear() 清空记忆（新会话重扫的区域可正常入仓）。返回本次移出的点数；写锁内完成。
     size_t syncEditExclusions(const std::vector<cv::Point3f>& deletedPositions, float tolMm);
+    /// 261213 增量追加编辑删除（正常圈选删除快路径）：只为「本次新增被删位置」建临时小表过滤
+    /// 仓库剩余点，不再把历史累计千万级已删位置全量重建/排序一遍；历史位置仅追加到原始表并置脏，
+    /// 待后续 pushSessionCloud/appendSessionCloud 真需要时再 O(N) 惰性建全表。
+    /// 若 tolMm 大于已有容差则自动退回全量重同步，保证语义与 syncEditExclusions 严格等价。
+    size_t appendEditExclusions(const std::vector<cv::Point3f>& newlyDeletedPositions, float tolMm);
     /// 261206 编辑删除定案（续采时调用）：已删点已从实时融合算子里真正移除，仓库忘掉
     /// 已删位置记忆与暂存点且不放回——此后重扫到同一位置的点可正常入仓；定案过的删除
     /// 不再可撤销。与 beginCloudSession() 的「记忆随会话作废」同义，但不折基线。
@@ -92,24 +97,48 @@ private:
     // 后法线长度不齐，关闭会话后的显示不带着色）。push/append/begin/clear/同步删除时重置
     size_t sessionPushedCount_ = 0;
     std::vector<uint32_t> sessionPushDroppedIdx_;
-    // 261213 模块 D：扁平 CSR＋开放寻址编辑删除粗格索引（替代 unordered_map<i64, vector>）：
-    // 1500 万已删位置内存从 3.5~5.0GB 降至 ~350MB（零每桶小 vector 堆分配），查询仍 O(1)
+    // 261213 模块 D＋提速版：扁平 CSR＋开放寻址编辑删除粗格索引（每点仅存本格 1 份，两遍 O(N)
+    // 直建零 std::sort；查询按边界距离只探邻格）。支持增量追加（appendEditExclusions 只建本次小表
+    // 过滤，历史位置记在 editExclRawPts_ 惰性建全表），杜绝连续圈选越删越慢
     static constexpr int64_t kEmptyExclKey = std::numeric_limits<int64_t>::min();
     struct ExclBucketRef {
         int64_t key = kEmptyExclKey;
         uint32_t begin = 0;
         uint32_t count = 0;
     };
-    std::vector<ExclBucketRef> editExclTable_;
-    size_t editExclMask_ = 0;
-    std::vector<cv::Point3f> editExclPts_;
-    float editExclTol2_ = 0.25f;
+    struct FlatExclIndex {
+        std::vector<ExclBucketRef> table;
+        size_t mask = 0;
+        std::vector<cv::Point3f> pts;
+        float cell = 2.0f;
+        float invCell = 0.5f;
+        float tol = 0.0f;
+        float tol2 = 0.0f;
+        void clear() {
+            table.clear();
+            mask = 0;
+            pts.clear();
+            cell = 2.0f;
+            invCell = 0.5f;
+            tol = 0.0f;
+            tol2 = 0.0f;
+        }
+        bool empty() const noexcept { return pts.empty(); }
+        void build(const std::vector<cv::Point3f>& positions, float tolMm);
+        bool contains(const cv::Point3f& p) const noexcept;
+    };
+    FlatExclIndex editExclIndex_;
+    std::vector<cv::Point3f> editExclRawPts_;
+    float editExclTol_ = 0.0f;
+    bool editExclDirty_ = false;
     void clearEditExcl_() {
-        editExclTable_.clear();
-        editExclMask_ = 0;
-        editExclPts_.clear();
+        editExclIndex_.clear();
+        editExclRawPts_.clear();
+        editExclTol_ = 0.0f;
+        editExclDirty_ = false;
     }
-    bool hasEditExcl_() const noexcept { return !editExclPts_.empty(); }
+    bool hasEditExcl_() const noexcept { return !editExclRawPts_.empty() || !editExclIndex_.empty(); }
+    void ensureEditExclIndex_();                                                         // 调用方持写锁
     struct EditQuarantine {
         cv::Point3f pos;
         cv::Vec3b color;

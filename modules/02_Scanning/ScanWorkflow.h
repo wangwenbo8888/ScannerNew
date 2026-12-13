@@ -141,6 +141,7 @@ public:
     /// FiveChainAdapter）——圈选删除不改融合算子里的点云，M 停采（链保活）后 M 启采续跑
     /// 期间的推送会把已删点重新画出来；与仓库 syncEditExclusions 同一全集、同一容差
     void setLiveLaserEditExclusions(const std::vector<cv::Point3f>& pts, float tolMm);
+    void appendLiveLaserEditExclusions(const std::vector<cv::Point3f>& newlyDeletedPts, float tolMm);
 
     /// 输出队列透传（调试注入口：SimScanSource→真融合链，2026-09-13 模拟调通；
     /// pipeline_ 未装配/已停＝nullptr——调方保证会话期访问，停止链先停注入线程）

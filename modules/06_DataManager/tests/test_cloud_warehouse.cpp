@@ -426,3 +426,39 @@ TEST(CloudWarehouse, FlatEditExclusionLargeBatchExactAndUndo) {
     EXPECT_EQ(buf.syncEditExclusions({}, 0.5f), 0u);
     EXPECT_EQ(buf.getTotalPointCount(), static_cast<int>(N));
 }
+
+// —— 19. 261213 增量追加编辑删除（appendEditExclusions）：跨 2mm 格边界＋惰性全表滤波＋撤销 ——
+TEST(CloudWarehouse, AppendEditExclusionsIncrementalLazyPushAndUndo) {
+    PointCloudBuffer buf;
+    // 特意选在 2.0mm 粗格边界两侧的点（1.95 与 2.05 跨格，距离 0.10mm < 0.5mm）
+    const cv::Point3f pBoundA(1.95f, 3.98f, 5.99f);
+    const cv::Point3f pDelA(2.05f, 4.02f, 6.01f);   // 跨 x/y/z 三轴格界，距 pBoundA ≈ 0.11mm
+    const cv::Point3f pBoundB(20.0f, 30.0f, 40.0f);
+    const cv::Point3f pKeep(100.0f, 100.0f, 100.0f);
+    const std::vector<float> fullXyz = xyzOf({pBoundA, pBoundB, pKeep});
+    buf.pushSessionCloud(fullXyz);
+    ASSERT_EQ(buf.getTotalPointCount(), 3);
+
+    // 第 1 次增量追加：跨格边界点 pBoundA 必须被删
+    EXPECT_EQ(buf.appendEditExclusions({pDelA}, 0.5f), 1u);
+    EXPECT_EQ(buf.getTotalPointCount(), 2);
+
+    // 第 2 次增量追加：删 pBoundB
+    EXPECT_EQ(buf.appendEditExclusions({pBoundB}, 0.5f), 1u);
+    EXPECT_EQ(buf.getTotalPointCount(), 1);
+    EXPECT_TRUE(hasPoint(snapshotPoints(buf), pKeep));
+
+    // 后续全量推送与增量推送：触发惰性全表重建，两批已删位置必须全部继续生效
+    buf.pushSessionCloud(fullXyz);
+    EXPECT_EQ(buf.getTotalPointCount(), 1);
+    buf.appendSessionCloud(xyzOf({pBoundA, pBoundB}));
+    EXPECT_EQ(buf.getTotalPointCount(), 1);
+
+    // 撤销第 2 批（只保留第 1 批 pDelA）：pBoundB 放回，pBoundA 仍被删
+    // 先把全集放回再测：注意上面 pushSessionCloud 没改变 quarantine（里面保留着前两批）
+    EXPECT_EQ(buf.syncEditExclusions({pDelA}, 0.5f), 0u);
+    const auto afterUndo = snapshotPoints(buf);
+    EXPECT_TRUE(hasPoint(afterUndo, pBoundB));
+    EXPECT_TRUE(hasPoint(afterUndo, pKeep));
+    EXPECT_FALSE(hasPoint(afterUndo, pBoundA));
+}

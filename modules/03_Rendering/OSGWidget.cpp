@@ -12,6 +12,7 @@
 #include <cstring>
 #include <atomic>
 #include <cmath>
+#include <thread>         // 261213 实时三角面圈选按顶点并行投影
 #include <unordered_set>  // 261018 圈选删除去重（软删计数口径）
 #include <cstdlib>        // 261205 getenv（JMW_LASER_SHADE 头灯着色开关）
 #include <filesystem>      // 261205 config/laser_shade_off.flag（现场免环境变量开关）
@@ -3995,7 +3996,10 @@ void OSGWidget::maybeAutoFrame()
     // 261114：拖拽避让改时间窗（3s）——Release 丢失（右键菜单/拖出窗）曾令
     // m_userInteracting 永久卡 true，扫描全程不再左相机取景（功能"消失"根因）
     if (!m_autoViewFit) { vfDiag("总开关关"); return; }
-    if (now - m_lastPoseViewTime < std::chrono::seconds(2)) { vfDiag("位姿跟随中让位"); return; }
+    // 261213：本会话一旦接通过左相机位姿跟随（m_lastPoseViewTime 非零），视角已由第一人称跟随＋
+    // 用户拖拽接管，暂停超 2s／停止进入全局优化／推终版时不再由 maybeAutoFrame 擅自拉回初始全局视角
+    //（直到 clearScene 新会话清零复位；纯导入/无位姿会话 m_lastPoseViewTime==0 仍照常兜底取景）
+    if (m_lastPoseViewTime.time_since_epoch().count() != 0) { vfDiag("位姿跟随已接管"); return; }
     if (m_userInteracting && now - m_lastInteractTime < std::chrono::seconds(3)) { vfDiag("交互避让"); return; }
     if (m_lastFitRadius >= 0.0 && now - m_lastFitTime < std::chrono::seconds(1)) { vfDiag("1s节流"); return; }
 
@@ -4468,19 +4472,24 @@ void OSGWidget::clearLiveEditState()
 void OSGWidget::rebuildLiveEditIndices()
 {
     if (!m_liveEditDe.valid() || m_liveEditTris.empty()) return;
-    const size_t nt = m_liveEditTris.size() / 3;
-    std::vector<uint32_t> vis;
-    vis.reserve(m_liveEditTris.size());
+    const size_t nt = std::min(m_liveEditTris.size() / 3, m_liveEditTriAlive.size());
+    const uint8_t* alive = m_liveEditTriAlive.data();
+    const uint32_t* src = m_liveEditTris.data();
     size_t aliveCnt = 0;
-    for (size_t t = 0; t < nt; ++t) {
-        if (t < m_liveEditTriAlive.size() && m_liveEditTriAlive[t]) {
-            vis.push_back(m_liveEditTris[3 * t + 0]);
-            vis.push_back(m_liveEditTris[3 * t + 1]);
-            vis.push_back(m_liveEditTris[3 * t + 2]);
-            ++aliveCnt;
+    for (size_t t = 0; t < nt; ++t) aliveCnt += alive[t] ? 1u : 0u;
+    // 261213 直接原地写入 DrawElementsUInt（省去临时 vis 向量与二次整块拷贝）
+    m_liveEditDe->resize(aliveCnt * 3);
+    if (aliveCnt > 0) {
+        uint32_t* dst = &(*m_liveEditDe)[0];
+        size_t w = 0;
+        for (size_t t = 0; t < nt; ++t) {
+            if (!alive[t]) continue;
+            dst[w + 0] = src[3 * t + 0];
+            dst[w + 1] = src[3 * t + 1];
+            dst[w + 2] = src[3 * t + 2];
+            w += 3;
         }
     }
-    m_liveEditDe->assign(vis.begin(), vis.end());
     m_liveEditDe->dirty();
     if (m_liveEditGeom.valid()) m_liveEditGeom->dirtyBound();
     m_lastMeshTriangles = aliveCnt;
@@ -4572,48 +4581,71 @@ size_t OSGWidget::hideLiveMeshTrisInLasso(const osg::Vec2Array* poly, uint64_t a
 
     const size_t nv = m_liveEditVerts.size() / 3;
     const size_t nt = m_liveEditTris.size() / 3;
-    std::vector<uint32_t> newlyHidden;
-    newlyHidden.reserve(1024);
-    // 261212 按 0.25mm 格键去重收集被藏三角面顶点（原顶点汤每顶点被 ~6 三角面共享），
-    // 同步交给删除账本，杜绝「三角面藏了但关联点没删→全局优化重放又蹦出」
-    std::unordered_set<uint64_t> seenVtxKeys;
-    if (hiddenVertsOut) {
-        hiddenVertsOut->clear();
-        seenVtxKeys.reserve(4096);
-    }
-    auto emitHiddenVtx = [&](float x, float y, float z) {
-        if (!hiddenVertsOut) return;
-        const auto qx = static_cast<uint64_t>(static_cast<int64_t>(std::floor(x * 4.0f)) & 0x1FFFFF);
-        const auto qy = static_cast<uint64_t>(static_cast<int64_t>(std::floor(y * 4.0f)) & 0x1FFFFF);
-        const auto qz = static_cast<uint64_t>(static_cast<int64_t>(std::floor(z * 4.0f)) & 0x1FFFFF);
-        const uint64_t key = (qx << 42) | (qy << 21) | qz;
-        if (seenVtxKeys.insert(key).second) {
-            hiddenVertsOut->push_back(x);
-            hiddenVertsOut->push_back(y);
-            hiddenVertsOut->push_back(z);
+    // 261213 提速：先按去重顶点并行投影一次（原按三角面每面投 4 次，每顶点被 ~6 面共享＝多算 ~18 倍），
+    // 再对三角面做 3 次字节查表，并用位图直接收集隐藏顶点（彻底省掉百万级 unordered_set 堆分配）
+    std::vector<uint8_t> vtxIn(nv, 0);
+    {
+        const float* vptr = m_liveEditVerts.data();
+        auto evalRange = [&](size_t beg, size_t end) {
+            for (size_t v = beg; v < end; ++v) {
+                vtxIn[v] = ptInside(vptr[3 * v + 0], vptr[3 * v + 1], vptr[3 * v + 2]) ? 1 : 0;
+            }
+        };
+        const unsigned hw = std::thread::hardware_concurrency();
+        const unsigned nThreads = (nv >= 100000 && hw > 1) ? std::min<unsigned>(8u, hw) : 1u;
+        if (nThreads == 1u) {
+            evalRange(0, nv);
+        } else {
+            std::vector<std::thread> workers;
+            workers.reserve(nThreads - 1);
+            const size_t chunk = (nv + nThreads - 1) / nThreads;
+            for (unsigned th = 1; th < nThreads; ++th) {
+                const size_t beg = th * chunk;
+                if (beg >= nv) break;
+                const size_t end = std::min(nv, beg + chunk);
+                workers.emplace_back([&, beg, end] { evalRange(beg, end); });
+            }
+            evalRange(0, std::min(nv, chunk));
+            for (auto& w : workers) w.join();
         }
-    };
+    }
+
+    std::vector<uint32_t> newlyHidden;
+    newlyHidden.reserve(4096);
+    std::vector<uint8_t> vtxHidden(hiddenVertsOut ? nv : 0, 0);
+    const uint32_t* tptr = m_liveEditTris.data();
+    const uint8_t* inPtr = vtxIn.data();
     for (size_t t = 0; t < nt; ++t) {
         if (!m_liveEditTriAlive[t]) continue;
-        const uint32_t i0 = m_liveEditTris[3 * t + 0];
-        const uint32_t i1 = m_liveEditTris[3 * t + 1];
-        const uint32_t i2 = m_liveEditTris[3 * t + 2];
+        const uint32_t i0 = tptr[3 * t + 0];
+        const uint32_t i1 = tptr[3 * t + 1];
+        const uint32_t i2 = tptr[3 * t + 2];
         if (i0 >= nv || i1 >= nv || i2 >= nv) continue;
-        const float x0 = m_liveEditVerts[3 * i0], y0 = m_liveEditVerts[3 * i0 + 1], z0 = m_liveEditVerts[3 * i0 + 2];
-        const float x1 = m_liveEditVerts[3 * i1], y1 = m_liveEditVerts[3 * i1 + 1], z1 = m_liveEditVerts[3 * i1 + 2];
-        const float x2 = m_liveEditVerts[3 * i2], y2 = m_liveEditVerts[3 * i2 + 1], z2 = m_liveEditVerts[3 * i2 + 2];
-        const float cx = (x0 + x1 + x2) * (1.0f / 3.0f);
-        const float cy = (y0 + y1 + y2) * (1.0f / 3.0f);
-        const float cz = (z0 + z1 + z2) * (1.0f / 3.0f);
-        if (ptInside(cx, cy, cz) || ptInside(x0, y0, z0) || ptInside(x1, y1, z1) || ptInside(x2, y2, z2)) {
+        if (inPtr[i0] | inPtr[i1] | inPtr[i2]) {
             m_liveEditTriAlive[t] = 0;
             newlyHidden.push_back(static_cast<uint32_t>(t));
-            emitHiddenVtx(x0, y0, z0);
-            emitHiddenVtx(x1, y1, z1);
-            emitHiddenVtx(x2, y2, z2);
+            if (hiddenVertsOut) {
+                vtxHidden[i0] = 1;
+                vtxHidden[i1] = 1;
+                vtxHidden[i2] = 1;
+            }
         }
     }
     if (newlyHidden.empty()) return 0;
+
+    if (hiddenVertsOut) {
+        size_t hCnt = 0;
+        for (size_t v = 0; v < nv; ++v) hCnt += vtxHidden[v] ? 1u : 0u;
+        hiddenVertsOut->clear();
+        hiddenVertsOut->reserve(hCnt * 3);
+        const float* vptr = m_liveEditVerts.data();
+        for (size_t v = 0; v < nv; ++v) {
+            if (!vtxHidden[v]) continue;
+            hiddenVertsOut->push_back(vptr[3 * v + 0]);
+            hiddenVertsOut->push_back(vptr[3 * v + 1]);
+            hiddenVertsOut->push_back(vptr[3 * v + 2]);
+        }
+    }
 
     const size_t hiddenCnt = newlyHidden.size();
     m_liveTriUndo.push_back(LiveTriUndoEntry{actionId, std::move(newlyHidden)});

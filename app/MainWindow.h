@@ -205,6 +205,8 @@ protected:
     // 圈选确认时把圈内全量点通知这里，按动作号成批登记，随仓库同步一起真删
     std::vector<float> m_lassoFullCloud;          // 最近一次圈选时的仓库全量点（交错 xyz）
     std::vector<Scanner::app::lasso_region::HiddenBatch> m_lassoHiddenBatches;   // 圈内全量点批次
+    size_t m_syncedHiddenBatchCount = 0;          // 261213 已增量同步给仓库/实时链的批次数
+    size_t m_syncedViewLaserDelCount = 0;         // 261213 已增量同步的视图激光已删点数
     /// 当前有效的「激光已删位置」全集＝视图撤销历史里的已删位置 ∪ 仍有效的隐藏点批次
     ///（先按视图撤销账本收敛）。仓库同步与终局遍排除集（02）都用它
     std::vector<cv::Point3f> editDeletedPositionsUnion();
