@@ -166,6 +166,7 @@ void OSGWidget::clearScene(){
     m_viewLocked = false;  // 解除视图锁定
     m_lastFitRadius = -1.0;   // 视角跟随基准复位（新会话重新首取景）
     m_lastFitTime = {};
+    m_lastPoseViewTime = {};  // 261213 清场同步复位位姿跟随窗（不压制新会话首取景）
     m_userInteracting = false;  // 261114：拖拽避让旗标复位——Release 丢失（右键菜单/拖出窗）会永久卡 true，maybeAutoFrame 全程短路＝「扫描中左相机视角消失」根因
     m_streamTimer->stop();
     if (m_streamFile.is_open())
@@ -3860,39 +3861,64 @@ void OSGWidget::stepSmoothCamera()
 
     const double alpha = 1.0 - std::exp(-dt / (m_camTarget.tauMs * 1e-3));
 
-    // 朝向插值：当前前向→目标前向的**最短弧**分数旋转（纯世界系——
-    // 修正版：曾用 lookAt 矩阵→四元数 slerp，那是"世界→眼"旋转，直接乘
-    // 世界前向＝空间混用，相机看向错误方向＝画面全空的根因）
+    // 朝向插值：完整 SO(3) 旋转（前向摆动 qSwing ＋ 绕目标光轴滚转 qTwist），
+    // 统一在世界系下对当前→目标相对旋转做最短弧 slerp。
+    // 261213 修复：原版只做 makeRotate(fwdCur, fwdTgt) 漏了滚转角（up）插值——
+    // 扫描持续移动时未命中 converged，画面滚转停在旧 up，停手收敛瞬间才整幅翻转。
+    // 注意 OSG 四元数乘法序：q1 * q2 先施 q1 再施 q2（osg/Quat:200），故 qFull = qSwing * qTwist
     const osg::Vec3d fwdCur = dir;
     const osg::Vec3d fwdTgt = dirT / distTgt;
-    osg::Quat qDelta;
-    qDelta.makeRotate(fwdCur, fwdTgt);
+    osg::Vec3d upCur = up - fwdCur * (up * fwdCur);
+    if (upCur.length2() < 1e-12) {
+        upCur = (std::fabs(fwdCur.z()) < 0.9) ? osg::Vec3d(0, 0, 1) : osg::Vec3d(0, 1, 0);
+        upCur -= fwdCur * (upCur * fwdCur);
+    }
+    upCur.normalize();
+    osg::Vec3d upTgt = m_camTarget.up - fwdTgt * (m_camTarget.up * fwdTgt);
+    if (upTgt.length2() < 1e-12) {
+        upTgt = (std::fabs(fwdTgt.z()) < 0.9) ? osg::Vec3d(0, 0, 1) : osg::Vec3d(0, 1, 0);
+        upTgt -= fwdTgt * (upTgt * fwdTgt);
+    }
+    upTgt.normalize();
+
+    osg::Quat qSwing;
+    qSwing.makeRotate(fwdCur, fwdTgt);
+    osg::Vec3d upMid = qSwing * upCur;
+    upMid -= fwdTgt * (upMid * fwdTgt);
+    if (upMid.length2() > 1e-12) upMid.normalize();
+    const double cosTw = std::max(-1.0, std::min(1.0, upMid * upTgt));
+    const double sinTw = (upMid ^ upTgt) * fwdTgt;
+    const osg::Quat qTwist(std::atan2(sinTw, cosTw), fwdTgt);
+    osg::Quat qFull = qSwing * qTwist;
+    if (qFull.w() < 0.0) qFull = -qFull;   // 保证 SO(3) 最短测地弧
     osg::Quat qStep;
-    qStep.slerp(static_cast<float>(alpha), osg::Quat(), qDelta);
+    qStep.slerp(alpha, osg::Quat(), qFull);
     const osg::Vec3d nDir = qStep * fwdCur;
-    const osg::Vec3d nUp  = qStep * up;
+    const osg::Vec3d nUp  = qStep * upCur;
 
     // 位置/距离插值
     const osg::Vec3d nEye = eye + (m_camTarget.eye - eye) * alpha;
     const double nDist = distCur + (distTgt - distCur) * alpha;
 
-    // 收敛判定：位移 <0.5mm 且朝向夹角 <0.3°——吸附清账。261120 R3-B5 修正：
+    // 收敛判定：位移 <0.5mm 且前向/滚转夹角均 <0.3°——吸附清账。261120 R3-B5 修正：
     // **stale 不再瞬移**——旧版"2s 停更→无条件 setTransformation(目标)"＝单帧
     // 传送（扫描停止时位姿目标停在半途→2s 后整幅甩动，A5 的 src=none 跳变
     // 根因）。stale 语义改为：不再刷新时钟，让飞行按指数自然收敛到冻结目标；
     // 5s 仍未收敛（异常态）＝清目标不吸附＋告警
     const double posErr = (m_camTarget.eye - nEye).length();
-    const double dot = std::max(-1.0, std::min(1.0, nDir * (dirT / distTgt)));
+    const double dot = std::max(-1.0, std::min(1.0, nDir * fwdTgt));
     const double angErr = std::acos(dot) * 180.0 / 3.14159265358979323846;
-    const bool converged = (posErr < 0.5 && angErr < 0.3);
+    const double dotUp = std::max(-1.0, std::min(1.0, nUp * upTgt));
+    const double rollErr = std::acos(dotUp) * 180.0 / 3.14159265358979323846;
+    const bool converged = (posErr < 0.5 && angErr < 0.3 && rollErr < 0.3);
     const bool zombie = (now - m_camTarget.tSet) > std::chrono::seconds(5);
     if (converged || zombie) {
         if (converged)
             tb->setTransformation(m_camTarget.eye, m_camTarget.center, m_camTarget.up);
         else
             JMW_LOG_WARN("03-OSGWidget",
-                         "[smooth-cam] 目标 5s 未收敛即清弃（posErr={:.1f}mm angErr={:.0f}° src={}）",
-                         posErr, angErr, m_camTarget.src);
+                         "[smooth-cam] 目标 5s 未收敛即清弃（posErr={:.1f}mm angErr={:.0f}° rollErr={:.0f}° src={}）",
+                         posErr, angErr, rollErr, m_camTarget.src);
         m_camTarget.valid = false;
         m_lastCamStep = {};
         return;
@@ -3928,7 +3954,8 @@ void OSGWidget::applyScannerPoseView(const double R[9], const double T[3])
         up.normalize();
     }
     const osg::Vec3d eye(T[0], T[1], T[2]);
-    const osg::Vec3d center = eye + fwd * 100.0;     // 注视点沿光轴 100mm
+    const osg::Vec3d center = eye + fwd * 300.0;     // 注视点沿光轴 300mm（对齐工作距，拖拽旋转围绕工件）
+    const bool firstInSession = (m_lastPoseViewTime.time_since_epoch().count() == 0);
     m_camTarget.eye = eye;
     m_camTarget.center = center;
     m_camTarget.up = up;
@@ -3937,6 +3964,11 @@ void OSGWidget::applyScannerPoseView(const double R[9], const double T[3])
     m_camTarget.src = "pose";    // 261120 R3-B5：来源标签（跳变定位）
     m_camTarget.valid = true;   // 步时钟不重置（跨目标持续走——见 stepSmoothCamera）
     m_lastPoseViewTime = now;
+    if (firstInSession) {
+        JMW_LOG_INFO("03-OSGWidget",
+            "[VIEW-FOLLOW] 位姿跟随首帧接通: eye=({:.1f},{:.1f},{:.1f}) fwd=({:.3f},{:.3f},{:.3f}) up=({:.3f},{:.3f},{:.3f})",
+            eye.x(), eye.y(), eye.z(), fwd.x(), fwd.y(), fwd.z(), up.x(), up.y(), up.z());
+    }
 }
 
 // ============================================================================
@@ -4129,12 +4161,15 @@ public:
         releaseInteropAndVbo();
     }
 
-    void setPending(const void* dVerts, int nv, int nt, long long gen,
+    void setPending(const void* dVerts, const void* dTris, bool indexed,
+                    int nv, int nt, long long gen,
                     std::shared_ptr<std::mutex> devLock,
                     std::shared_ptr<std::atomic<bool>> devAlive,
                     std::function<void()> onDirectFailed) {
         std::lock_guard<std::mutex> lk(mtx_);
         pendVerts_ = dVerts;
+        pendTris_ = dTris;
+        pendIndexed_ = indexed;
         pendNv_ = nv;
         pendNt_ = nt;
         pendGen_ = gen;
@@ -4154,27 +4189,51 @@ public:
 
     void releaseInteropAndVbo() {
         interop_.release();
+        eboInterop_.release();
         if (vbo_ != 0 && gl_.deleteBuffers) {
             gl_.deleteBuffers(1, &vbo_);
             vbo_ = 0;
             vboBytes_ = 0;
         }
+        if (ebo_ != 0 && gl_.deleteBuffers) {
+            gl_.deleteBuffers(1, &ebo_);
+            ebo_ = 0;
+            eboBytes_ = 0;
+        }
         drawnNv_ = 0;
+        drawnNt_ = 0;
+        drawnIndexed_ = false;
         drawnGen_ = 0;
     }
 
-    /// 261212 P11 选 B：编辑期把当前 GL VBO 顶点流一次性回读到 Host（须在 GL 上下文激活时调用）
-    bool readbackSoup(std::vector<float>& outVerts) const {
+    /// 261213 模块 A：编辑期从 GL VBO（去重顶点）＋ EBO（三角索引）一次性回读到 Host（省 63% 内存），
+    /// 兼容非索引顶点汤老路径（须在 GL 上下文激活时调用）。
+    bool readbackMesh(std::vector<float>& outVerts, std::vector<uint32_t>& outTris) const {
         outVerts.clear();
+        outTris.clear();
         if (vbo_ == 0 || drawnNv_ <= 0 || !gl_.load() || !gl_.getBufferSubData) return false;
-        const size_t bytes = static_cast<size_t>(drawnNv_) * 3 * sizeof(float);
-        if (bytes > vboBytes_) return false;
+        const size_t vBytes = static_cast<size_t>(drawnNv_) * 3 * sizeof(float);
+        if (vBytes > vboBytes_) return false;
         constexpr unsigned int kGlArrayBuffer = 0x8892;
+        constexpr unsigned int kGlElementArrayBuffer = 0x8893;
         outVerts.resize(static_cast<size_t>(drawnNv_) * 3);
         gl_.bindBuffer(kGlArrayBuffer, vbo_);
-        gl_.getBufferSubData(kGlArrayBuffer, 0, static_cast<ptrdiff_t>(bytes), outVerts.data());
+        gl_.getBufferSubData(kGlArrayBuffer, 0, static_cast<ptrdiff_t>(vBytes), outVerts.data());
         gl_.bindBuffer(kGlArrayBuffer, 0);
-        return true;
+        if (drawnIndexed_) {
+            if (ebo_ == 0 || drawnNt_ <= 0) { outVerts.clear(); return false; }
+            const size_t eBytes = static_cast<size_t>(drawnNt_) * 3 * sizeof(uint32_t);
+            if (eBytes > eboBytes_) { outVerts.clear(); return false; }
+            outTris.resize(static_cast<size_t>(drawnNt_) * 3);
+            gl_.bindBuffer(kGlElementArrayBuffer, ebo_);
+            gl_.getBufferSubData(kGlElementArrayBuffer, 0, static_cast<ptrdiff_t>(eBytes), outTris.data());
+            gl_.bindBuffer(kGlElementArrayBuffer, 0);
+        } else {
+            const size_t nt = static_cast<size_t>(drawnNv_) / 3;
+            outTris.resize(nt * 3);
+            for (size_t i = 0; i < nt * 3; ++i) outTris[i] = static_cast<uint32_t>(i);
+        }
+        return !outVerts.empty() && !outTris.empty();
     }
 
     void releaseGLObjects(osg::State* state) const override {
@@ -4223,6 +4282,8 @@ public:
         }
 
         const void* dv = nullptr;
+        const void* dt = nullptr;
+        bool indexed = false;
         int nv = 0, nt = 0;
         long long gen = 0;
         std::shared_ptr<std::mutex> devLock;
@@ -4230,6 +4291,8 @@ public:
         {
             std::lock_guard<std::mutex> lk(mtx_);
             dv = pendVerts_;
+            dt = pendTris_;
+            indexed = pendIndexed_;
             nv = pendNv_;
             nt = pendNt_;
             gen = pendGen_;
@@ -4238,68 +4301,91 @@ public:
         }
 
         if (gen != drawnGen_) {
-            if (nt > 0 && nv > 0 && dv != nullptr) {
-                const size_t needBytes = static_cast<size_t>(nv) * 3 * sizeof(float);
-                if (!ensureVbo(needBytes)) return;
+            const bool validSrc = (nt > 0 && nv > 0 && dv != nullptr && (!indexed || dt != nullptr));
+            if (validSrc) {
+                const size_t needVbo = static_cast<size_t>(nv) * 3 * sizeof(float);
+                const size_t needEbo = indexed ? (static_cast<size_t>(nt) * 3 * sizeof(uint32_t)) : 0;
+                if (!ensureBuffer(0x8892, vbo_, vboBytes_, interop_, needVbo)) return;
+                if (indexed && !ensureBuffer(0x8893, ebo_, eboBytes_, eboInterop_, needEbo)) return;
                 bool copied = false;
+                auto doCopy = [&]() -> bool {
+                    if (!interop_.copyDeviceToVbo(vbo_, vboBytes_, dv, needVbo)) return false;
+                    if (indexed && !eboInterop_.copyDeviceToVbo(ebo_, eboBytes_, dt, needEbo)) return false;
+                    return true;
+                };
                 if (devLock && devAlive) {
                     std::lock_guard<std::mutex> dlk(*devLock);
                     if (devAlive->load(std::memory_order_acquire)) {
-                        copied = interop_.copyDeviceToVbo(vbo_, vboBytes_, dv, needBytes);
+                        copied = doCopy();
                     } else {
                         // 261212 会话已停（进入全局优化）：不再碰已释放的 CUDA 指针，
-                        // 但保留当前已有 OpenGL VBO 继续绘制，等优化完成后再一帧替换
+                        // 但保留当前已有 OpenGL VBO/EBO 继续绘制，等优化完成后再一帧替换
                         drawnGen_ = gen;
                         copied = false;
                     }
                 } else {
-                    copied = interop_.copyDeviceToVbo(vbo_, vboBytes_, dv, needBytes);
+                    copied = doCopy();
                 }
                 if (copied) {
                     drawnNv_ = nv;
+                    drawnNt_ = nt;
+                    drawnIndexed_ = indexed;
                     drawnGen_ = gen;
                 } else if (drawnGen_ != gen) {
-                    const char* detail = interop_.lastError();
-                    triggerFail((detail && detail[0]) ? detail : "CUDA-GL copyDeviceToVbo failed");
+                    const char* detail = interop_.failed() ? interop_.lastError() : eboInterop_.lastError();
+                    triggerFail((detail && detail[0]) ? detail : "CUDA-GL copyDeviceToVbo/Ebo failed");
                     return;
                 }
             } else {
                 drawnNv_ = 0;
+                drawnNt_ = 0;
+                drawnIndexed_ = false;
                 drawnGen_ = gen;
             }
         }
 
         if (vbo_ != 0 && drawnNv_ > 0) {
             constexpr unsigned int kGlArrayBuffer = 0x8892;
+            constexpr unsigned int kGlElementArrayBuffer = 0x8893;
             glEnableClientState(GL_VERTEX_ARRAY);
             gl_.bindBuffer(kGlArrayBuffer, vbo_);
             glVertexPointer(3, GL_FLOAT, 12, nullptr);
-            glDrawArrays(GL_TRIANGLES, 0, drawnNv_);
+            if (drawnIndexed_ && ebo_ != 0 && drawnNt_ > 0) {
+                gl_.bindBuffer(kGlElementArrayBuffer, ebo_);
+                glDrawElements(GL_TRIANGLES, drawnNt_ * 3, GL_UNSIGNED_INT, nullptr);
+                gl_.bindBuffer(kGlElementArrayBuffer, 0);
+            } else {
+                glDrawArrays(GL_TRIANGLES, 0, drawnNv_);
+            }
             gl_.bindBuffer(kGlArrayBuffer, 0);
             glDisableClientState(GL_VERTEX_ARRAY);
         }
     }
 
 private:
-    bool ensureVbo(size_t needBytes) const {
-        constexpr unsigned int kGlArrayBuffer = 0x8892;
+    bool ensureBuffer(unsigned int target, unsigned int& bufId, size_t& capBytes,
+                      jmw::livemesh::LiveGlInterop& interop, size_t needBytes) const {
         constexpr unsigned int kGlDynamicDraw = 0x88E8;
-        if (vbo_ != 0 && needBytes <= vboBytes_) return true;
-        interop_.release();
-        if (vbo_ != 0 && gl_.deleteBuffers) {
-            gl_.deleteBuffers(1, &vbo_);
-            vbo_ = 0;
+        if (bufId != 0 && needBytes <= capBytes) return true;
+        interop.release();
+        if (bufId != 0 && gl_.deleteBuffers) {
+            gl_.deleteBuffers(1, &bufId);
+            bufId = 0;
+            capBytes = 0;
         }
-        vboBytes_ = needBytes * 2 + (1u << 20);
-        gl_.genBuffers(1, &vbo_);
-        if (vbo_ == 0) {
+        // 261213 >64MB 改 1.25× 步进扩容，避免 5000 万点级 2× 预留多占一倍显存
+        capBytes = (needBytes > (64ull << 20))
+            ? (needBytes + needBytes / 4 + (4ull << 20))
+            : (needBytes * 2 + (1ull << 20));
+        gl_.genBuffers(1, &bufId);
+        if (bufId == 0) {
             triggerFail("glGenBuffers failed");
             return false;
         }
         while (glGetError() != GL_NO_ERROR) {}  // 清 OSG 先前留下的无关 GL 错误码
-        gl_.bindBuffer(kGlArrayBuffer, vbo_);
-        gl_.bufferData(kGlArrayBuffer, static_cast<ptrdiff_t>(vboBytes_), nullptr, kGlDynamicDraw);
-        gl_.bindBuffer(kGlArrayBuffer, 0);
+        gl_.bindBuffer(target, bufId);
+        gl_.bufferData(target, static_cast<ptrdiff_t>(capBytes), nullptr, kGlDynamicDraw);
+        gl_.bindBuffer(target, 0);
         if (glGetError() != GL_NO_ERROR) {
             triggerFail("glBufferData error");
             return false;
@@ -4322,6 +4408,8 @@ private:
 
     mutable std::mutex mtx_;
     const void* pendVerts_ = nullptr;
+    const void* pendTris_ = nullptr;
+    bool pendIndexed_ = false;
     int pendNv_ = 0;
     int pendNt_ = 0;
     long long pendGen_ = 0;
@@ -4333,9 +4421,14 @@ private:
 
     mutable LiveGlFns gl_;
     mutable jmw::livemesh::LiveGlInterop interop_;
+    mutable jmw::livemesh::LiveGlInterop eboInterop_;
     mutable unsigned int vbo_ = 0;
     mutable size_t vboBytes_ = 0;
+    mutable unsigned int ebo_ = 0;
+    mutable size_t eboBytes_ = 0;
     mutable int drawnNv_ = 0;
+    mutable int drawnNt_ = 0;
+    mutable bool drawnIndexed_ = false;
     mutable long long drawnGen_ = 0;
     mutable bool failed_ = false;
 };
@@ -4400,25 +4493,25 @@ size_t OSGWidget::hideLiveMeshTrisInLasso(const osg::Vec2Array* poly, uint64_t a
     if (!(m_lassoTargets & LassoClouds)) return 0;
     if (!m_liveMeshGeode.valid() || m_liveMeshGeode->getNodeMask() == 0u) return 0;
 
-    // 若当前是 GPU 直连 Drawable 且尚未转成可编辑缓冲，一次性从 GL VBO 回读顶点流
+    // 若当前是 GPU 直连 Drawable 且尚未转成可编辑缓冲，一次性从 GL VBO/EBO 回读去重顶点与索引
 #ifdef JMW_BUILD_LIVE_MESH
     if (m_liveEditTris.empty() && m_liveMeshDirect.valid()) {
-        std::vector<float> soup;
+        std::vector<float> vertsRb;
+        std::vector<uint32_t> trisRb;
         if (context() && context()->isValid()) {
             makeCurrent();
             if (auto* d = dynamic_cast<LiveMeshDrawable*>(m_liveMeshDirect.get())) {
-                d->readbackSoup(soup);
-                if (!soup.empty()) d->releaseInteropAndVbo();
+                d->readbackMesh(vertsRb, trisRb);
+                if (!trisRb.empty()) d->releaseInteropAndVbo();
             }
             doneCurrent();
         }
-        if (soup.size() >= 9) {
-            const size_t nv = soup.size() / 3;
-            const size_t nt = nv / 3;
+        if (vertsRb.size() >= 9 && trisRb.size() >= 3) {
+            const size_t nv = vertsRb.size() / 3;
+            const size_t nt = trisRb.size() / 3;
             m_liveMeshDirect = nullptr;
-            m_liveEditVerts = std::move(soup);
-            m_liveEditTris.resize(nt * 3);
-            for (size_t i = 0; i < nt * 3; ++i) m_liveEditTris[i] = static_cast<uint32_t>(i);
+            m_liveEditVerts = std::move(vertsRb);
+            m_liveEditTris = std::move(trisRb);
             m_liveEditTriAlive.assign(nt, 1);
 
             m_liveEditGeom = new osg::Geometry;
@@ -4554,7 +4647,8 @@ void OSGWidget::clearLiveMesh()
     update();
 }
 
-void OSGWidget::updateLiveMeshDirect(const void* dVerts, int nv, int nt, long long gen,
+void OSGWidget::updateLiveMeshDirect(const void* dVerts, const void* dTris, bool indexed,
+                                     int nv, int nt, long long gen,
                                      bool bboxValid, const double bbox[6],
                                      std::shared_ptr<std::mutex> devLock,
                                      std::shared_ptr<std::atomic<bool>> devAlive,
@@ -4562,6 +4656,9 @@ void OSGWidget::updateLiveMeshDirect(const void* dVerts, int nv, int nt, long lo
 {
 #ifdef JMW_BUILD_LIVE_MESH
     if (!m_root.valid()) return;
+    // 261213 暂停编辑护栏：已有未定案的三角面隐藏记录时，忽略后台迟到排队的残留 LiveMesh 帧，
+    // 杜绝「第 1 次圈选删掉 455 万面，下一拍迟到的旧帧调用 clearLiveEditState() 把删掉的面全恢复回来」
+    if (!m_liveTriUndo.empty()) return;
     clearLiveEditState();
     if (!m_liveMeshGeode.valid()) {
         m_liveMeshGeode = new osg::Geode;
@@ -4585,7 +4682,7 @@ void OSGWidget::updateLiveMeshDirect(const void* dVerts, int nv, int nt, long lo
         m_liveMeshGeode->addDrawable(d);
     }
     if (bboxValid && bbox) d->setExtent(bbox);
-    d->setPending(dVerts, nv, nt, gen, std::move(devLock), std::move(devAlive),
+    d->setPending(dVerts, dTris, indexed, nv, nt, gen, std::move(devLock), std::move(devAlive),
                   std::move(onDirectFailed));
     m_lastMeshTriangles = static_cast<size_t>(std::max(0, nt));
     if (!m_liveMeshFramed && bboxValid && nt > 0) {
@@ -4595,7 +4692,7 @@ void OSGWidget::updateLiveMeshDirect(const void* dVerts, int nv, int nt, long lo
     noteRenderActivity();
     update();
 #else
-    (void)dVerts; (void)nv; (void)nt; (void)gen; (void)bboxValid; (void)bbox;
+    (void)dVerts; (void)dTris; (void)indexed; (void)nv; (void)nt; (void)gen; (void)bboxValid; (void)bbox;
     (void)devLock; (void)devAlive; (void)onDirectFailed;
 #endif
 }

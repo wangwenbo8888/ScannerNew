@@ -76,17 +76,26 @@ const char* qualityName(Scanner::QualityFlag q) {
 /// 261029 体素参数化：与 C 线会话融合同参（Config.laserVoxelSizeMm——02 注入）
 class RealLaserReplayAdapter final : public ILaserReplayFuse {
 public:
-    explicit RealLaserReplayAdapter(float voxelSizeMm)
-        : fuse_([voxelSizeMm] {
+    explicit RealLaserReplayAdapter(float voxelSizeMm, size_t estVoxels = 0)
+        : fuse_([voxelSizeMm, estVoxels] {
               calib::LaserCloudFuseCUDAParams fp;
               fp.voxelSize = voxelSizeMm;
-              // 261103 集成重放【配额降载】：原走默认 reserve=50M＝单实例
-              // ~2GB 显存（keys 400M+idx/counts 各200M+xyz/normal 各600M），
-              // GBA 期与 live fuse（同 50M）并存 ~4GB——显存/pinned 压力下
-              // 分配失败即崩。重放终版云实测 ~4.5M 点 → 8M 槽 + 2M 步进
-              // （~330MB）充裕；不够会走 grow（有全检护栏）
-              fp.reserveVoxelCount = 8000000;
-              fp.growSlotCount = 2000000;
+              // 261213 模块 C：按一致性体检估算的体素数一次性预留槽位（消除 5000 万点重放时
+              // 8M→+2M 连续 40 次 Rehash 卡顿），并按可用物理显存 55% 封顶防触发 WDDM 换页
+              size_t target = 8000000;
+              if (estVoxels > 0) {
+                  // 负载线 0.70 → 需 ~1.45× 槽位一次装下零扩容
+                  const size_t want = static_cast<size_t>(static_cast<double>(estVoxels) * 1.45);
+                  target = std::clamp<size_t>(want, 8000000, 75000000);
+              }
+              size_t freeB = 0, totalB = 0;
+              if (cudaMemGetInfo(&freeB, &totalB) == cudaSuccess && freeB > 0) {
+                  // 每槽约 40B；预留不超过当前空闲显存的 55%（留足空间给终局 LiveMeshGpuBuilder）
+                  const size_t maxByVram = (freeB * 55 / 100) / 40;
+                  if (maxByVram >= 4000000 && target > maxByVram) target = maxByVram;
+              }
+              fp.reserveVoxelCount = target;
+              fp.growSlotCount = (target >= 20000000) ? 15000000 : 4000000;
               return fp;
           }()) {}
     bool fuse(const std::vector<float>& xyz, const double R[9], const double T[3]) override {
@@ -763,6 +772,7 @@ Scanner::Result GlobalOptimObject::runLocked(FrameObsAccumulator& obsAcc,
     // vs 实时位姿下、同一批参与重放的原料点占据的体素格数」：正确的修正只会让点更重合
     //（格数不变或变少），帧间不自洽的修正才让格数膨胀。超过上限＝位姿修正不可信，放弃
     // 优化位姿（与上面同一条回退路径：激光按实时位姿重放＝扫描中看到的点云，法线照常）
+    size_t replayEstVoxels = 0;
     if (gba.success) {
         const LaserPoseVoxelGateConfig lc = laserVoxelGateConfigOf(cfg_);
         if (lc.enabled) {
@@ -785,6 +795,7 @@ Scanner::Result GlobalOptimObject::runLocked(FrameObsAccumulator& obsAcc,
             }
             const LaserPoseVoxelGateReport vg =
                 laserPoseVoxelGate(frames, cfg_.laserVoxelSizeMm, lc);
+            replayEstVoxels = std::max(vg.inflation.voxLive, vg.inflation.voxOpt);
             if (vg.inflation.frames > 0) {
                 if (vg.inflation.valid)
                     JMW_LOG_INFO("07-GlobalOptim",
@@ -999,7 +1010,7 @@ Scanner::Result GlobalOptimObject::runLocked(FrameObsAccumulator& obsAcc,
             if (cb) cb(70, "laser 重融合重放");
             replayLaser_ = laserFactory_ ? laserFactory_()
                                          : std::make_unique<RealLaserReplayAdapter>(
-                                               cfg_.laserVoxelSizeMm);
+                                               cfg_.laserVoxelSizeMm, replayEstVoxels);
             size_t laserFuseFails = 0;              // 融合失败/异常帧聚合（I1）
             size_t laserGatedBySource = 0;          // 261031 八轮：hold/skip 门拦截帧
             // 261031 逐帧 DUAL-Z 对齐/门控（治 GBA 激光散点）：激光缓存与优化

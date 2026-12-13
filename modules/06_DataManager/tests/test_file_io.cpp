@@ -191,3 +191,37 @@ TEST(FileIo, BadFileReturnsFalse) {
     EXPECT_FALSE(fio::importPLY(garbage, pts));
     fs::remove(garbage);
 }
+
+// 261213 模块 C：二进制 PLY 零拷贝流式写出（exportPLYInterleaved 含/不含法线）与 importPLY 逐位往返
+TEST(FileIO, BinaryPlyInterleavedRoundTripAndChunkBoundary) {
+    // 超过单块 262144 点以覆盖多块分片写出
+    const size_t N = 300005;
+    std::vector<float> xyz(N * 3), nrm(N * 3);
+    for (size_t i = 0; i < N; ++i) {
+        xyz[3 * i + 0] = static_cast<float>(i) * 0.01f - 1500.0f;
+        xyz[3 * i + 1] = static_cast<float>(i % 1000) * 0.25f;
+        xyz[3 * i + 2] = 350.0f + static_cast<float>(i % 97) * 0.1f;
+        nrm[3 * i + 0] = 0.0f;
+        nrm[3 * i + 1] = 0.6f;
+        nrm[3 * i + 2] = -0.8f;
+    }
+    auto p1 = tempFile("jmw_t3_bin_xyz.ply").string();
+    ASSERT_TRUE(fio::exportPLYInterleaved(p1, xyz.data(), N));
+    std::vector<cv::Point3f> out;
+    ASSERT_TRUE(fio::importPLY(p1, out));
+    ASSERT_EQ(out.size(), N);
+    EXPECT_FLOAT_EQ(out[0].x, xyz[0]);
+    EXPECT_FLOAT_EQ(out[N - 1].x, xyz[(N - 1) * 3 + 0]);
+    EXPECT_FLOAT_EQ(out[N - 1].z, xyz[(N - 1) * 3 + 2]);
+    fs::remove(p1);
+
+    auto p2 = tempFile("jmw_t3_bin_xyzn.ply").string();
+    ASSERT_TRUE(fio::exportPLYInterleaved(p2, xyz.data(), 1000, nrm.data()));
+    std::vector<cv::Point3f> out2, outN2;
+    ASSERT_TRUE(fio::importPLY(p2, out2, &outN2));
+    ASSERT_EQ(out2.size(), 1000u);
+    ASSERT_EQ(outN2.size(), 1000u);
+    EXPECT_FLOAT_EQ(outN2[500].y, 0.6f);
+    EXPECT_FLOAT_EQ(outN2[500].z, -0.8f);
+    fs::remove(p2);
+}

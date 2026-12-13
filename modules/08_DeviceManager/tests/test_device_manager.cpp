@@ -1484,8 +1484,32 @@ TEST(DeviceManager, T25_StandbyKeyRejectAndReadyCredential) {
     dm.logicTick(); dm.logicTick();
     EXPECT_FALSE(dm.isCapturing());
 
-    // ⑩ 261004 分辨率锁定（§3.3.3 ①补充）：会话曾建立（就绪过）即锁——③收尾
-    //    清凭据回 S2 后菜单①仍拒（p2=6）；UI 体素换档口同口径拒
+    // ⑩ 261213 分辨率锁定改「扫过才锁」（原 261004 §3.3.3 ①补充为「会话曾建立即锁」：「点模式键→取消」的 0 帧
+    //    会话也锁，之后拖分辨率滑条被静默拒、下一趟仍跑旧档）。锁只在真正开采成功时置位；
+    //    此处收尾（setScanReady(false)）不上锁也不解锁。
+    // ⑩a 0 帧会话（⑦⑨ 只 arm 未开扫）收尾回 S2 → 不锁：①可进、UI 体素换档生效
+    dm.testInjectTextLine("G01 U1");               // 进菜单（cursor ①）
+    dm.logicTick(); dm.logicTick();
+    dm.testInjectTextLine("G01 M1");               // 选中①——未扫过，不拒
+    dm.logicTick(); dm.logicTick();
+    EXPECT_EQ(dm.menuState().substate, MenuState::Substate::AdjustVoxel);
+    dm.testInjectTextLine("G01 M1");               // ①确认退出
+    dm.logicTick(); dm.logicTick();
+    const int voxFree = dm.voxelLadderIndex();
+    dm.setVoxelLadderIndex(voxFree == 1 ? 2 : 1);  // UI 换档口：未锁→生效
+    dm.logicTick(); dm.logicTick();
+    EXPECT_NE(dm.voxelLadderIndex(), voxFree);
+
+    // ⑩b 真扫过的会话（开采成功）→ 上锁；③收尾清凭据回 S2 后菜单①仍拒（p2=6）、
+    //    UI 体素换档口同口径拒
+    dm.setScanReady(true);
+    dm.testInjectTextLine("G01 M1");               // 主层中键 → 开采成功（此处才上锁）
+    dm.logicTick(); dm.logicTick();
+    EXPECT_TRUE(dm.isCapturing());
+    dm.testInjectTextLine("G01 M1");               // 停采
+    dm.logicTick(); dm.logicTick();
+    EXPECT_FALSE(dm.isCapturing());
+    dm.setScanReady(false);                        // ③ 收尾清凭据回 S2（锁保持）
     dm.testInjectTextLine("G01 U1");               // 进菜单（cursor ①）
     dm.logicTick(); dm.logicTick();
     const int64_t lock0 = rec.userParam(120);
@@ -1499,7 +1523,19 @@ TEST(DeviceManager, T25_StandbyKeyRejectAndReadyCredential) {
     dm.logicTick(); dm.logicTick();
     EXPECT_EQ(dm.voxelLadderIndex(), voxBefore);
 
+    // ⑩c 锁跨会话保持：其后一个 0 帧会话收尾不得解锁（工作集已有扫描数据，仍不得改分辨率）。
+    //    回归护栏：收尾「无条件解锁」会在此漏掉锁
+    dm.testInjectTextLine("G01 U1");               // 退菜单
+    dm.logicTick(); dm.logicTick();
+    dm.setScanReady(true);                         // 新会话 arm
+    dm.setScanReady(false);                        // 0 帧即收尾
+    dm.setVoxelLadderIndex(voxBefore == 1 ? 2 : 1);
+    dm.logicTick(); dm.logicTick();
+    EXPECT_EQ(dm.voxelLadderIndex(), voxBefore);   // 仍锁
+
     // ⑪ ⑤重置确认链＝唯一解锁路径：游标⑤→确认子态→中键执行（p1=105）→锁解→①可进
+    dm.testInjectTextLine("G01 U1");               // 进菜单（cursor ①）——⑩c 已退菜单，重新进入
+    dm.logicTick(); dm.logicTick();
     for (int i = 0; i < 4; ++i) dm.testInjectTextLine("G01 L1");   // ①→②→③→④→⑤
     dm.logicTick(); dm.logicTick();
     dm.testInjectTextLine("G01 M1");               // ⑤选中→二次确认子态

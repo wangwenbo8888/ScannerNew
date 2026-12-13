@@ -409,7 +409,7 @@ MainWindow::MainWindow(AppContext* appCtx, QWidget *parent) : QMainWindow(parent
                         const int liveNt = mh.nt;
                         if (mh.direct) {
                             m_3dView->updateLiveMeshDirect(
-                                mh.dVerts, mh.nv, mh.nt, mh.gen,
+                                mh.dVerts, mh.dTris, mh.indexed, mh.nv, mh.nt, mh.gen,
                                 mh.bboxValid, mh.bbox,
                                 std::move(mh.deviceLock), std::move(mh.deviceAlive),
                                 std::move(mh.onDirectFailed));
@@ -755,6 +755,16 @@ MainWindow::MainWindow(AppContext* appCtx, QWidget *parent) : QMainWindow(parent
                             //（120,7 不关菜单弹窗：08 菜单态未变，如「菜单内双击」被丢）
                             if (m_menuDlg && p2 != 7) m_menuDlg->hide();
                             onVkeyRejected();                          // 261129：被拒键红闪
+                            // 261213 (120,6) 分辨率锁定拒：滑条回弹到实际生效档位——否则界面
+                            // 显示 0.3mm 而实际仍跑旧档（真机 12:21:27 实证：静默拒后无任何回显）
+                            if (p2 == 6 && m_voxelSlider) {
+                                auto* dm6 = m_appCtx ? m_appCtx->deviceManager() : nullptr;
+                                if (dm6) {
+                                    m_voxelSlider->setProperty("_syncing113", true);
+                                    m_voxelSlider->setValue(dm6->voxelLadderIndex());
+                                    m_voxelSlider->setProperty("_syncing113", false);
+                                }
+                            }
                             showBanner(p2 == 1 ? QStringLiteral("已急停")
                                              : p2 == 2 ? QStringLiteral("标点会话·模式锁定")
                                              : p2 == 3 ? QStringLiteral("会话中·密度锁定")

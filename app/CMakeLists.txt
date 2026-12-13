@@ -212,4 +212,31 @@ if(BUILD_TESTS)
         add_test(NAME ${tname} COMMAND ${tname})
         jmw_deploy_crt(${tname})
     endforeach()
+
+    # 261213 Qt5 + OSG 视角跟随单测（SceneFeedAdapter 跨线程队列投递＋swing-twist 朝向插值）
+    if(Qt5_FOUND AND EXISTS "${OSG_ROOT}/include/osg/Quat")
+        add_executable(test_scene_feed_pose
+            tests/qt_test_scene_feed_pose.cpp
+            SceneFeedAdapter.cpp
+            SceneFeedAdapter.h
+        )
+        target_include_directories(test_scene_feed_pose PRIVATE
+            ${CMAKE_CURRENT_SOURCE_DIR}
+            ${CMAKE_SOURCE_DIR}
+            ${OSG_ROOT}/include
+        )
+        target_link_libraries(test_scene_feed_pose PRIVATE
+            Qt5::Core
+            DataManager
+            PipelineManager
+            OperatorLib
+            Observability
+            "$<$<CONFIG:Debug>:${OSG_ROOT}/lib/osgd.lib>"
+            "$<$<NOT:$<CONFIG:Debug>>:${OSG_ROOT}/lib/osg.lib>"
+            ${OpenCV_LIBS}
+            GTest::gtest_main
+        )
+        add_test(NAME test_scene_feed_pose COMMAND test_scene_feed_pose)
+        jmw_deploy_crt(test_scene_feed_pose)
+    endif()
 endif()

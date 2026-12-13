@@ -744,17 +744,14 @@ void ScanWorkflow::runFinalBA() {
             meta.elapsedMs = static_cast<uint64_t>(el);
             if (serializeSessionMeta(meta, blob) && store.put("scan/session_meta", blob))
                 JMW_LOG_INFO("02-ScanWorkflow", "[L4] 会话元信息落盘 ← artifacts/scan/session_meta");
-            // —— #7 大载荷落盘（终版激光点云 PLY——关程序后 L4 目录可重载）——
+            // —— #7 大载荷落盘（终版激光点云二进制 PLY——零拷贝直写，5000 万点 ~1.5s）——
             if (!out.laserXyzFinal.empty()) {
                 const auto plyPath = (std::filesystem::path(artDir) / "scan_laser_final.ply").string();
-                std::vector<cv::Point3f> pts;
-                pts.reserve(out.laserXyzFinal.size() / 3);
-                for (size_t i = 0; i < out.laserXyzFinal.size(); i += 3)
-                    pts.emplace_back(out.laserXyzFinal[i], out.laserXyzFinal[i + 1],
-                                     out.laserXyzFinal[i + 2]);
-                if (Scanner::data::fileio::exportPLY(plyPath, pts))
+                const size_t nPts = out.laserXyzFinal.size() / 3;
+                if (Scanner::data::fileio::exportPLYInterleaved(
+                        plyPath, out.laserXyzFinal.data(), nPts))
                     JMW_LOG_INFO("02-ScanWorkflow",
-                        "[L4] 终版激光 {} 点落盘 ← {}", pts.size(), plyPath);
+                        "[L4] 终版激光 {} 点落盘（二进制 PLY）← {}", nPts, plyPath);
                 else
                     JMW_LOG_WARN("02-ScanWorkflow", "[L4] 终版激光 PLY 落盘失败: {}", plyPath);
             }

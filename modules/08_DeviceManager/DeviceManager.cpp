@@ -848,8 +848,9 @@ void DeviceManager::applyCalibProfileOnLogic(const CalibLightProfile& p) {
 // 装配失败清位。atomic 直写——app 线程置位、逻辑线程按键路径只读，无锁安全
 void DeviceManager::setScanReady(bool ready) {
     scanReady_.store(ready, std::memory_order_relaxed);
-    if (ready)                                        // 261004 分辨率锁定：会话建立即锁——
-        voxelLockByScan_.store(true, std::memory_order_relaxed); // 收尾清凭据后仍保持，仅⑤重置解锁
+    // 261213 分辨率锁定改「扫过才锁」：此处不再上锁、也不解锁——锁只在真正开始采集
+    // （startCaptureOnLogic 成功）时置位。这样「点模式键→取消（0 帧）」不会锁分辨率，
+    // 而真扫过的锁跨会话保持（工作集已有数据，仍不得改分辨率），仅⑤重置解除。
     JMW_LOG_INFO("08-DeviceManager", "[DeviceManager] 就绪凭据={}（S2 按键调节/启停/切模式{}）",
                  ready, ready ? "放行" : "拒·未就绪");
 }
@@ -1014,6 +1015,9 @@ void DeviceManager::startCaptureOnLogic() {
     sendSeq(captureSeqSteps(), [this](bool ok) {
         if (!ok) return;
         mode_->setCapturing(true);
+        // 261213 分辨率「扫过才锁」：真正开始采集才上锁（0 帧会话取消不锁）；
+        // 此后跨会话保持，仅⑤重置解除（见 setScanReady 注）
+        voxelLockByScan_.store(true, std::memory_order_relaxed);
     });
 }
 

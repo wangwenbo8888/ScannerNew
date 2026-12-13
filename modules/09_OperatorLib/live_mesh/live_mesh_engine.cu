@@ -517,20 +517,6 @@ __global__ void RemapTriKernel(int* tri, int nIdx, const int* remap) {
     }
 }
 
-// 直接从原始 m_.dev.pos 按未重映射下标展开顶点流（无须 Compact/Remap，零错位且更快）
-__global__ void ExpandRawSoupKernel(const int* rawTri, const float3* rawPos,
-                                    int vtxCap, float* outSoup, int nIdx) {
-    const int total = static_cast<int>(gridDim.x * blockDim.x);
-    for (int i = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x); i < nIdx;
-         i += total) {
-        const int v = rawTri[i];
-        const float3 p = (v >= 0 && v < vtxCap) ? rawPos[v] : make_float3(0.f, 0.f, 0.f);
-        outSoup[3 * i + 0] = p.x;
-        outSoup[3 * i + 1] = p.y;
-        outSoup[3 * i + 2] = p.z;
-    }
-}
-
 class GpuMeshWrapper {
 public:
     explicit GpuMeshWrapper(float grid) : grid_(grid) {
@@ -557,13 +543,6 @@ public:
     ~GpuMeshWrapper() {
         cudaFree(dTri_);
         cudaFree(dPos_);
-        for (int s = 0; s < kOutSets; ++s) {
-            cudaFree(dSoup_[s]);
-        }
-        for (const RetiredSoup& r : retiredSoups_) {
-            cudaFree(r.ptr);
-        }
-        retiredSoups_.clear();
         cudaFree(dMark_);
         cudaFree(dRemap_);
         cudaFree(dCnt_);
@@ -573,10 +552,11 @@ public:
     bool healthy() const { return ok_; }
     const std::string& lastError() const { return errMsg_; }
 
-    /// 261212 原地重置构网状态（0 次 cudaMalloc/cudaFree，保留 dSoup_/retiredSoups_/dTri_/dCnt_
-    /// 避免释放 GL 可能引用的显存），供续采删除定案后从幸存体素快速重建干净网格。
-    bool resetMeshState() {
+    /// 261212 原地重置构网状态（0 次 cudaMalloc/cudaFree），供续采删除定案后重建干净网格。
+    bool resetMeshState(std::mutex* devMtx = nullptr) {
         if (!ok_) return false;
+        std::unique_lock<std::mutex> dlk;
+        if (devMtx) dlk = std::unique_lock<std::mutex>(*devMtx);
         const int rc = m_.ResetStateInPlace();
         if (rc != 0) {
             fail("GpuMesh::ResetStateInPlace", rc);
@@ -621,7 +601,7 @@ public:
         return true;
     }
 
-    bool feedAndConstruct(const im::PointRecord* cards, int n) {
+    bool feedAndConstruct(const im::PointRecord* cards, int n, std::mutex* devMtx = nullptr) {
         if (!ok_) return false;
         if (n <= 0 || !cards) return true;
         // 【261212 P16 根修】扫描首几帧其他线程做 CUDA Graph 捕获（~5ms）时，上游
@@ -629,16 +609,28 @@ public:
         // Invalidated(901)；这是瞬态并发冲突而非显存故障——退让 3ms 重试最多 5 次，
         // 避免误判永久退回 CPU（真机实证：原第 5 帧误退 CPU 后掉帧 1291 帧）。
         for (int attempt = 0; attempt < 5; ++attempt) {
-            (void)cudaGetLastError();
-            int rc = m_.InsertFramePoints(reinterpret_cast<const imgpu::PointRecord*>(cards), n);
-            if (rc == 0) rc = m_.Construct();
-            if (rc == 0) {
-                if ((++constructCalls_ & 15) == 0) {
-                    if (!maybeCompactTriSlots(false)) return false;
+            int rc = 0;
+            cudaError_t ce = cudaSuccess;
+            {
+                // 261213 索引直连下渲染线程直接 D2D 读 m_.dev.pos 与 dTri_，写期间持 devMtx 严格互斥
+                std::unique_lock<std::mutex> dlk;
+                if (devMtx) dlk = std::unique_lock<std::mutex>(*devMtx);
+                (void)cudaGetLastError();
+                rc = m_.InsertFramePoints(reinterpret_cast<const imgpu::PointRecord*>(cards), n);
+                if (rc == 0) rc = m_.Construct();
+                if (rc == 0) {
+                    if ((++constructCalls_ & 15) == 0) {
+                        if (!maybeCompactTriSlots(false)) return false;
+                    }
+                    // 确保本帧对 m_.dev.pos 的写入完成后再释放 devMtx
+                    if (devMtx) {
+                        const cudaError_t se = cudaStreamSynchronize(0);
+                        if (se != cudaSuccess) return failCuda("sync feed", se);
+                    }
+                    return true;
                 }
-                return true;
+                ce = cudaGetLastError();
             }
-            const cudaError_t ce = cudaGetLastError();
             if (ce == cudaErrorStreamCaptureUnsupported ||
                 ce == cudaErrorStreamCaptureInvalidated ||
                 ce == cudaErrorStreamCaptureImplicit) {
@@ -652,18 +644,30 @@ public:
         return true;
     }
 
+    // 261213 模块 A：索引直连导出（glDrawElements：去重顶点 m_.dev.pos + 紧凑索引 dTri_），
+    // 彻底移除 3 槽展开顶点汤 dSoup_ 与 ExpandRawSoupKernel，直连显存省 87%（30M 面 5.4GB->0.72GB）
     bool extractDirect(LiveMeshUpdate& out, std::mutex* devMtx = nullptr) {
         if (!ok_) return false;
-        const int S = outSet_;
-        cudaError_t e = cudaMemset(dCnt_, 0, 3 * sizeof(int));
+        std::unique_lock<std::mutex> dlk;
+        if (devMtx) dlk = std::unique_lock<std::mutex>(*devMtx);
+
+        int vtxCount = 0;
+        cudaError_t e = cudaMemcpy(&vtxCount, m_.dev.vtxCursor, sizeof(int), cudaMemcpyDeviceToHost);
+        if (e != cudaSuccess) return failCuda("readback vtxCursor", e);
+        if (vtxCount < 0) vtxCount = 0;
+        if (vtxCount > m_.dev.vtxCap) vtxCount = m_.dev.vtxCap;
+
+        e = cudaMemset(dCnt_, 0, 3 * sizeof(int));
         if (e != cudaSuccess) return failCuda("memset cnt", e);
         const float maxEdge = 4.5f * grid_;
-        CollectLiveTrisKernel<<<256, 256>>>(m_.dev.he, m_.dev.bucketsMain, m_.dev.triScratch,
-                                            reinterpret_cast<const float3*>(m_.dev.pos),
-                                            m_.dev.vtxCap, maxEdge * maxEdge,
-                                            dTri_, dCnt_, triCap_);
-        e = cudaGetLastError();
-        if (e != cudaSuccess) return failCuda("CollectLiveTris", e);
+        if (vtxCount > 0) {
+            CollectLiveTrisKernel<<<256, 256>>>(m_.dev.he, m_.dev.bucketsMain, m_.dev.triScratch,
+                                                reinterpret_cast<const float3*>(m_.dev.pos),
+                                                vtxCount, maxEdge * maxEdge,
+                                                dTri_, dCnt_, triCap_);
+            e = cudaGetLastError();
+            if (e != cudaSuccess) return failCuda("CollectLiveTris", e);
+        }
         int cntHost[3] = {0, 0, 0};
         e = cudaMemcpy(cntHost, dCnt_, 3 * sizeof(int), cudaMemcpyDeviceToHost);
         if (e != cudaSuccess) return failCuda("readback nt", e);
@@ -674,56 +678,20 @@ public:
                          cntHost[2], grid_);
         }
         if (nt > triCap_) nt = triCap_;
-        outSet_ = (outSet_ + 1) % kOutSets;
         out.direct = true;
+        out.indexed = true;
         out.gen = ++gen_;
-        if (nt <= 0) {
+        if (nt <= 0 || vtxCount <= 0) {
             out.dVerts = nullptr;
+            out.dTris = nullptr;
             out.nv = 0;
             out.nt = 0;
             return true;
         }
-        // 261213 持渲染侧同源显存锁保护 dSoup_[S] 写入与旧槽回收：与 OSGWidget::copyDeviceToVbo
-        // 严格互斥，彻底消除“128Hz 突发绕圈覆写 dSoup_[S] 撕裂出跨空间蜘蛛网长丝”与回收竞态
-        std::unique_lock<std::mutex> dlk;
-        if (devMtx) dlk = std::unique_lock<std::mutex>(*devMtx);
-
-        // 261213 安全回收超期旧顶点流（推进 >=16 代 ≈ >0.5s，且持锁互斥，彻底清零 4.4GB 僵尸显存）
-        reclaimRetiredSoups_(16);
-        const size_t needFloat = static_cast<size_t>(nt) * 9;
-        if (soupCap_[S] < needFloat) {
-            if (dSoup_[S] != nullptr) {
-                retiredSoups_.push_back(RetiredSoup{dSoup_[S], gen_});
-                dSoup_[S] = nullptr;
-                soupCap_[S] = 0;
-            }
-            const size_t maxFloat = static_cast<size_t>(triCap_) * 9;
-            // 小规模（<=200 万三角）2× 几何扩容；大规模改 1.35× 步进，控制显存尖峰
-            size_t allocFloat = (needFloat > 2000000ull * 9)
-                ? (needFloat + needFloat / 3 + 262144ull * 9)
-                : std::max<size_t>(needFloat * 2, 262144ull * 9);
-            if (allocFloat > maxFloat) allocFloat = maxFloat;
-            if (allocFloat < needFloat) allocFloat = needFloat;
-            e = cudaMalloc(&dSoup_[S], allocFloat * sizeof(float));
-            if (e != cudaSuccess) {
-                // 显存紧张时提前回收超 4 代（>130ms）的旧槽并退回精确大小重试
-                (void)cudaGetLastError();
-                reclaimRetiredSoups_(4);
-                allocFloat = needFloat;
-                e = cudaMalloc(&dSoup_[S], allocFloat * sizeof(float));
-            }
-            if (e != cudaSuccess) { soupCap_[S] = 0; return failCuda("malloc soup", e); }
-            soupCap_[S] = allocFloat;
-        }
-        ExpandRawSoupKernel<<<256, 256>>>(dTri_, reinterpret_cast<const float3*>(m_.dev.pos),
-                                          m_.dev.vtxCap, dSoup_[S], nt * 3);
-        e = cudaGetLastError();
-        if (e != cudaSuccess) return failCuda("ExpandRawSoup", e);
-        // 确保写顶点流在释放锁、渲染线程拷贝前已完成（仅同步默认流，禁用全局 cudaDeviceSynchronize）
-        e = cudaStreamSynchronize(0);
-        if (e != cudaSuccess) return failCuda("sync soup", e);
-        out.dVerts = dSoup_[S];
-        out.nv = nt * 3;
+        // dCnt_ 同步回读已完成，默认流上的 CollectLiveTrisKernel 已全部落定；直接暴露零拷贝设备指针
+        out.dVerts = m_.dev.pos;
+        out.dTris = dTri_;
+        out.nv = vtxCount;
         out.nt = nt;
         return true;
     }
@@ -751,9 +719,10 @@ public:
         e = cudaMemcpy(&nt, dCnt_, sizeof(int), cudaMemcpyDeviceToHost);
         if (e != cudaSuccess) return failCuda("readback nt", e);
         if (nt > triCap_) nt = triCap_;
-        outSet_ = (outSet_ + 1) % kOutSets;
         out.direct = false;
+        out.indexed = false;
         out.dVerts = nullptr;
+        out.dTris = nullptr;
         out.gen = ++gen_;
         if (nt <= 0) {
             out.verts.clear();
@@ -818,37 +787,13 @@ private:
         return false;
     }
 
-    struct RetiredSoup {
-        float* ptr = nullptr;
-        long long retireGen = 0;
-    };
-
-    void reclaimRetiredSoups_(long long minAgeGens) {
-        if (retiredSoups_.empty()) return;
-        std::vector<RetiredSoup> keep;
-        keep.reserve(retiredSoups_.size());
-        for (const RetiredSoup& r : retiredSoups_) {
-            if (gen_ - r.retireGen >= minAgeGens) {
-                cudaFree(r.ptr);
-            } else {
-                keep.push_back(r);
-            }
-        }
-        retiredSoups_.swap(keep);
-    }
-
     float grid_ = 0.5f;
     imgpu::GpuMesh m_;
     int triCap_ = 0;
     int constructCalls_ = 0;
     int lastCompactLive_ = 0;
-    static constexpr int kOutSets = 3;  // 3 槽 × 33ms ≈ 100ms 轮换安全窗（较 4 槽省 25% 直连显存）
     int* dTri_ = nullptr;
     float3* dPos_ = nullptr;
-    float* dSoup_[kOutSets] = {};
-    size_t soupCap_[kOutSets] = {0, 0, 0};
-    std::vector<RetiredSoup> retiredSoups_;
-    int outSet_ = 0;
     long long gen_ = 0;
     int longEdgeLogCount_ = 0;
     int* dMark_ = nullptr;
@@ -1084,9 +1029,14 @@ struct LiveMeshSession::Impl {
                 };
 
                 if (useGpu && gpu) {
-                    if (gpu->resetMeshState()) {
+                    std::mutex* dMtxPtr = nullptr;
+                    {
+                        std::lock_guard<std::mutex> lk(qMtx);
+                        dMtxPtr = devMtx.get();
+                    }
+                    if (gpu->resetMeshState(dMtxPtr)) {
                         feedBatches([&](const im::PointRecord* c, int n) {
-                            return gpu->feedAndConstruct(c, n);
+                            return gpu->feedAndConstruct(c, n, dMtxPtr);
                         });
                         publishCurrent();
                     }
@@ -1125,7 +1075,12 @@ struct LiveMeshSession::Impl {
             const bool shouldPublish = (now - lastPublish >= kPublishInterval);
 
             if (useGpu && gpu) {
-                if (!gpu->feedAndConstruct(cards.data(), nc)) {
+                std::mutex* dMtxPtr = nullptr;
+                {
+                    std::lock_guard<std::mutex> lk(qMtx);
+                    dMtxPtr = devMtx.get();
+                }
+                if (!gpu->feedAndConstruct(cards.data(), nc, dMtxPtr)) {
                     // 中途失败安全退回 CPU
                     setGpuErr(gpu->lastError());
                     gpu.reset();

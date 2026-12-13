@@ -6,6 +6,7 @@
 #include "PointCloudBuffer.h"   // Scanner::data::MarkerRecord（latestMarkers 缓存）
 #include "core/marker/marker_cloud_fuse_cpu/marker_cloud_fuse_cpu.h"   // calib::MarkerCloudPoint
 
+#include <chrono>
 #include <cmath>
 
 #include <spdlog/spdlog.h>
@@ -26,6 +27,9 @@ SceneFeedAdapter::SceneFeedAdapter(QObject* parent) : QObject(parent) {
     qRegisterMetaType<Scanner::pipeline::LiveMeshHandle>("Scanner::pipeline::LiveMeshHandle");
     qRegisterMetaType<std::shared_ptr<const std::vector<float>>>("std::shared_ptr<const std::vector<float>>");
     qRegisterMetaType<std::shared_ptr<const std::vector<uint32_t>>>("std::shared_ptr<const std::vector<uint32_t>>");
+    // 261213 视角不按左相机跟随根因修复：Qt 5.15 不预注册 QVector<double> 运行时元类型，
+    // 此前跨线程 QueuedConnection 每次 emit 均被 Qt 静默丢弃（163996 帧全丢、applyScannerPoseView 0 次触发）
+    qRegisterMetaType<QVector<double>>("QVector<double>");
 }
 
 void SceneFeedAdapter::pushPostureView(const Scanner::Pose& /*live*/,
@@ -47,6 +51,24 @@ void SceneFeedAdapter::clearCache() {
                      latestMarkers_.size());
     latestMarkers_.clear();
     latestLaserCount_.store(0, std::memory_order_release);   // 261018 轻计数同清
+    lastPoseEmitMs_.store(0, std::memory_order_relaxed);     // 261213 新会话首帧立即投递位姿
+}
+
+void SceneFeedAdapter::notifyScannerPose(const double R[9], const double T[3]) {
+    if (frozen_.load(std::memory_order_acquire)) return;
+    // 261213 限频 ~30Hz（30ms 窗）：采集 130fps 下无需每 7.7ms 分配 QVector 塞 UI 队列
+    //（UI 渲染定时器 33ms）；首帧 lastPoseEmitMs_==0 必放行
+    constexpr int64_t kPoseMinIntervalMs = 30;
+    const int64_t nowMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count();
+    int64_t prev = lastPoseEmitMs_.load(std::memory_order_relaxed);
+    if (prev > 0 && (nowMs - prev) < kPoseMinIntervalMs) return;
+    if (!lastPoseEmitMs_.compare_exchange_strong(prev, nowMs, std::memory_order_relaxed))
+        return;
+    QVector<double> r(9), t(3);
+    for (int i = 0; i < 9; ++i) r[i] = R[i];
+    for (int i = 0; i < 3; ++i) t[i] = T[i];
+    emit scannerPoseUpdated(r, t);
 }
 
 void SceneFeedAdapter::pushCloudSnapshot(Scanner::pipeline::CloudViewHandle cloud) {

@@ -67,7 +67,7 @@ Result PointCloudBuffer::clear() {
         sessionNormals_.clear();   // 261121
         sessionPushedCount_ = 0;   // 261211
         sessionPushDroppedIdx_.clear();
-        editExclBuckets_.clear();  // 261205 编辑删除记忆同清
+        clearEditExcl_();          // 261205 编辑删除记忆同清
         editQuarantine_.clear();
     }
     {   // 261004 补：标志点段同清——原 clear 只清点云段，⑤重置后 markers 残留
@@ -92,7 +92,7 @@ void PointCloudBuffer::beginCloudSession() {
     sessionPushedCount_ = 0;               // 261211 滤点账同清
     sessionPushDroppedIdx_.clear();
     // 261205 编辑删除记忆随会话作废：被删点已在仓库里真删；新会话重扫到的区域可正常入仓
-    editExclBuckets_.clear();
+    clearEditExcl_();
     editQuarantine_.clear();
     version_.fetch_add(1, std::memory_order_release);
 }
@@ -119,7 +119,7 @@ void PointCloudBuffer::pushSessionCloud(const std::vector<float>& xyzInterleaved
         for (size_t i = 0; i < n; ++i) {
             const cv::Point3f p(xyzInterleaved[i * 3], xyzInterleaved[i * 3 + 1],
                                 xyzInterleaved[i * 3 + 2]);
-            if (!editExclBuckets_.empty() && isEditExcluded(p)) {
+            if (hasEditExcl_() && isEditExcluded(p)) {
                 sessionPushDroppedIdx_.push_back(static_cast<uint32_t>(i));
                 ++dropped;
                 continue;
@@ -188,7 +188,7 @@ void PointCloudBuffer::appendSessionCloud(const std::vector<float>& xyzTailInter
         for (size_t i = 0; i < n; ++i) {
             const cv::Point3f p(xyzTailInterleaved[i * 3], xyzTailInterleaved[i * 3 + 1],
                                 xyzTailInterleaved[i * 3 + 2]);
-            if (!editExclBuckets_.empty() && isEditExcluded(p)) { ++dropped; continue; }
+            if (hasEditExcl_() && isEditExcluded(p)) { ++dropped; continue; }
             allPoints_.push_back(p);
         }
         sessionNormals_.clear();               // 261121 追加点无法线→旧法线错位即清
@@ -251,13 +251,29 @@ inline int64_t exclKey(int32_t cx, int32_t cy, int32_t cz) {
 
 } // namespace
 
-// 查询只查本格一次（每个点 1 次哈希查找——全量推送百万点级时不拖慢采集线程）：
-// 每个已删位置除本格外，离某一侧格界 ≤ 容差时同时登记进该侧邻格（最多 8 格），
-// 保证格界两侧容差内的点也能命中
+// 261213 模块 D：扁平 CSR＋开放寻址编辑删除粗格索引（替代 unordered_map<i64, vector>）：
+// 1500 万被删位置内存由 3.5~5.0GB 降至 ~350MB，零每桶小 vector 堆分配，查询仍为 O(1)。
+static inline size_t exclHash64(int64_t key) noexcept {
+    uint64_t k = static_cast<uint64_t>(key);
+    k ^= k >> 33;
+    k *= 0xff51afd7ed558ccdULL;
+    k ^= k >> 33;
+    k *= 0xc4ceb9fe1a85ec53ULL;
+    k ^= k >> 33;
+    return static_cast<size_t>(k);
+}
+
 void PointCloudBuffer::rebuildEditExclusion(const std::vector<cv::Point3f>& positions, float tolMm) {
-    editExclBuckets_.clear();
+    clearEditExcl_();
     editExclTol2_ = tolMm * tolMm;
-    editExclBuckets_.reserve(positions.size() * 2);
+    if (positions.empty()) return;
+
+    struct KeyPt {
+        int64_t key;
+        cv::Point3f pt;
+    };
+    std::vector<KeyPt> entries;
+    entries.reserve(positions.size() + positions.size() / 2);
     for (const auto& p : positions) {
         const float c[3] = {p.x, p.y, p.z};
         int32_t cell[3];
@@ -276,21 +292,60 @@ void PointCloudBuffer::rebuildEditExclusion(const std::vector<cv::Point3f>& posi
                 for (int dz = -1; dz <= 1; ++dz) {
                     if (dz < 0 && lo[2] > tolMm) continue;
                     if (dz > 0 && hi[2] > tolMm) continue;
-                    editExclBuckets_[exclKey(cell[0] + dx, cell[1] + dy, cell[2] + dz)].push_back(p);
+                    entries.push_back(KeyPt{exclKey(cell[0] + dx, cell[1] + dy, cell[2] + dz), p});
                 }
             }
         }
     }
+    if (entries.empty()) return;
+
+    std::sort(entries.begin(), entries.end(),
+              [](const KeyPt& a, const KeyPt& b) { return a.key < b.key; });
+
+    // 统计唯一桶数并装填连续点池
+    editExclPts_.resize(entries.size());
+    size_t uniqBuckets = 0;
+    for (size_t i = 0; i < entries.size(); ++i) {
+        editExclPts_[i] = entries[i].pt;
+        if (i == 0 || entries[i].key != entries[i - 1].key) ++uniqBuckets;
+    }
+
+    size_t cap = 64;
+    while (cap * 6 < uniqBuckets * 10) cap <<= 1;  // 负载 <= 60%
+    editExclTable_.assign(cap, ExclBucketRef{});
+    editExclMask_ = cap - 1;
+
+    size_t i = 0;
+    while (i < entries.size()) {
+        const int64_t k = entries[i].key;
+        const size_t beg = i;
+        while (i < entries.size() && entries[i].key == k) ++i;
+        size_t pos = exclHash64(k) & editExclMask_;
+        while (editExclTable_[pos].key != kEmptyExclKey) pos = (pos + 1) & editExclMask_;
+        editExclTable_[pos] = ExclBucketRef{
+            k, static_cast<uint32_t>(beg), static_cast<uint32_t>(i - beg)};
+    }
 }
 
 bool PointCloudBuffer::isEditExcluded(const cv::Point3f& p) const {
-    const auto it = editExclBuckets_.find(exclKey(exclCellOf(p.x), exclCellOf(p.y), exclCellOf(p.z)));
-    if (it == editExclBuckets_.end()) return false;
-    for (const auto& q : it->second) {
-        const float dx = q.x - p.x, dy = q.y - p.y, dz = q.z - p.z;
-        if (dx * dx + dy * dy + dz * dz <= editExclTol2_) return true;
+    if (editExclTable_.empty()) return false;
+    const int64_t k = exclKey(exclCellOf(p.x), exclCellOf(p.y), exclCellOf(p.z));
+    size_t pos = exclHash64(k) & editExclMask_;
+    while (true) {
+        const ExclBucketRef& b = editExclTable_[pos];
+        if (b.key == k) {
+            const cv::Point3f* base = editExclPts_.data() + b.begin;
+            for (uint32_t i = 0; i < b.count; ++i) {
+                const float dx = base[i].x - p.x;
+                const float dy = base[i].y - p.y;
+                const float dz = base[i].z - p.z;
+                if (dx * dx + dy * dy + dz * dz <= editExclTol2_) return true;
+            }
+            return false;
+        }
+        if (b.key == kEmptyExclKey) return false;
+        pos = (pos + 1) & editExclMask_;
     }
-    return false;
 }
 
 size_t PointCloudBuffer::syncEditExclusions(const std::vector<cv::Point3f>& deletedPositions, float tolMm) {
@@ -318,7 +373,7 @@ size_t PointCloudBuffer::syncEditExclusions(const std::vector<cv::Point3f>& dele
             editQuarantine_.swap(stay);
         }
         // ② 仓库内落在已删位置容差内的点 → 移出到暂存（稳定保序：基线前缀仍连续）
-        if (!editExclBuckets_.empty()) {
+        if (hasEditExcl_()) {
             const size_t n = allPoints_.size();
             const bool colorsAligned = allColors_.size() == n;
             const bool normalsAligned = sessionNormals_.size() == (n - cloudBaseCount_) * 3;
@@ -384,7 +439,7 @@ size_t PointCloudBuffer::syncEditExclusions(const std::vector<cv::Point3f>& dele
 void PointCloudBuffer::commitEditExclusions() {
     std::unique_lock lock(rwlock_);
     const size_t forgotten = editQuarantine_.size();
-    editExclBuckets_.clear();
+    clearEditExcl_();
     editQuarantine_.clear();
     if (forgotten > 0)
         JMW_LOG_WARN("06-PointCloudBuffer",

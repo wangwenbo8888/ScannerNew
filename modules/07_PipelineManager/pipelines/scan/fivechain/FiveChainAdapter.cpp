@@ -159,14 +159,22 @@ FiveChainAdapter::FiveChainAdapter(const FiveChainConfig& cfg,
         renderMinIntervalMs_, renderFullEvery_);
     calib::LaserCloudFuseCUDAParams fp;
     fp.voxelSize = static_cast<float>(cfg_.voxelSizeMm);
-    fp.reserveVoxelCount = static_cast<size_t>(cfg_.voxelReserve);
-    fp.growSlotCount = static_cast<size_t>(cfg_.voxelGrowSlots);   // 沙盒 L533 同款
+    // 261213 按分辨率自适应融合初始槽位与 +10M 步长（防 12GB 显卡 50M->70M 扩容瞬间 4.8GB 峰值触发换页卡死 131s）：
+    //   0.1~0.25mm 精细档起步 30M 槽（1.2GB），>0.25mm 常规档起步 16M 槽（0.64GB），步长 10M 槽（+400MB/次）
+    size_t effReserve = static_cast<size_t>(cfg_.voxelReserve);
+    if (effReserve >= 50000000) {
+        effReserve = (cfg_.voxelSizeMm <= 0.25) ? 30000000 : 16000000;
+    }
+    size_t effGrow = static_cast<size_t>(cfg_.voxelGrowSlots);
+    if (effGrow > 10000000) effGrow = 10000000;
+    fp.reserveVoxelCount = effReserve;
+    fp.growSlotCount = effGrow;
     fp.saturationThreshold = cfg_.voxelSatThreshold;   // 261103 用户定档 3（原算子默认 5）
     fp.collectStatistics = true;
     fuse_ = std::make_unique<calib::LaserCloudFuseCuda>(fp);
     JMW_LOG_INFO("07-FiveChain",
-        "[FiveChainAdapter] 构造: voxel={}mm reserve={}M graySlots={} opJson={}",
-        cfg_.voxelSizeMm, cfg_.voxelReserve / 1000000, cfg_.graySlots,
+        "[FiveChainAdapter] 构造: voxel={}mm reserve={}M grow={}M graySlots={} opJson={}",
+        cfg_.voxelSizeMm, effReserve / 1000000, effGrow / 1000000, cfg_.graySlots,
         opJson != nullptr ? "沙盒对拍参" : "产线默认");
 }
 
@@ -3743,7 +3751,9 @@ Scanner::Result FiveChainAdapter::startRealtime(
                         }
                         LiveMeshHandle h;
                         h.direct = upd->direct;
+                        h.indexed = upd->indexed;
                         h.dVerts = upd->dVerts;
+                        h.dTris = upd->dTris;
                         h.nv = upd->nv;
                         h.nt = upd->nt;
                         h.gen = upd->gen;
@@ -3880,8 +3890,10 @@ void FiveChainAdapter::collectorLoop() {
         lastPoseT_[2] = prod.T[2];
         harness_->diagLaserPts_.fetch_add(prod.laserPoints3D,
                                           std::memory_order_relaxed);
-        // 261115 位姿通道：每帧配准位姿直推 UI（第一人称视角跟随；03 侧自节流）
-        if (sceneFeed_) sceneFeed_->notifyScannerPose(prod.R, prod.T);
+        // 261115 位姿通道：配准成功帧位姿直推 UI（第一人称视角跟随；SceneFeedAdapter 30ms 节流）
+        // 261213 仅有效配准帧（first/flow/fuse）推送——未配准/hold/skip 帧不刷新位姿窗
+        if (sceneFeed_ && (prod.regSource == "first" || prod.regSource == "flow" || prod.regSource == "fuse"))
+            sceneFeed_->notifyScannerPose(prod.R, prod.T);
         // 261028 标志点融合（体素 5mm＋EMA 精化——替代简单去重）
         // 261103 孪生修复（同激光八轮门）：hold/skip 过期位姿帧的标志点不进
         // C 线累积/显示云——此前仅激光有门，标志点在配准断档期按冻结位姿

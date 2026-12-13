@@ -167,22 +167,33 @@ struct GpuMesh {
     int frameCount = 0;  // +0x150 semantics
     int quiet = 0;       // suppress per-frame diagnostics (fuzz sessions)
 
-    int Initialize(float grid_, int vtxCap_ = 30000000) {
+    int Initialize(float grid_, int vtxCap_ = 0) {
         grid = grid_;
         const int cardCap = 250000;   // 单帧卡片上限（> kMaxCellsPerFrame=200k；省 1.5GB 显存）
-        struct Tier { int vtx; int tri; int buckets; };
+        // 261213 基于 cudaMemGetInfo 的物理显存自适应选档（WDDM 下超物理显存会静默换页慢 50 倍）：
+        //   >=10.2GB（16/24GB 卡，或 12GB 卡停机后终局构网五链已释放）→ 50M/60M/3M 桶（5.56GB）
+        //   >= 7.5GB（12GB 卡实时扫描期，五链融合表已占 ~1.5~2GB）     → 35M/45M/2.5M 桶（4.10GB，留 4GB+ 给融合扩容不换页）
+        //   >= 5.5GB                                                  → 25M/30M/2M 桶（2.95GB）
+        //   兜底                                                      → 12M/15M/1M 桶（1.55GB）
+        struct Tier { int vtx; int tri; int buckets; size_t minFreeMiB; };
         const Tier tiers[] = {
-            {(vtxCap_ > 0) ? vtxCap_ : 30000000, 30000000, 2000000},  // 261212: 30M 顶点 / 30M 三角 / 2M 桶（~3.0GB）
-            {15000000, 18000000, 1500000},                            // 显存紧张自动降级档①（~1.9GB）
-            {10000000, 12000000, 1000000},                            // 显存紧张自动降级档②（~1.5GB）
+            {50000000, 60000000, 3000000, 10200},
+            {35000000, 45000000, 2500000, 7500},
+            {25000000, 30000000, 2000000, 5500},
+            {12000000, 15000000, 1000000, 0},
         };
+        size_t freeB = 0, totalB = 0;
+        const bool gotInfo = (cudaMemGetInfo(&freeB, &totalB) == cudaSuccess);
+        const size_t freeMiB = gotInfo ? (freeB / (1024ull * 1024ull)) : 6500;
         int rc = -1;
         for (const Tier& t : tiers) {
-            rc = AllocAll(dev, cardCap, t.vtx, t.tri, t.buckets);
+            if (gotInfo && freeMiB < t.minFreeMiB && t.minFreeMiB > 0) continue;
+            const int vtx = (vtxCap_ > 0 && vtxCap_ < t.vtx) ? vtxCap_ : t.vtx;
+            rc = AllocAll(dev, cardCap, vtx, t.tri, t.buckets);
             if (rc == 0) {
                 std::fprintf(stderr,
-                    "[LiveMesh][GPU] Initialize ok: vtxCap=%dM triCap=%dM buckets=%dM\n",
-                    t.vtx / 1000000, t.tri / 1000000, t.buckets / 1000000);
+                    "[LiveMesh][GPU] Initialize ok: vtxCap=%dM triCap=%dM buckets=%.1fM (freeVRAM=%zuMiB)\n",
+                    vtx / 1000000, t.tri / 1000000, t.buckets / 1000000.0, freeMiB);
                 break;
             }
             FreeAll(dev);

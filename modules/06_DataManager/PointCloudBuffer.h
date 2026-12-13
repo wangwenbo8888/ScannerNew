@@ -10,8 +10,8 @@
 #include "ICloudWarehouse.h"   // 07 融合线程直写口（260919 正式接线）
 #include <atomic>
 #include <cstdint>
+#include <limits>
 #include <shared_mutex>
-#include <unordered_map>
 
 namespace Scanner::data {
 
@@ -92,10 +92,24 @@ private:
     // 后法线长度不齐，关闭会话后的显示不带着色）。push/append/begin/clear/同步删除时重置
     size_t sessionPushedCount_ = 0;
     std::vector<uint32_t> sessionPushDroppedIdx_;
-    // 261205 编辑删除：已删位置粗格哈希（2mm 格；查询只查本格一次——位置离格界 ≤容差
-    // 时同时登记进邻格）＋被移出点暂存（撤销放回）。均受 rwlock_ 保护
-    std::unordered_map<int64_t, std::vector<cv::Point3f>> editExclBuckets_;
+    // 261213 模块 D：扁平 CSR＋开放寻址编辑删除粗格索引（替代 unordered_map<i64, vector>）：
+    // 1500 万已删位置内存从 3.5~5.0GB 降至 ~350MB（零每桶小 vector 堆分配），查询仍 O(1)
+    static constexpr int64_t kEmptyExclKey = std::numeric_limits<int64_t>::min();
+    struct ExclBucketRef {
+        int64_t key = kEmptyExclKey;
+        uint32_t begin = 0;
+        uint32_t count = 0;
+    };
+    std::vector<ExclBucketRef> editExclTable_;
+    size_t editExclMask_ = 0;
+    std::vector<cv::Point3f> editExclPts_;
     float editExclTol2_ = 0.25f;
+    void clearEditExcl_() {
+        editExclTable_.clear();
+        editExclMask_ = 0;
+        editExclPts_.clear();
+    }
+    bool hasEditExcl_() const noexcept { return !editExclPts_.empty(); }
     struct EditQuarantine {
         cv::Point3f pos;
         cv::Vec3b color;

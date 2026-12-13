@@ -30,8 +30,10 @@ struct CloudViewHandle {
 
 /// 261212 自 zg_chain 沙盒移植：实时三角面预览句柄（显卡直连顶点流或 Host 回退网格）
 struct LiveMeshHandle {
-    bool direct = false;              // true＝显存直连顶点流；false＝Host 顶点＋索引
-    const void* dVerts = nullptr;     // 显卡顶点流指针（direct==true 时有效，nv=3*nt）
+    bool direct = false;              // true＝显存直连；false＝Host 顶点＋索引
+    bool indexed = false;             // 261213 true＝索引直连（dVerts=去重 float3[nv]，dTris=uint32[3*nt]）
+    const void* dVerts = nullptr;     // 显卡顶点指针（direct==true 时有效）
+    const void* dTris = nullptr;      // 显卡索引指针（direct && indexed 时有效）
     int nv = 0;
     int nt = 0;
     long long gen = 0;

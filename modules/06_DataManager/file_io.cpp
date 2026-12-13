@@ -157,31 +157,59 @@ bool importPLY(const std::string& filepath,
     return !points.empty();
 }
 
+bool exportPLYInterleaved(const std::string& filepath, const float* xyz, size_t count,
+                          const float* normals)
+{
+    std::ofstream f(filepath, std::ios::binary | std::ios::trunc);
+    if (!f.is_open()) return false;
+    const bool hasN = (normals != nullptr && count > 0);
+    f << "ply\n"
+      << "format binary_little_endian 1.0\n"
+      << "element vertex " << count << "\n"
+      << "property float x\nproperty float y\nproperty float z\n";
+    if (hasN)
+        f << "property float nx\nproperty float ny\nproperty float nz\n";
+    f << "end_header\n";
+    if (!xyz || count == 0) return static_cast<bool>(f);
+    if (!hasN) {
+        // 纯坐标：整块流式二进制写出（4MB 分块）
+        constexpr size_t kChunkPts = 262144;
+        for (size_t off = 0; off < count; off += kChunkPts) {
+            const size_t n = std::min(kChunkPts, count - off);
+            f.write(reinterpret_cast<const char*>(xyz + off * 3),
+                    static_cast<std::streamsize>(n * 3 * sizeof(float)));
+        }
+    } else {
+        // 坐标＋法线交错 6 float/点，4MB 分块拼装写出
+        constexpr size_t kChunkPts = 131072;
+        std::vector<float> buf;
+        buf.resize(kChunkPts * 6);
+        for (size_t off = 0; off < count; off += kChunkPts) {
+            const size_t n = std::min(kChunkPts, count - off);
+            for (size_t i = 0; i < n; ++i) {
+                const size_t src = (off + i) * 3;
+                float* dst = buf.data() + i * 6;
+                dst[0] = xyz[src + 0]; dst[1] = xyz[src + 1]; dst[2] = xyz[src + 2];
+                dst[3] = normals[src + 0]; dst[4] = normals[src + 1]; dst[5] = normals[src + 2];
+            }
+            f.write(reinterpret_cast<const char*>(buf.data()),
+                    static_cast<std::streamsize>(n * 6 * sizeof(float)));
+        }
+    }
+    return static_cast<bool>(f);
+}
+
 bool exportPLY(const std::string& filepath,
                const std::vector<cv::Point3f>& points,
                const std::vector<cv::Point3f>* normals)
 {
-    std::ofstream f(filepath, std::ios::binary);
-    if (!f.is_open()) return false;
-    bool hasN = normals && normals->size() == points.size();
-    // header
-    f << "ply\n";
-    f << "format ascii 1.0\n";
-    f << "element vertex " << points.size() << "\n";
-    f << "property float x\nproperty float y\nproperty float z\n";
-    if (hasN)
-        f << "property float nx\nproperty float ny\nproperty float nz\n";
-    f << "end_header\n";
-    // data
-    f << std::fixed;
-    f.precision(5);
-    for (size_t i = 0; i < points.size(); ++i) {
-        f << points[i].x << " " << points[i].y << " " << points[i].z;
-        if (hasN)
-            f << " " << (*normals)[i].x << " " << (*normals)[i].y << " " << (*normals)[i].z;
-        f << "\n";
-    }
-    return true;
+    static_assert(sizeof(cv::Point3f) == 3 * sizeof(float), "cv::Point3f must be tightly packed 3 floats");
+    const bool hasN = normals && normals->size() == points.size();
+    const float* xyzPtr = points.empty() ? nullptr : reinterpret_cast<const float*>(points.data());
+    const float* nrmPtr = (hasN && !normals->empty())
+                              ? reinterpret_cast<const float*>(normals->data())
+                              : nullptr;
+    return exportPLYInterleaved(filepath, xyzPtr, points.size(), nrmPtr);
 }
 
 // --- PCD ---

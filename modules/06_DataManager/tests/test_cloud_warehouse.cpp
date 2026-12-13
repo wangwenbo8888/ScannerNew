@@ -401,3 +401,28 @@ TEST(CloudWarehouse, EditExclusionResyncIsIdempotent) {
     EXPECT_EQ(buf.getTotalPointCount(), 2);
     EXPECT_FALSE(hasPoint(snapshotPoints(buf), kB));
 }
+
+// —— 18. 261213 模块 D：扁平编辑删除索引大批量精确筛选与撤销还原 ——
+TEST(CloudWarehouse, FlatEditExclusionLargeBatchExactAndUndo) {
+    PointCloudBuffer buf;
+    const size_t N = 50000;
+    std::vector<float> xyz;
+    xyz.reserve(N * 3);
+    std::vector<cv::Point3f> del;
+    del.reserve(N / 2);
+    for (size_t i = 0; i < N; ++i) {
+        const float x = static_cast<float>(i % 250) * 1.0f;
+        const float y = static_cast<float>(i / 250) * 1.0f;
+        const float z = 300.0f;
+        xyz.push_back(x); xyz.push_back(y); xyz.push_back(z);
+        if (x < 125.0f) del.emplace_back(x + 0.1f, y - 0.1f, z);  // 距真点 0.14mm < 0.5mm
+    }
+    buf.pushSessionCloud(xyz);
+    ASSERT_EQ(buf.getTotalPointCount(), static_cast<int>(N));
+    const size_t removed = buf.syncEditExclusions(del, 0.5f);
+    EXPECT_EQ(removed, N / 2);
+    EXPECT_EQ(buf.getTotalPointCount(), static_cast<int>(N / 2));
+    // 撤销全部删除应 100% 放回
+    EXPECT_EQ(buf.syncEditExclusions({}, 0.5f), 0u);
+    EXPECT_EQ(buf.getTotalPointCount(), static_cast<int>(N));
+}

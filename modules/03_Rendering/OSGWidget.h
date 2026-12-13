@@ -62,8 +62,9 @@ public:
     /// ——工程树「三角面 001」计数显示用
     size_t lastMeshTriangleCount() const { return m_lastMeshTriangles; }
 
-    // 261212 自 zg_chain 沙盒移植：实时三角面预览（显卡直连顶点流 / Host 回退）
-    void updateLiveMeshDirect(const void* dVerts, int nv, int nt, long long gen,
+    // 261212 自 zg_chain 沙盒移植：实时三角面预览（261213 升级支持索引直连 VBO+EBO / Host 回退）
+    void updateLiveMeshDirect(const void* dVerts, const void* dTris, bool indexed,
+                              int nv, int nt, long long gen,
                               bool bboxValid, const double bbox[6],
                               std::shared_ptr<std::mutex> devLock,
                               std::shared_ptr<std::atomic<bool>> devAlive,

@@ -80,9 +80,11 @@ struct LiveMeshParams {
 
 /// 一帧实时构网结果快照（直接产自 OpenCV 世界坐标系，与产线点云/标志点同系）
 struct LiveMeshUpdate {
-    bool direct = false;              // true＝显存直连顶点流（dVerts 有效，nv=3*nt）
-    const void* dVerts = nullptr;     // GPU 轮换缓冲顶点流指针（float[3*nv]）
-    int nv = 0;                       // 顶点数（直连模式＝3*nt；Host 模式＝去重顶点数）
+    bool direct = false;              // true＝显存直连（dVerts 有效；indexed=true 时 dTris 亦有效）
+    bool indexed = false;             // 261213 true＝索引直连（dVerts=去重 float3[nv]，dTris=uint32[3*nt]，glDrawElements）
+    const void* dVerts = nullptr;     // GPU 顶点指针（indexed=true 为去重 m_.dev.pos；否则为展开汤）
+    const void* dTris = nullptr;      // GPU 索引指针（indexed=true 时为 uint32[3*nt]）
+    int nv = 0;                       // 顶点数（indexed=true 为去重顶点数；非索引＝3*nt）
     int nt = 0;                       // 三角面数
     long long gen = 0;                // 单调递增代号（用于画图侧判定是否需要重新 D2D 拷贝）
     std::vector<float> verts;         // Host 模式顶点（3*nv float）

@@ -193,9 +193,12 @@ TEST(LiveMeshEngineTest, AsyncSessionProducesDirectHandleAndValidBbox) {
     }
     EXPECT_TRUE(sess.isGpuActive());
     EXPECT_TRUE(lastUpd->direct);
+    EXPECT_TRUE(lastUpd->indexed);
     EXPECT_NE(lastUpd->dVerts, nullptr);
+    EXPECT_NE(lastUpd->dTris, nullptr);
     EXPECT_GT(lastUpd->nt, 500);
-    EXPECT_EQ(lastUpd->nv, lastUpd->nt * 3);
+    EXPECT_GT(lastUpd->nv, 500);
+    EXPECT_LT(lastUpd->nv, lastUpd->nt * 3);   // 261213 索引直连去重顶点严格少于展开顶点汤
     EXPECT_TRUE(lastUpd->bboxValid);
     EXPECT_GT(lastUpd->bbox[5], 270.0);  // OpenCV z 约在 [280, 300]
 

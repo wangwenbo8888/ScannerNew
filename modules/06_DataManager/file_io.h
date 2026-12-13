@@ -23,6 +23,9 @@ bool importXYZ(const std::string& filepath, std::vector<cv::Point3f>& points, st
 bool exportXYZ(const std::string& filepath, const std::vector<cv::Point3f>& points, const std::vector<cv::Point3f>* normals = nullptr);
 bool importPLY(const std::string& filepath, std::vector<cv::Point3f>& points, std::vector<cv::Point3f>* normals = nullptr);
 bool exportPLY(const std::string& filepath, const std::vector<cv::Point3f>& points, const std::vector<cv::Point3f>* normals = nullptr);
+/// 261213 模块 C：零拷贝流式二进制 PLY 写出（5000 万点 ~600MB 耗时 ~1.5s，省 600MB 临时 vector 拷贝）
+bool exportPLYInterleaved(const std::string& filepath, const float* xyz, size_t count,
+                          const float* normals = nullptr);
 bool importPCD(const std::string& filepath, std::vector<cv::Point3f>& points, std::vector<cv::Point3f>* normals = nullptr);
 bool exportPCD(const std::string& filepath, const std::vector<cv::Point3f>& points, const std::vector<cv::Point3f>* normals = nullptr);
 
