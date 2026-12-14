@@ -7,6 +7,7 @@
 
 #include "pipelines/globaloptim/gba_frame_health.h"
 #include "pipelines/globaloptim/zg_mesh_ply.h"
+#include "pipelines/scan/fivechain/fc_line_continuity.h"
 
 using namespace Scanner::pipeline;
 
@@ -125,4 +126,52 @@ TEST(ZgPipelineGatesTest, WriteZgMeshBinaryPlyMirrorsZAndReversesWinding) {
     EXPECT_EQ(idx[2], 1);
 
     std::filesystem::remove(tmp, ec);
+}
+
+// 261213 选项 2 回归：沿单条激光线 3D 连续性切段门——
+// 1) 在多条线按行交错排布下，同时完整保留 40mm 高度差的桌面段与工件顶面段（不像单平面门误杀立体工件）；
+// 2) 100% 精准剔除台阶单目遮挡错配（3~5 点、跳变 +6~+36mm）与孤立反光短碎段。
+TEST(ZgPipelineGatesTest, LineContinuityKeeps3DStepWorkpieceAndKillsOcclusionFragments) {
+    using namespace Scanner::pipeline::fc;
+    std::vector<float> xyz;
+    std::vector<int> ids;
+    auto pushPt = [&](int lid, float x, float y, float z) {
+        ids.push_back(lid);
+        xyz.push_back(x); xyz.push_back(y); xyz.push_back(z);
+    };
+
+    // 按行交错写入 2 条激光线（lid=10, lid=11）：
+    //   · 行 0..19：桌面段（z=400mm，间距 0.3mm，每条线 20 点 → 保留）
+    //   · 行 20..23：台阶遮挡错配段（z=435mm 跳变 +35mm，每条线仅 4 点 → 必须全剔）
+    //   · 行 24..43：高出桌面 40mm 的金属工件顶面（z=360mm，间距 0.3mm，每条线 20 点 → 必须全留）
+    //   · 行 44..46：反光短碎段（z=367mm 跳变 +7mm，仅 3 点 → 必须全剔）
+    for (int row = 0; row < 47; ++row) {
+        for (int lid : {10, 11}) {
+            const float x = (lid == 10) ? -20.0f : 20.0f;
+            const float y = row * 0.3f;
+            float z = 400.0f;
+            if (row >= 20 && row <= 23) z = 435.0f;       // 遮挡错配 +35mm（4 点）
+            else if (row >= 24 && row <= 43) z = 360.0f;  // 真实工件顶面（高 40mm，20 点）
+            else if (row >= 44) z = 367.0f;               // 反光短碎段 +7mm（3 点）
+            pushPt(lid, x, y, z);
+        }
+    }
+
+    const int n0 = static_cast<int>(ids.size());  // 47 * 2 = 94
+    const auto r = filterLineContinuity3D(xyz.data(), ids.data(), n0, /*jumpMm=*/3.5f, /*minRunPts=*/8);
+    EXPECT_EQ(r.runsTotal, 8);   // 2 线 × 4 段
+    EXPECT_EQ(r.runsKept, 4);    // 仅桌面 2 段 + 工件顶面 2 段保留
+    EXPECT_EQ(r.kept, 80);       // (20 + 20) * 2
+    EXPECT_EQ(r.pruned, 14);     // (4 + 3) * 2
+
+    int keptTable = 0, keptTop = 0, keptBad = 0;
+    for (int i = 0; i < r.kept; ++i) {
+        const float z = xyz[3 * i + 2];
+        if (std::fabs(z - 400.0f) < 0.1f) ++keptTable;
+        else if (std::fabs(z - 360.0f) < 0.1f) ++keptTop;
+        else ++keptBad;
+    }
+    EXPECT_EQ(keptTable, 40) << "桌面段应 100% 保留";
+    EXPECT_EQ(keptTop, 40) << "高出桌面 40mm 的真实立体工件顶面应 100% 保留";
+    EXPECT_EQ(keptBad, 0) << "遮挡错配与反光短碎段应 0 残留";
 }

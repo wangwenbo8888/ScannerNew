@@ -338,7 +338,7 @@ private:
     void ch2FullGpu_(FcJob* j);   // 【全GPU链2】ch2 消费体（cS_ 流：匹配→重建→D2H→E 块）
     // 261030 激光帧质量门＋飞线剪枝（Z-IQR 弥散弃帧＋逐线离面剔点）——
     // 分体/全GPU 两路共用；ids 可空（空＝仅 Z 门）【261103 集成重放件】
-    void applyLaserQualityGates_(FcJob* j, int slot, const int* ids);
+    void applyLaserQualityGates_(FcJob* j, int slot, int* ids);
     void fuseLoop();       // CUDA链2（到齐配对＋融合＋F 单点产出）
     // 261103 FC-EPAIR 成簇归因探针（fuseLoop 配对闸 chC_/chE_ 到达时刻——5s 聚合）
     void epairAggProbe_(std::chrono::steady_clock::time_point now);
@@ -559,6 +559,11 @@ private:
     std::atomic<size_t> zGateDrops_{0};       // 弥散弃帧累计（观测口径）
     std::atomic<size_t> zLinePruned_{0};      // 飞线剪枝点累计（chain2 统计）
     int linePlaneGateMm_ = 0;                 // 飞线门（0=关；config/env）
+    // 261213 沿单条激光线 3D 深度连续性切段门（缺省关＝零回归；config operators.laser_reconstruct.*）
+    bool  lineContinuityGate_ = false;
+    float lineJumpMm_ = 3.5f;
+    int   lineMinRunPts_ = 8;
+    std::atomic<size_t> zContPruned_{0};
     std::unique_ptr<calib::LaserReconstructCpu> reconCpu_;
 
     // —— 261212 自 zg_chain 沙盒移植（均默认关＝零回归，由 config/fivechain_operators.json 控）——

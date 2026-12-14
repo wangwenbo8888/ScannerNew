@@ -4,6 +4,7 @@
 // 113.5-118.7 FPS；历史 42.8 病理未复现，诱因模式已改 cv 阻塞＋lmask 多槽环）
 // ②Job 池化零分配 ③配对/重排 map→定容环 ④逐帧指标 fc_metrics/fc_summary CSV。
 #include "fc_executor.h"
+#include "fc_line_continuity.h"
 #include "cuda_census.h"
 #include "jmw_logging.h"   // 261103 FC-EPAIR 探针（聚合日志）
 #include "pipelines/globaloptim/zg_mesh_ply.h"   // 261212 Z4 在线 TSDF 网格写出
@@ -417,8 +418,21 @@ FiveChainExecutor::FiveChainExecutor(Harness& h, int firstIdx, int totalCycles,
         const auto& jn = h_.cfg_.opParams("laser_reconstruct");
         if (jn.contains("linePlaneGateMm"))
             linePlaneGateMm_ = jn.value("linePlaneGateMm", 0);
+        if (jn.is_object()) {
+            lineContinuityGate_ = jn.value("lineContinuityGate", false);
+            lineJumpMm_ = jn.value("lineJumpMm", 3.5f);
+            lineMinRunPts_ = jn.value("lineMinRunPts", 8);
+            if (!(lineJumpMm_ > 0.0f && lineJumpMm_ <= 50.0f)) lineJumpMm_ = 3.5f;
+            if (lineMinRunPts_ < 2) lineMinRunPts_ = 2;
+            if (lineMinRunPts_ > 200) lineMinRunPts_ = 200;
+        }
     }
     if (const char* e = getenv("JMW_FC_LINEPLANE")) linePlaneGateMm_ = atoi(e);
+    if (lineContinuityGate_) {
+        JMW_LOG_INFO("07-FiveChain",
+            "[FC-LINECONT] 沿线 3D 连续性切段门已启用: jumpMm={:.1f} minRunPts={} (linePlaneGateMm={})",
+            lineJumpMm_, lineMinRunPts_, linePlaneGateMm_);
+    }
     reconCpu_ = std::make_unique<calib::LaserReconstructCpu>(reconP_);
     // —— 261212 自 zg_chain 沙盒移植：Z1 三维化 / Z3 质量门 / Z4 在线 TSDF 融合 ——
     {
@@ -746,6 +760,11 @@ FiveChainExecutor::~FiveChainExecutor() {
     if (zgGateOn_) {
         JMW_LOG_INFO("07-FiveChain",
             "[FC-ZG] Z3 质量门累计拦截={} 帧", zgGateBlocked_.load());
+    }
+    if (lineContinuityGate_) {
+        JMW_LOG_INFO("07-FiveChain",
+            "[FC-LINECONT] 沿线 3D 连续性门累计剔除={} 点（台阶遮挡错配/反光短碎段）",
+            zContPruned_.load());
     }
     if (zgOnlineFuseOn_ && zgOnlinePf_) {
         const long long nf = zgOnlineFusedFrames_.load();
@@ -2654,14 +2673,14 @@ void FiveChainExecutor::chain2Loop() {
 // 离面散点。E 块就地压缩。ids 空＝跳过飞线门（仅 Z 门）。
 // ============================================================================
 void FiveChainExecutor::applyLaserQualityGates_(FcJob* j, int slot,
-                                                const int* ids) {
-    if (j->eCount <= 200) return;
-    // —— Z-IQR 弥散门 ——
+                                                int* ids) {
+    if (j->eCount <= 0) return;
+    // —— Z-IQR 弥散门（>200 点才做统计）——
     static const int sZgate = [] {
         const char* e = getenv("JMW_FC_ZIQR");
         return e ? atoi(e) : 60;
     }();
-    if (sZgate > 0) {
+    if (j->eCount > 200 && sZgate > 0) {
         zScratch_.resize(static_cast<size_t>(j->eCount));
         const float* eb0 = eBlocks_[static_cast<size_t>(slot)];
         for (int q = 0; q < j->eCount; ++q)
@@ -2690,8 +2709,19 @@ void FiveChainExecutor::applyLaserQualityGates_(FcJob* j, int slot,
             return;
         }
     }
-    // —— 帧内逐线离面剪枝（飞线门；ids 空＝跳过）——
-    if (linePlaneGateMm_ <= 0 || ids == nullptr) return;
+    // —— 261213 沿单条激光线 3D 深度连续性切段门（专剔台阶遮挡错配与反光碎段，不误杀真 3D 台阶工件）——
+    if (lineContinuityGate_ && ids != nullptr && j->eCount > 0) {
+        const auto cr = Scanner::pipeline::fc::filterLineContinuity3D(
+            eBlocks_[static_cast<size_t>(slot)], ids, j->eCount,
+            lineJumpMm_, lineMinRunPts_);
+        if (cr.pruned > 0) {
+            zContPruned_.fetch_add(static_cast<size_t>(cr.pruned), std::memory_order_relaxed);
+            j->eCount = cr.kept;
+            if (j->eCount <= 0) return;
+        }
+    }
+    // —— 帧内逐线离面剪枝（飞线门；ids 空或点数<=200＝跳过）——
+    if (j->eCount <= 200 || linePlaneGateMm_ <= 0 || ids == nullptr) return;
     const int sLinePlane = linePlaneGateMm_;
     float* eb = eBlocks_[static_cast<size_t>(slot)];
     const int n = j->eCount;
@@ -2917,9 +2947,9 @@ void FiveChainExecutor::ch2FullGpu_(FcJob* j) {
                 j->prod.laserPoints3D = n;   // 截断后实入 E 块口径（与分体一致）
                 if (mr.matchedCount > eCapPts_)
                     eTruncPts_.fetch_add(mr.matchedCount - eCapPts_);
-                // 飞线门需逐点线号（fullGpu 路线号在设备——按需 D2H）
-                const int* fgIds = nullptr;
-                if (j->eCount > 200 && linePlaneGateMm_ > 0) {
+                // 飞线门 / 沿线连续性门需逐点线号（fullGpu 路线号在设备——按需 D2H）
+                int* fgIds = nullptr;
+                if ((j->eCount > 200 && linePlaneGateMm_ > 0) || (j->eCount > 0 && lineContinuityGate_)) {
                     zIdsScratch_.resize(static_cast<size_t>(n));
                     cudaMemcpy(zIdsScratch_.data(),
                                mr.d_matched_line_ids->ptr(),

@@ -505,7 +505,13 @@
       "maxDepth": 550,
       "_c_deviceId": "GPU 卡号",
       "deviceId": 0,
-      "linePlaneGateMm": 15
+      "linePlaneGateMm": 15,
+      "_c_lineContinuityGate": "261213 沿单条激光线 3D 深度连续性切段门（源码默认 false＝零回归）：按 lineId 分桶沿线检测 3D 跳变，切段并剔除孤立短碎段，专杀台阶单目遮挡错配与反光碎段且不误杀 30~50mm 高立体工件；开启时建议将 linePlaneGateMm 设 0",
+      "lineContinuityGate": false,
+      "_c_lineJumpMm": "沿线相邻点 3D 欧氏跳变切段阈值（mm，默认 3.5）",
+      "lineJumpMm": 3.5,
+      "_c_lineMinRunPts": "沿线连续子段最少保留点数（少于此值的孤立短碎段剔除，默认 8）",
+      "lineMinRunPts": 8
     },
     "zg_triangulate": {
       "_": "【261212 自 zg_chain 沙盒移植】Z1 内联激光三维化（替代现役 laser_reconstruct 的 Q 矩阵重建，带基线温度补偿与 XY/深度带通门；输出自动镜像回产线 OpenCV 坐标系）。",
