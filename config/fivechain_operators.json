@@ -603,7 +603,13 @@
       "_c_maxFrames": "均匀抽帧上限（0＝不限；长会话防 CPU 重放耗时数十分钟，默认 300 帧约 30~45 秒出完整网格）",
       "maxFrames": 300,
       "_c_backend": "261212 终局构网后端：\"gpu\"＝GPU 全量帧 InstantMesh 构网（不抽 1/46，100% 重放优化后位姿＋已删排除帧，~5~10s 产出与实时同等致密的终局网格）；\"cpu\"＝原 CPU ZGOrigFusion（受 maxFrames 抽帧限制）",
-      "backend": "gpu"
+      "backend": "gpu",
+      "_c_autoFitGrid": "【261220】收工定档：建终局构网器前，按将投喂的同一批帧数各候选格长（上方格长×1/2/3/4/5/6/8）下的 TSDF 槽数，取装得下预算的最细格长（上方格长是上限）。false＝按上方格长直接建表（Z6 表约 5,704 万体素，0.1 mm 档扫大物体会静默截断终版点云）",
+      "autoFitGrid": true,
+      "_c_gridBudgetSlots": "收工定档的槽数预算（缺省 4,500 万＝Z6 表有效上限的 79%；数的是同一批帧同一公式，余量只防边界）",
+      "gridBudgetSlots": 45000000,
+      "_c_gridMaxFactor": "收工定档候选格长的最大倍数（1..64）：全部候选都超预算时取最粗候选并记 WARN",
+      "gridMaxFactor": 8
     },
     "live_mesh_preview": {
       "_": "【261212 自 zg_chain 沙盒移植】扫描期实时三角面预览（独立异步线程 + GPU 实时构网 InstantMesh 净室重写 + CUDA-GL 显卡直连渲染，三角留显存不搬回内存，单次画屏 <0.1ms；出错自动退回内存渲染，满丢不反压扫描链）。",

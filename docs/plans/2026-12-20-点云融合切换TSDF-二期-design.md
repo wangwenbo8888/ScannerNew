@@ -1,7 +1,7 @@
 # 点云融合切换 TSDF · 二期设计（收工定档＋并行过渡的数据 TSDF）
 
 - **日期**：2026-12-20
-- **状态**：**已批准**（261220 人工逐段「可以」；裁定记录见 §9）——步骤 1 待出实施计划
+- **状态**：**已批准**（261220 人工逐段「可以」；裁定记录见 §9）——**步骤 1 已实施**（261220；`test_globaloptim` 52/52，Release／Debug 全量 ctest 各 140/140；真机待人工），步骤 2 待步骤 1 真机复验后出实施计划
 - **前作**：`2026-12-20-点云融合切换TSDF-design.md`（一期设计与 §6 二期草案）。本篇据 R1 实测重定二期范围与做法，§6 草案中与之冲突处以本篇为准。
 - **触发**：一期真机验证后人工「然后做二期」→「先做 R1 实测」→ 实测结果推翻 §6.8 的容量假设 → 逐段裁定
 - **涉及**：步骤 1 只改 07（`GlobalOptimObject`＋新纯逻辑头＋`ScanPipeline` 配置流＋`config`）；步骤 2 涉及 09/07/06/02
@@ -81,7 +81,7 @@ Z6 收工重放按界面格长建表（`zg_orig_fusion.followUiResolution=true`�
 
 | 文件 | 改动 |
 |---|---|
-| `pipelines/globaloptim/tsdf_grid_budget.h`（新，纯逻辑头） | `TsdfGridBudgetConfig`（`autoFit`／`budgetSlots`／`maxFactor`）；`countTsdfSlots(frames, gridMm, abortAbove)`——CPU 开放寻址哈希表（2^27 槽 × 8 B ＝ 1 GB，临时），OpenMP 按帧并行、原子插入、超限即停；`chooseTsdfGrid(uiGridMm, frames, cfg, trace)`——返回选定格长（≥ 界面格长）与各候选的账 |
+| `pipelines/globaloptim/tsdf_grid_budget.h`（新，纯逻辑头） | `TsdfGridBudgetConfig`（`autoFit`／`budgetSlots`／`maxFactor`）；`countTsdfSlots(frames, gridMm, abortAbove)`——CPU 开放寻址哈希表（2^20~2^27 槽，按 8×点数封顶，大扫描 1 GB，临时），`std::thread` 按帧并行（07 无 OpenMP）、原子插入、超限即停；`chooseTsdfGrid(reqGridMm, frames, cfg, trace)`——返回选定格长（≥ 请求格长）与各候选的账 |
 | `GlobalOptimObject.cpp` | 建构网器前（现 `:1147` 之前）：`autoFit` 开且走 GPU 构网器时，按重放同门枚举帧（含删除账本过滤）→ 选档 → 用选定格长建 `LiveMeshGpuBuilder`；记一条 INFO |
 | `GlobalOptimTypes.h` / `.h` | `Config` 加 `zgOrigFusionAutoFitGrid`／`GridBudgetSlots`／`GridMaxFactor`；输出加 `finalTsdfGridMm`（终版点云来源日志带格长） |
 | `pipelines/scan/ScanPipeline.cpp/.h` | 读 `operators.zg_orig_fusion.autoFitGrid/gridBudgetSlots/gridMaxFactor` |

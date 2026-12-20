@@ -24,6 +24,7 @@
 #include "pipelines/globaloptim/GlobalOptimObject.h"
 #include "pipelines/pointcloud_final_source.h"   // 261220 终版点云来源（纯逻辑）
 #include "pipelines/globaloptim/gba_pose_gate.h"
+#include "pipelines/globaloptim/tsdf_grid_budget.h"   // 261220 收工定档（纯逻辑）
 #include "pipelines/globaloptim/laser_edit_exclusion.h"   // 激光编辑排除（按来源帧）
 #include "pipelines/globaloptim/laser_pose_consistency.h"   // 激光重放位姿一致性门（体素膨胀）
 #include "pipelines/globaloptim/marker_live_summary.h"      // 实时位姿下按 id 汇总标志点
@@ -209,6 +210,85 @@ TEST(PointcloudFinalSourceTest, SelectTsdfFallsBackOnEmptyOrBadMesh) {
     EXPECT_FALSE(p4.usedTsdf);
     EXPECT_EQ(p4.xyz, (std::vector<float>{1.f, 2.f, 3.f}));
     EXPECT_NE(p4.reason.find("光心"), std::string::npos) << p4.reason;
+}
+
+// ============================================================================
+// 261220 收工定档（纯逻辑；设计 docs/plans/2026-12-20-点云融合切换TSDF-二期-design.md §5）
+// ============================================================================
+
+// 相机系 z=300 的平面网格，位姿＝单位（世界系＝相机系）；点落在 step 的整数倍上
+static std::vector<TsdfCountFrame> makeGridFrames(double x0, double x1, double y0, double y1,
+                                                  double step) {
+    static std::vector<float> pts;   // 静态：TsdfCountFrame 不持有内存，指针须在函数返回后仍有效
+    pts.clear();
+    for (double y = y0; y < y1; y += step)
+        for (double x = x0; x < x1; x += step)
+            pts.insert(pts.end(), {static_cast<float>(x), static_cast<float>(y), 300.0f});
+    TsdfCountFrame f;
+    f.xyz = pts.data();
+    f.n = static_cast<int>(pts.size() / 3);
+    return {f};
+}
+
+// 槽数口径＝Z6 ingestFrame：每点写所在格 8 个角，角点去重。
+// 点在 [0,10)×[0,10) 的 0.5 mm 格点上：0.5 mm 格 → 角点 x,y∈{0..20}（21 个）、z∈{600,601} → 21×21×2=882；
+// 1.0 mm 格 → 奇数格点落在格中心、角点 x,y∈{0..10}（11 个）、z∈{300,301} → 11×11×2=242
+TEST(TsdfGridBudgetTest, CountMatchesPlaneAnalytic) {
+    const auto frames = makeGridFrames(0.0, 10.0, 0.0, 10.0, 0.5);
+    EXPECT_EQ(frames[0].n, 400);
+    EXPECT_EQ(countTsdfSlots(frames, 0.5, 5000LL), 882LL);
+    EXPECT_EQ(countTsdfSlots(frames, 1.0, 5000LL), 242LL);
+    EXPECT_EQ(countTsdfSlots({}, 0.5, 5000LL), 0LL) << "空输入";
+    EXPECT_EQ(countTsdfSlots(frames, 0.0, 5000LL), 0LL) << "非法格长";
+}
+
+// 越过 abortAbove 即返回（返回值 > abortAbove；具体数值无意义）
+TEST(TsdfGridBudgetTest, AbortReturnsOverBudget) {
+    const auto frames = makeGridFrames(0.0, 200.0, 0.0, 200.0, 0.5);   // 160,000 点
+    EXPECT_GT(countTsdfSlots(frames, 0.5, 1000LL), 1000LL);
+}
+
+// 从细到粗逐档数，取第一个装得下预算的
+TEST(TsdfGridBudgetTest, ChoosePicksFinestFeasible) {
+    const auto frames = makeGridFrames(0.0, 10.0, 0.0, 10.0, 0.5);
+    TsdfGridBudgetConfig cfg;
+    cfg.budgetSlots = 500;                  // 0.5 mm→882 超预算；1.0 mm→242 可行
+    std::vector<TsdfGridCandidate> trace;
+    const double g = chooseTsdfGrid(0.5, frames, cfg, &trace);
+    EXPECT_DOUBLE_EQ(g, 1.0);
+    ASSERT_EQ(trace.size(), 2u);
+    EXPECT_EQ(trace[0].factor, 1);
+    EXPECT_TRUE(trace[0].overBudget);
+    EXPECT_EQ(trace[1].factor, 2);
+    EXPECT_FALSE(trace[1].overBudget);
+    EXPECT_EQ(trace[1].slots, 242LL);
+}
+
+// 永不细于请求格长；预算充裕只数一档；全部超预算取最粗候选
+TEST(TsdfGridBudgetTest, NeverFinerThanRequestedAndAllOverTakesCoarsest) {
+    const auto frames = makeGridFrames(0.0, 10.0, 0.0, 10.0, 0.5);
+    TsdfGridBudgetConfig cfg;
+    std::vector<TsdfGridCandidate> trace;
+    cfg.budgetSlots = 5000;                 // 充裕：0.5 mm 的 882 已可行
+    EXPECT_DOUBLE_EQ(chooseTsdfGrid(0.5, frames, cfg, &trace), 0.5);
+    ASSERT_EQ(trace.size(), 1u);
+    cfg.budgetSlots = 10;
+    cfg.maxFactor = 3;                      // 0.5／1.0／1.5 mm 全部 >10 → 取最粗 1.5
+    EXPECT_DOUBLE_EQ(chooseTsdfGrid(0.5, frames, cfg, &trace), 1.5);
+    ASSERT_EQ(trace.size(), 3u);
+    for (const auto& c : trace) EXPECT_TRUE(c.overBudget);
+}
+
+// 空输入／非法请求格长原样返回；候选倍数表升序且截到 maxFactor
+TEST(TsdfGridBudgetTest, EmptyInputKeepsRequestedGridAndFactorsOrdered) {
+    TsdfGridBudgetConfig cfg;
+    std::vector<TsdfGridCandidate> trace;
+    EXPECT_DOUBLE_EQ(chooseTsdfGrid(0.3, {}, cfg, &trace), 0.3);
+    EXPECT_TRUE(trace.empty());
+    EXPECT_DOUBLE_EQ(chooseTsdfGrid(0.0, {}, cfg), 0.0);
+    EXPECT_EQ(tsdfGridFactors(8), (std::vector<int>{1, 2, 3, 4, 5, 6, 8}));
+    EXPECT_EQ(tsdfGridFactors(3), (std::vector<int>{1, 2, 3}));
+    EXPECT_EQ(tsdfGridFactors(0), (std::vector<int>{1}));
 }
 
 // —— 假场景推送：记录冻结序列与修正点云句柄 ——
@@ -2148,5 +2228,55 @@ TEST(GlobalOptimObjectTest, FinalCloudTsdfBuildsMeshWhenZ6Off) {
     EXPECT_TRUE(out.zgOrigVertsOcv.empty()) << "Z6 关：不出网格产物（02 不会把它推上屏）";
     EXPECT_FALSE(out.zgOrigMeshGenerated);
     EXPECT_FALSE(std::filesystem::exists(cfg.zgOrigFusionOutPath)) << "Z6 关：不落盘网格 PLY";
+}
+
+// 24：收工定档——预算装不下请求格长时，构网器拿到更粗格长，终版点云仍取 TSDF（完整）
+//     平面 x,y∈[-6,6] 间距 0.25：0.5 mm 槽数 >1000（约 1,400），1.0 mm 槽数约 392
+TEST(GlobalOptimObjectTest, FinalTsdfGridAutoFitCoarsensWhenOverBudget) {
+    if (!gpuFinalMeshAvailable()) GTEST_SKIP() << "本机无可用 GPU 构网器";
+    struct RunOut { double gridMm; size_t points; bool fromTsdf; };
+    auto runWith = [&](bool autoFit, long long budget) {
+        const ScanScene scene = makeScanScene(2, 4, 0.0, 0.0);
+        FrameObsAccumulator acc(1 << 20);
+        pushObs(acc, scene, makePlaneFrames(0.25));
+        GlobalOptimObject::Config cfg;
+        cfg.laserVoxelSizeMm = 0.5f;
+        cfg.pointcloudFinalMode = PointcloudFinalMode::Tsdf;
+        cfg.zgOrigFusionEnabled = true;
+        cfg.zgOrigFusionUseGpu = true;
+        cfg.zgOrigFusionCfg.grid = 0.5;
+        cfg.zgOrigFusionAutoFitGrid = autoFit;
+        cfg.zgOrigFusionGridBudgetSlots = budget;
+        cfg.zgOrigFusionOutPath =
+            (std::filesystem::temp_directory_path() / "test_globaloptim_autofit_mesh.ply").string();
+        GlobalOptimObject obj(cfg);
+        FakeSceneFeed sf;
+        FakeCloudRepo repo;
+        PipelineDeps deps;
+        deps.sceneFeed = &sf;
+        deps.cloudRepo = &repo;
+        EXPECT_TRUE(obj.configure(deps).success);
+        attachIdentityGba(obj);
+        CancelToken cancel;
+        EXPECT_TRUE(obj.run(acc, nullptr, cancel).success);
+        RunOut out;
+        out.gridMm = obj.output().finalTsdfGridMm;
+        out.points = obj.output().laserXyzFinal.size() / 3;
+        out.fromTsdf = obj.output().finalCloudFromTsdf;
+        return out;
+    };
+    const RunOut ref = runWith(false, 45000000LL);     // 定档关：按请求格长 0.5 建
+    EXPECT_DOUBLE_EQ(ref.gridMm, 0.5);
+    EXPECT_TRUE(ref.fromTsdf);
+
+    const RunOut fit = runWith(true, 45000000LL);      // 定档开但预算充裕：保持 0.5
+    EXPECT_DOUBLE_EQ(fit.gridMm, 0.5);
+    EXPECT_EQ(fit.points, ref.points);
+
+    const RunOut coarse = runWith(true, 1000);         // 预算 1000：0.5 装不下 → 1.0
+    EXPECT_DOUBLE_EQ(coarse.gridMm, 1.0);
+    EXPECT_TRUE(coarse.fromTsdf) << "定档后仍取 TSDF（不是回退首点）";
+    EXPECT_LT(coarse.points, ref.points) << "格长更粗 → 顶点更少";
+    EXPECT_GT(coarse.points, 0u);
 }
 #endif

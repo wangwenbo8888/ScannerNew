@@ -238,6 +238,9 @@ Scanner::Result ScanPipeline::start() {
             zgOrigFusionMaxFrames_ = 300;
             liveMeshMinHitFrames_ = 1;
             liveMeshCarveSteps_ = 0;
+            zgOrigFusionAutoFitGrid_ = true;             // 261220 收工定档（缺省开）
+            zgOrigFusionGridBudgetSlots_ = 45000000LL;
+            zgOrigFusionGridMaxFactor_ = 8;
             if (fcOpsLoaded_ && fcOpsJson_.contains("zg_orig_fusion")
                 && fcOpsJson_.at("zg_orig_fusion").is_object()) {
                 const auto& zj = fcOpsJson_.at("zg_orig_fusion");
@@ -247,6 +250,12 @@ Scanner::Result ScanPipeline::start() {
                 zgOrigFusionCfg_ = zfo::OrigFusionConfig::fromJson(zj);
                 zgOrigFusionOutPath_ = zj.value("outPath", zgOrigFusionOutPath_);
                 zgOrigFusionMaxFrames_ = zj.value("maxFrames", zgOrigFusionMaxFrames_);
+                // 261220 收工定档（设计 docs/plans/2026-12-20-点云融合切换TSDF-二期-design.md §5）
+                zgOrigFusionAutoFitGrid_ = zj.value("autoFitGrid", true);
+                zgOrigFusionGridBudgetSlots_ =
+                    std::max<long long>(1LL, zj.value("gridBudgetSlots", 45000000LL));
+                zgOrigFusionGridMaxFactor_ =
+                    std::max(1, std::min(64, zj.value("gridMaxFactor", 8)));
             }
             if (fcOpsLoaded_ && fcOpsJson_.contains("live_mesh_preview")
                 && fcOpsJson_.at("live_mesh_preview").is_object()) {
@@ -255,11 +264,14 @@ Scanner::Result ScanPipeline::start() {
                 liveMeshCarveSteps_ = std::max(0, std::min(16, lj.value("carveSteps", 0)));
             }
             JMW_LOG_INFO("07-ScanPipeline",
-                "[ScanPipeline] Z6 终局构网：{}（backend={} grid={}mm windowScale={} maxFrames={} out={}）",
+                "[ScanPipeline] Z6 终局构网：{}（backend={} grid={}mm windowScale={} maxFrames={} out={} "
+                "autoFitGrid={} budget={}万 maxFactor={}）",
                 zgOrigFusionEnabled_ ? "开" : "关",
                 zgOrigFusionUseGpu_ ? "gpu(全量帧)" : "cpu(抽帧)",
                 zgOrigFusionCfg_.grid, zgOrigFusionCfg_.windowScale,
-                zgOrigFusionMaxFrames_, zgOrigFusionOutPath_);
+                zgOrigFusionMaxFrames_, zgOrigFusionOutPath_,
+                zgOrigFusionAutoFitGrid_ ? "开" : "关",
+                zgOrigFusionGridBudgetSlots_ / 10000, zgOrigFusionGridMaxFactor_);
         }
         // 261220 底层点云数据来源（config pointcloud_fusion.*；
         // 设计 docs/plans/2026-12-20-点云融合切换TSDF-design.md）

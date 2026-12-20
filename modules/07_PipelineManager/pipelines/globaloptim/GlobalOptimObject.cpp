@@ -9,12 +9,15 @@
 #include "pipelines/globaloptim/GlobalOptimObject.h"
 #include "pipelines/globaloptim/marker_live_summary.h"
 #include "pipelines/globaloptim/zg_mesh_ply.h"
+#include "pipelines/globaloptim/tsdf_grid_budget.h"   // 261220 收工定档
 #include "zg/zg_types.h"
 #include "zfo/zfo_inputs.h"   // 261212 P17：Z6 喂帧前按扫描线串点（否则 98% 点被阶段 2 判无邻点丢弃）   // 被拒绝的优化位姿下标志点按 id 汇总
 #include <cuda_runtime.h>   // cudaMemcpy（终版激光 host 下载）
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
+#include <cstdio>
 #include <cstdlib>
 #include <exception>
 #include <limits>
@@ -1129,6 +1132,68 @@ Scanner::Result GlobalOptimObject::runLocked(FrameObsAccumulator& obsAcc,
                         healthRes.rmse3dMm);
                 }
             }
+            // 261220 收工定档：数格 pass 与重放 pass 共用同一套「本帧投不投、投哪些点」判定——
+            // 只判定、不过账（数格 pass 不能污染重放 pass 的统计量）。改投喂规则只改这一处。
+            struct ReplayFramePrep {
+                const std::vector<float>* xyz = nullptr;   // 将投喂的点（可能指向 keptXyz）
+                const double* R = nullptr;
+                double t[3] = {0.0, 0.0, 0.0};
+                bool dzApplied = false;                     // 本帧做了 dz 对齐
+                bool dzNoData = false;                      // 开了 dz 对齐但本帧无可用 dz
+                bool editDropped = false;                   // 有原料点被删除账本过滤掉
+                size_t editDroppedCount = 0;
+                bool editEmpty = false;                     // 整帧原料都在被删格里
+            };
+            enum class ReplayFrameSkip : uint8_t { None, Quarantined, NoSlot, Gated, DzDropped };
+            auto prepReplayFrame = [&](size_t i, ReplayFramePrep& p) -> ReplayFrameSkip {
+                if (i < healthRes.quarantined.size() && healthRes.quarantined[i]) {
+                    return ReplayFrameSkip::Quarantined;     // 261212 BA 后逐帧体检隔离帧
+                }
+                const size_t slot = snap.obs[i].laserCacheSlot;
+                if (slot == FrameObs::kNoLaserSlot || slot >= snap.laserFrames.size()) {
+                    return ReplayFrameSkip::NoSlot;         // 本帧无激光（A 帧/空帧）；防御
+                }
+                // 261031 八轮：live 融合门镜像——hold/skip 帧（位姿过期）live 从不融合；重放同门跳过
+                //（此前无门全回灌＝GBA 后散点根因）
+                if (snap.obs[i].laserFuse == 0) return ReplayFrameSkip::Gated;
+                if (i >= out_.poses.size()) return ReplayFrameSkip::NoSlot;   // 防御：无优化位姿
+                p.t[0] = out_.poses[i].t[0];
+                p.t[1] = out_.poses[i].t[1];
+                p.t[2] = out_.poses[i].t[2];
+                if (dzAlign) {
+                    const float dz = dzSm[i];
+                    if (std::isfinite(dz)) {
+                        if (std::fabs(dz) > dzGateMm) {
+                            return ReplayFrameSkip::DzDropped;   // 双链错位超限＝该帧激光不可信
+                        }
+                        const double* R = out_.poses[i].R;
+                        p.t[0] += R[2] * dz;      // R·[0,0,dz]（列 3）
+                        p.t[1] += R[5] * dz;
+                        p.t[2] += R[8] * dz;
+                        p.dzApplied = true;
+                    } else {
+                        p.dzNoData = true;
+                    }
+                }
+                p.R = out_.poses[i].R;
+                p.xyz = &snap.laserFrames[slot];
+                if (hasEditExcl) {
+                    keptXyz.clear();
+                    // 261212 双位姿排除（实时位姿 + 优化后位姿兜底，均受定案水位保护）：
+                    // 彻底拦截经 GBA 位姿微调后挪回已删区域的漏网点进入终局点云与 Z6 终局网格
+                    const size_t before = p.xyz->size() / 3;
+                    const size_t kept = editLedger.filterDualPose(
+                        *p.xyz, snap.obs[i].R_init, snap.obs[i].t_init,
+                        p.R, p.t, static_cast<uint64_t>(i), keptXyz);
+                    if (kept < before) {
+                        p.editDropped = true;
+                        p.editDroppedCount = before - kept;
+                        p.xyz = &keptXyz;
+                        if (kept == 0) p.editEmpty = true;
+                    }
+                }
+                return ReplayFrameSkip::None;
+            };
             // 261212 Z6 原版融合复刻重放构网（operators.zg_orig_fusion.enabled，默认关）
             std::unique_ptr<zfo::ZGOrigFusion> zgOrigEng;
 #ifdef JMW_BUILD_CUDA
@@ -1148,9 +1213,74 @@ Scanner::Result GlobalOptimObject::runLocked(FrameObsAccumulator& obsAcc,
 #ifdef JMW_BUILD_CUDA
                 // Z6 走 GPU 后端，或 Z6 关但终版点云要 TSDF（Z6 开且 cpu 后端时不抢它的后端→终版走回退）
                 if (cfg_.zgOrigFusionUseGpu || (wantFinalTsdf && !cfg_.zgOrigFusionEnabled)) {
+                    // 261220 收工定档（设计 docs/plans/2026-12-20-点云融合切换TSDF-二期-design.md §5）：
+                    // 按将投喂的同一批帧数各候选格长的 TSDF 槽数，取装得下预算的最细格长。Z6 表到 85%
+                    // 容量会静默停建——0.1 mm 档扫大物体时终版点云会静默丢掉后扫的区域。
+                    // 只对 GPU 构网器生效（CPU 复刻件走自己的抽帧上限）。
+                    double gridUse = cfg_.zgOrigFusionCfg.grid;
+                    out_.finalTsdfGridMm = gridUse;
+                    if (cfg_.zgOrigFusionAutoFitGrid) {
+                        // 枚举将投喂的帧（与重放同门）。被删除账本过滤过的帧，其点在共用缓冲
+                        // keptXyz 里会被下一帧覆盖 → 拷一份稳定存储再记指针。
+                        std::vector<TsdfCountFrame> countFrames;
+                        std::vector<std::vector<float>> keptStore;
+                        countFrames.reserve(snap.obs.size());
+                        size_t countPts = 0;
+                        ReplayFramePrep prep;
+                        for (size_t i = 0; i < snap.obs.size(); ++i) {
+                            if (prepReplayFrame(i, prep) != ReplayFrameSkip::None) continue;
+                            if (prep.xyz->empty() || prep.editEmpty) continue;
+                            TsdfCountFrame cf;
+                            if (prep.xyz == &keptXyz) {
+                                keptStore.push_back(*prep.xyz);
+                                cf.xyz = keptStore.back().data();
+                            } else {
+                                cf.xyz = prep.xyz->data();
+                            }
+                            cf.n = static_cast<int>(prep.xyz->size() / 3);
+                            std::copy(prep.R, prep.R + 9, cf.R);
+                            std::copy(prep.t, prep.t + 3, cf.t);
+                            countPts += static_cast<size_t>(cf.n);
+                            countFrames.push_back(cf);
+                        }
+                        TsdfGridBudgetConfig bc;
+                        bc.budgetSlots = std::max<long long>(1LL, cfg_.zgOrigFusionGridBudgetSlots);
+                        bc.maxFactor = cfg_.zgOrigFusionGridMaxFactor;
+                        const auto tc0 = std::chrono::steady_clock::now();
+                        std::vector<TsdfGridCandidate> trace;
+                        gridUse = chooseTsdfGrid(cfg_.zgOrigFusionCfg.grid, countFrames, bc, &trace);
+                        out_.finalTsdfGridMm = gridUse;
+                        const double countMs = std::chrono::duration<double, std::milli>(
+                                                   std::chrono::steady_clock::now() - tc0).count();
+                        std::string cand;
+                        for (const auto& c : trace) {
+                            char b[96];
+                            if (c.slots < 10000LL)                       // 小数字直读（"0.0万"不可读）
+                                std::snprintf(b, sizeof(b), " %.2fmm %s(%lld槽)", c.gridMm,
+                                              c.overBudget ? "溢出" : "可行", c.slots);
+                            else if (c.slots < 1000000LL)
+                                std::snprintf(b, sizeof(b), " %.2fmm %s(%.1f万)", c.gridMm,
+                                              c.overBudget ? "溢出" : "可行", c.slots / 10000.0);
+                            else
+                                std::snprintf(b, sizeof(b), " %.2fmm %s(%lld万)", c.gridMm,
+                                              c.overBudget ? "溢出" : "可行", c.slots / 10000);
+                            cand += b;
+                        }
+                        JMW_LOG_INFO("07-GlobalOptim",
+                            "[GlobalOptim] 终局构网格长定档: 请求 {:.2f}mm → 采用 {:.2f}mm｜候选{}｜"
+                            "点={} 帧={} 数格耗时 {:.0f}ms",
+                            cfg_.zgOrigFusionCfg.grid, gridUse, cand, countPts, countFrames.size(),
+                            countMs);
+                        if (!trace.empty() && trace.back().overBudget) {
+                            JMW_LOG_WARN("07-GlobalOptim",
+                                "[GlobalOptim] 终局构网格长定档：最粗候选 {:.2f}mm 仍超预算（{} 万槽）——"
+                                "Z6 表可能在重放中静默截断；可调大 zg_orig_fusion.gridMaxFactor／gridBudgetSlots",
+                                gridUse, trace.back().slots / 10000);
+                        }
+                    }
                     try {
                         auto gb = std::make_unique<jmw::livemesh::LiveMeshGpuBuilder>(
-                            static_cast<float>(cfg_.zgOrigFusionCfg.grid),
+                            static_cast<float>(gridUse),
                             cfg_.zgOrigFusionMinHitFrames,
                             cfg_.zgOrigFusionCarveSteps);
                         if (gb->healthy()) {
@@ -1158,12 +1288,12 @@ Scanner::Result GlobalOptimObject::runLocked(FrameObsAccumulator& obsAcc,
                             if (cfg_.zgOrigFusionEnabled) {
                                 JMW_LOG_INFO("07-GlobalOptim",
                                     "[GlobalOptim] Z6 GPU 全量帧终局构网已启用: grid={}mm minHitFrames={} carveSteps={} (stride=1 零抽帧) out={}",
-                                    cfg_.zgOrigFusionCfg.grid, cfg_.zgOrigFusionMinHitFrames,
+                                    gridUse, cfg_.zgOrigFusionMinHitFrames,
                                     cfg_.zgOrigFusionCarveSteps, cfg_.zgOrigFusionOutPath);
                             } else {
                                 JMW_LOG_INFO("07-GlobalOptim",
                                     "[GlobalOptim] 终版点云 TSDF 构网器已启用（Z6 关，不出网格产物）: grid={}mm minHitFrames={} carveSteps={}",
-                                    cfg_.zgOrigFusionCfg.grid, cfg_.zgOrigFusionMinHitFrames,
+                                    gridUse, cfg_.zgOrigFusionMinHitFrames,
                                     cfg_.zgOrigFusionCarveSteps);
                             }
                         } else {
@@ -1217,58 +1347,37 @@ Scanner::Result GlobalOptimObject::runLocked(FrameObsAccumulator& obsAcc,
                     cb(70 + static_cast<int>(14.0 * static_cast<double>(i) /
                                              static_cast<double>(snap.obs.size())),
                        "laser 重融合重放");
-                if (i < healthRes.quarantined.size() && healthRes.quarantined[i]) {
-                    continue;                      // 261212 BA 后逐帧体检隔离帧
+                ReplayFramePrep prep;
+                switch (prepReplayFrame(i, prep)) {
+                    case ReplayFrameSkip::Quarantined:
+                    case ReplayFrameSkip::NoSlot:
+                        continue;
+                    case ReplayFrameSkip::Gated:
+                        ++laserGatedBySource;
+                        continue;
+                    case ReplayFrameSkip::DzDropped:
+                        ++laserDzDropped;
+                        continue;
+                    case ReplayFrameSkip::None:
+                        break;
                 }
-                const size_t slot = snap.obs[i].laserCacheSlot;
-                if (slot == FrameObs::kNoLaserSlot) continue;   // 本帧无激光（A 帧/空帧）
-                if (slot >= snap.laserFrames.size()) continue;  // 防御（契约不会发生）
-                // 261031 八轮：live 融合门镜像——hold/skip 帧（位姿过期）live
-                // 从不融合；重放同门跳过（此前无门全回灌＝GBA 后散点根因）
-                if (snap.obs[i].laserFuse == 0) {
-                    ++laserGatedBySource;
-                    continue;
-                }
-                double tUse[3] = {out_.poses[i].t[0], out_.poses[i].t[1],
-                                  out_.poses[i].t[2]};
-                if (dzAlign) {
-                    const float dz = dzSm[i];
-                    if (std::isfinite(dz)) {
-                        if (std::fabs(dz) > dzGateMm) {
-                            ++laserDzDropped;
-                            continue;              // 双链错位超限＝该帧激光不可信
-                        }
-                        const double* R = out_.poses[i].R;
-                        tUse[0] += R[2] * dz;      // R·[0,0,dz]（列 3）
-                        tUse[1] += R[5] * dz;
-                        tUse[2] += R[8] * dz;
-                        ++laserDzAligned;
-                    } else {
-                        ++laserDzNoData;
+                if (prep.dzApplied) ++laserDzAligned;
+                if (prep.dzNoData) ++laserDzNoData;
+                if (prep.editDropped) {
+                    editDroppedPts += prep.editDroppedCount;
+                    ++editDroppedFrames;
+                    if (prep.editEmpty) {
+                        ++editEmptyFrames;
+                        continue;                  // 整帧原料都在被删格里：无事可做
                     }
                 }
                 // 帧级兜异常（同 marker 重放口径——260927：异常帧计失败降级，不炸终局遍）
-                const std::vector<float>* xyzIn = &snap.laserFrames[slot];
-                if (hasEditExcl) {
-                    const size_t before = xyzIn->size() / 3;
-                    keptXyz.clear();
-                    // 261212 双位姿排除（实时位姿 + 优化后位姿兜底，均受定案水位保护）：
-                    // 彻底拦截经 GBA 位姿微调后挪回已删区域的漏网点进入终局点云与 Z6 终局网格
-                    const size_t kept = editLedger.filterDualPose(
-                        *xyzIn, snap.obs[i].R_init, snap.obs[i].t_init,
-                        out_.poses[i].R, tUse, static_cast<uint64_t>(i), keptXyz);
-                    if (kept < before) {
-                        editDroppedPts += before - kept;
-                        ++editDroppedFrames;
-                        if (kept == 0) {
-                            ++editEmptyFrames;
-                            continue;              // 整帧原料都在被删格里：无事可做
-                        }
-                    }
-                    xyzIn = &keptXyz;
-                }
+                const std::vector<float>* xyzIn = prep.xyz;
+                const double* R = prep.R;
+                const double* tUse = prep.t;
+                const size_t slot = snap.obs[i].laserCacheSlot;   // 仅下方异常日志用
                 try {
-                    if (!replayLaser_->fuse(*xyzIn, out_.poses[i].R, tUse))
+                    if (!replayLaser_->fuse(*xyzIn, R, tUse))
                         ++laserFuseFails;
                 } catch (const std::exception& e) {
                     ++laserFuseFails;
@@ -1284,7 +1393,7 @@ Scanner::Result GlobalOptimObject::runLocked(FrameObsAccumulator& obsAcc,
                 // 261212 GPU 全量帧终局构网：100% 喂入优化后位姿＋已排除删除点的帧（不抽 1/46）
                 if (gpuFinalMesh && !xyzIn->empty()) {
                     const int np = static_cast<int>(xyzIn->size() / 3);
-                    if (gpuFinalMesh->feedFrame(xyzIn->data(), np, out_.poses[i].R, tUse)) {
+                    if (gpuFinalMesh->feedFrame(xyzIn->data(), np, R, tUse)) {
                         ++zgOrigFedFrames;
                         tsdfCamCenters.push_back(tUse[0]);
                         tsdfCamCenters.push_back(tUse[1]);
@@ -1449,8 +1558,9 @@ Scanner::Result GlobalOptimObject::runLocked(FrameObsAccumulator& obsAcc,
                 out_.laserNrmFinal = std::move(pick.nrm);
                 if (pick.usedTsdf) {
                     JMW_LOG_INFO("07-GlobalOptim",
-                        "[GlobalOptim] 终版点云来源=TSDF 构网顶点: 点={} 法线={}",
-                        out_.laserXyzFinal.size() / 3, out_.laserNrmFinal.size() / 3);
+                        "[GlobalOptim] 终版点云来源=TSDF 构网顶点: 点={} 法线={} 格长={:.2f}mm（请求 {:.2f}mm）",
+                        out_.laserXyzFinal.size() / 3, out_.laserNrmFinal.size() / 3,
+                        out_.finalTsdfGridMm, cfg_.zgOrigFusionCfg.grid);
                 } else if (cfg_.pointcloudFinalMode == PointcloudFinalMode::Tsdf) {
                     JMW_LOG_WARN("07-GlobalOptim",
                         "[GlobalOptim] 终版点云来源=TSDF 不可用（{}），回退首点重放: 点={}",

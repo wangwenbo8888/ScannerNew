@@ -503,6 +503,9 @@ void ScanWorkflow::runFinalBA() {
             goCfg.zgOrigFusionMaxFrames = pipeline_->zgOrigFusionMaxFrames();
             goCfg.zgOrigFusionMinHitFrames = pipeline_->liveMeshMinHitFrames();
             goCfg.zgOrigFusionCarveSteps = pipeline_->liveMeshCarveSteps();
+            goCfg.zgOrigFusionAutoFitGrid = pipeline_->zgOrigFusionAutoFitGrid();   // 261220 收工定档
+            goCfg.zgOrigFusionGridBudgetSlots = pipeline_->zgOrigFusionGridBudgetSlots();
+            goCfg.zgOrigFusionGridMaxFactor = pipeline_->zgOrigFusionGridMaxFactor();
             goCfg.pointcloudFinalMode = pipeline_->pointcloudFinalMode();   // 261220 终版点云来源
         }
         sp::GlobalOptimObject go(goCfg);

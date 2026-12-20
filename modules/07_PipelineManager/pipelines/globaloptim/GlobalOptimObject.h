@@ -126,6 +126,13 @@ public:
         int zgOrigFusionMaxFrames = 300;   // 均匀抽帧上限（仅 CPU 后端使用；GPU 全量不抽帧）
         int zgOrigFusionMinHitFrames = 1;  // 261213 终局 GPU 构网跨帧最小命中数（同 live_mesh_preview）
         int zgOrigFusionCarveSteps = 0;    // 261213 终局 GPU 构网自由空间雕刻步数（同 live_mesh_preview）
+        // ── 261220 收工定档（config zg_orig_fusion.autoFitGrid/gridBudgetSlots/gridMaxFactor；
+        //    设计 docs/plans/2026-12-20-点云融合切换TSDF-二期-design.md §5）：建 GPU 终局构网器前
+        //    按将投喂的同一批帧数各候选格长的 TSDF 槽数，取装得下预算的最细格长（请求格长为上限）。
+        //    Z6 表到 85% 容量会静默停建，0.1 mm 档扫大物体时终版点云会静默截断──
+        bool zgOrigFusionAutoFitGrid = true;
+        long long zgOrigFusionGridBudgetSlots = 45000000LL;
+        int zgOrigFusionGridMaxFactor = 8;
         // ── 261220 终版点云来源（config operators.pointcloud_fusion.finalCloud；设计
         //    docs/plans/2026-12-20-点云融合切换TSDF-design.md §5）：Tsdf＝取 Z6 那次 TSDF 重放的
         //    构网顶点＋面加权法线，不成形回退首点并记 WARN；FirstPoint＝现役（缺省零回归）──

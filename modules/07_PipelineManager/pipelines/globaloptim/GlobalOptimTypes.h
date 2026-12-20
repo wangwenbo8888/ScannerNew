@@ -53,6 +53,8 @@ struct GlobalOptimOutput {
     // 261220 终版点云来源：true＝laserXyzFinal/laserNrmFinal 取自 TSDF 构网顶点；
     // false＝首点重放（含 finalCloud=tsdf 但回退的情形——看 07 日志 WARN）
     bool finalCloudFromTsdf = false;
+    // 261220 终局构网实际采用的 TSDF 格长（mm）：收工定档后可能粗于请求格长；0＝未走 GPU 构网器
+    double finalTsdfGridMm = 0.0;
 #endif
 };
 
