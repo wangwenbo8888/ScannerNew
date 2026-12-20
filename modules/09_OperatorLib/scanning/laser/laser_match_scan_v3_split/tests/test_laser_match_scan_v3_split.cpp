@@ -117,10 +117,12 @@ LaserMatchSplitFrontV3 RunFront(LaserMatchScanSplitGpuV3* gpu,
                                 const std::vector<cv::Point2f>& right,
                                 const std::vector<int>& rtrk) {
     cv::cuda::GpuMat dL, dLid, dR, dRid;
-    dL.upload(PointsMat(left));
-    dLid.upload(IdsMat(ltrk));
-    dR.upload(PointsMat(right));
-    dRid.upload(IdsMat(rtrk));
+    // 261220：空输入不上传——OpenCV Debug 版的 GpuMat::upload 对空 Mat 断言
+    // （!mat.empty()），Release 版不校验；上传空 Mat 得到的也是空 GpuMat，跳过等价
+    if (!left.empty()) dL.upload(PointsMat(left));
+    if (!ltrk.empty()) dLid.upload(IdsMat(ltrk));
+    if (!right.empty()) dR.upload(PointsMat(right));
+    if (!rtrk.empty()) dRid.upload(IdsMat(rtrk));
     LaserMatchSplitFrontV3 front;
     gpu->Execute(dL, dLid, dR, dRid, front);
     return front;

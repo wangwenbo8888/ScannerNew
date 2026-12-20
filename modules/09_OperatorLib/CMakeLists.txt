@@ -57,6 +57,20 @@ if(NOT BUILD_GLOBAL_OPTIM)
 endif()
 
 # ============================================================================
+# 261220 Debug 配置导出表超限修复（LNK1189「导出项超过 65535 个」）
+# CMAKE_WINDOWS_EXPORT_ALL_SYMBOLS 在链接期从 .obj 自动生成全量导出（根 CMakeLists）。Debug
+# 下 /Ob0 不内联 inline/模板函数，STL／Eigen／cv／nlohmann 的内部模板实例全成外部符号——实测
+# Debug 88,433 个（Release 34,927 个），超出 PE 导出表上限 65,535，OperatorLib 链接失败
+# （Debug 配置此前从未在本树编过）。这些符号没有任何消费者跨 DLL 引用（消费者在各自 TU 里
+# 自行实例化）。最小修法：本目录 Debug 配置把 /Ob0 换成 /Ob1——仍 /Od，只内联标记为 inline
+# 的函数。仅 09 目录作用域（OperatorLib 及其测试）；Release 不变。代价：Debug 下不能单步
+# 进 inline 函数。
+# ============================================================================
+if(MSVC)
+    string(REPLACE "/Ob0" "/Ob1" CMAKE_CXX_FLAGS_DEBUG "${CMAKE_CXX_FLAGS_DEBUG}")
+endif()
+
+# ============================================================================
 add_library(OperatorLib ${JMW_MODULE_LIB_TYPE} ${OP_SOURCES})
 target_include_directories(OperatorLib PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR}          # #include "core/common/calib_types.h"

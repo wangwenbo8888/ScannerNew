@@ -122,7 +122,13 @@ TEST(TvImageOrientation, SandboxFramesWithKnownTubeHaveTheExpectedSign) {
     EXPECT_GT(ot.coherence, 0.8);
     EXPECT_GT(ov.brightPx, 10000);
     EXPECT_GT(ot.brightPx, 10000);
+#ifndef NDEBUG
+    // 261220：Debug（/Od）不优化，耗时量级不同——40 ms 是产线 Release 口径，只在 Release 把关；
+    // Debug 只做宽松兜底（防退化成秒级），实测值照常打印
+    EXPECT_LT(ms, 400.0) << "per frame, single thread (ms; Debug sanity bound)";
+#else
     EXPECT_LT(ms, 40.0) << "per frame, single thread (ms)";
+#endif
     std::cout << "[  INFO  ] sandbox frames: V theta=" << ov.thetaDeg << " coh=" << ov.coherence
               << " npx=" << ov.brightPx << "; T theta=" << ot.thetaDeg << " coh=" << ot.coherence
               << " npx=" << ot.brightPx << "; " << ms << " ms/frame" << std::endl;

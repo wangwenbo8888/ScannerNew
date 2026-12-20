@@ -547,13 +547,16 @@ NumberingResult numberBoard(const cv::Mat& gray8u, const scal::BoardSpec& spec,
             const cv::Point2d q = X.toImg(pat[k]);
             int best = -1;
             double bd = 1e300;
-            for (int i = 0; i < 5; ++i)
-                if (!used[i]) {
-                    const double d = cv::norm(bigs[i].cent - q);
+            // 261220：上界原写死 5（旧板 5 个大点）——4 锚新标准板下 used[4]／bigs[4]
+            // 越界读写 1 字节（Release 静默放过；Debug STL 检查抓出，见 09 说明同日条）。
+            // 与 ④ 步 countConsistent 同款：N 锚 ↔ N 大点。
+            for (int i = 0; i < N; ++i)
+                if (!used[(size_t)i]) {
+                    const double d = cv::norm(bigs[(size_t)i].cent - q);
                     if (d < bd) { bd = d; best = i; }
                 }
-            used[best] = 1;  // N 锚 ↔ N 大点，恒有解
-            bigMatch[k] = best;
+            used[(size_t)best] = 1;  // N 锚 ↔ N 大点，恒有解
+            bigMatch[(size_t)k] = best;
         }
     }
     }  // else（非枚举回退）结束

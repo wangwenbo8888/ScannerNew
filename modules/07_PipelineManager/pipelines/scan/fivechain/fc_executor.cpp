@@ -1707,8 +1707,16 @@ bool FiveChainExecutor::trySubmit1aBig_(FcJob* j) {
     cur.grayR = gR.ptr();
     cur.inBufL = sepL->InputBufferPtr();
     cur.inBufR = sepR->InputBufferPtr();
-    cur.lmaskL = lmaskRingL_[static_cast<size_t>(ls)].ptr();
-    cur.lmaskR = lmaskRingR_[static_cast<size_t>(ls)].ptr();
+    // 261220：暖机只建出 0/1 号 lmask 环槽，第 3 帧进大图路径时本槽可能尚未创建（全槽预建在
+    // 下方捕获之前、晚于取签名）。空 GpuMat 的 ptr() 本就返回空指针——这里显式判空，取值与
+    // Release 逐位相同（签名含空指针→该槽二轮使用时指针变化→一次全量重捕，既有行为）；
+    // 仅消掉 Debug 版 OpenCV 头里 GpuMat::ptr 的 CV_DbgAssert（Debug 构建第 3 帧必崩）。
+    {
+        auto& mL = lmaskRingL_[static_cast<size_t>(ls)];
+        auto& mR = lmaskRingR_[static_cast<size_t>(ls)];
+        cur.lmaskL = mL.empty() ? nullptr : mL.ptr();
+        cur.lmaskR = mR.empty() ? nullptr : mR.ptr();
+    }
     cur.laserL = sepL->LaserMaskPtr();
     cur.laserR = sepR->LaserMaskPtr();
     cur.markL = sepL->MarkingMaskPtr();

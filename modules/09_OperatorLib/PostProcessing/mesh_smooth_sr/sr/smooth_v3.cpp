@@ -242,8 +242,12 @@ std::vector<double> runSmoothV3(const Mesh& mesh, double tolDeg1, double tolDeg2
                 if (!foundB) continue;
                 size_t ringPts = ringEnd2 - ringBegin;
                 size_t viol = 0;
+                // [261220 越界修复·沙盒原样带入] k 是 collected 下标（collected[0]=中心 i，邻点=collected[1..nb]），
+                // 而 fitZ/zloc 按邻点 0..nb-1 存 → 应取 k-1。原写法 fitZ[k] 在最外圈 k=nb 时读到下标 nb
+                //（Debug 带检查迭代器断言 "vector subscript out of range"）。Release 结果逐位不变：下方判定
+                // viol > ringPts 恒不成立（viol ≤ ringPts），sViol 恒为 -1。
                 for (size_t k = ringBegin; k < ringEnd2; k++)
-                    if (std::fabs(fitZ[k] - zloc[k]) > sg) viol++;
+                    if (std::fabs(fitZ[k - 1] - zloc[k - 1]) > sg) viol++;
                 if ((double)viol > (double)ringPts * 1.0) { sViol = r; break; }
             }
 
