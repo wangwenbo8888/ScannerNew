@@ -261,6 +261,33 @@ Scanner::Result ScanPipeline::start() {
                 zgOrigFusionCfg_.grid, zgOrigFusionCfg_.windowScale,
                 zgOrigFusionMaxFrames_, zgOrigFusionOutPath_);
         }
+        // 261220 底层点云数据来源（config pointcloud_fusion.*；
+        // 设计 docs/plans/2026-12-20-点云融合切换TSDF-design.md）
+        {
+            pointcloudFinalMode_ = PointcloudFinalMode::FirstPoint;
+            std::string unrecognized;
+            if (fcOpsLoaded_ && fcOpsJson_.contains("pointcloud_fusion")
+                && fcOpsJson_.at("pointcloud_fusion").is_object()) {
+                const auto& pj = fcOpsJson_.at("pointcloud_fusion");
+                pointcloudFinalMode_ = parsePointcloudFinalMode(
+                    pj.value("finalCloud", std::string("firstpoint")),
+                    PointcloudFinalMode::FirstPoint, &unrecognized);
+                if (pj.value("liveCloud", std::string("firstpoint")) == "tsdf") {
+                    JMW_LOG_WARN("07-ScanPipeline",
+                        "[ScanPipeline] pointcloud_fusion.liveCloud=tsdf：扫描中全程 TSDF 为二期"
+                        "（设计 §6，未实施）——按 firstpoint 跑");
+                }
+            }
+            if (!unrecognized.empty()) {
+                JMW_LOG_WARN("07-ScanPipeline",
+                    "[ScanPipeline] pointcloud_fusion.finalCloud 认不出「{}」——按 firstpoint", unrecognized);
+            }
+            JMW_LOG_INFO("07-ScanPipeline",
+                "[ScanPipeline] 终版点云来源：{}（config pointcloud_fusion.finalCloud）",
+                pointcloudFinalMode_ == PointcloudFinalMode::Tsdf
+                    ? "tsdf（Z6 TSDF 重放构网顶点＋视线法线）"
+                    : "firstpoint（首点代表重放）");
+        }
         // 261206 会话内续采（config session_resume.keepChainAlive，缺省关＝原行为「M 停采即
         // 停链」）：开＝M 停采为链保活暂停（地图／发号／融合云／观测保留、在飞帧排空后全量
         // 推送），M 启采原链续跑——首帧起只认对地图的配准，成功一次后恢复帧间光流

@@ -44,6 +44,7 @@
 #include "pipelines/globaloptim/gba_pose_gate.h"
 #include "pipelines/globaloptim/laser_edit_exclusion.h"
 #include "pipelines/globaloptim/laser_pose_consistency.h"
+#include "pipelines/pointcloud_final_source.h"   // 261220 终版点云来源（FirstPoint／Tsdf）
 #include "pipelines/scan/FrameObsAccumulator.h"
 #include "scanning/global_optim/global_ba_cpu.h"   // calib::GlobalBAParams（baParamsOf 返回类型）
 #include "zfo/zfo_api.h"                           // 261212 Z6 原版 PointFusion 复刻引擎
@@ -125,6 +126,10 @@ public:
         int zgOrigFusionMaxFrames = 300;   // 均匀抽帧上限（仅 CPU 后端使用；GPU 全量不抽帧）
         int zgOrigFusionMinHitFrames = 1;  // 261213 终局 GPU 构网跨帧最小命中数（同 live_mesh_preview）
         int zgOrigFusionCarveSteps = 0;    // 261213 终局 GPU 构网自由空间雕刻步数（同 live_mesh_preview）
+        // ── 261220 终版点云来源（config operators.pointcloud_fusion.finalCloud；设计
+        //    docs/plans/2026-12-20-点云融合切换TSDF-design.md §5）：Tsdf＝取 Z6 那次 TSDF 重放的
+        //    构网顶点＋面加权法线，不成形回退首点并记 WARN；FirstPoint＝现役（缺省零回归）──
+        PointcloudFinalMode pointcloudFinalMode = PointcloudFinalMode::FirstPoint;
     };
 
     /// GBA 执行函数（测试注入假 09 适配；空=真 GlobalBundleAdjustmentCPU::Execute）

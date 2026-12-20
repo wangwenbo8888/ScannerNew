@@ -1138,9 +1138,16 @@ Scanner::Result GlobalOptimObject::runLocked(FrameObsAccumulator& obsAcc,
             size_t zgOrigFedFrames = 0;
             size_t zgOrigEligibleSeen = 0;
             size_t zgOrigStride = 1;
-            if (cfg_.zgOrigFusionEnabled) {
+            // 261220 终版点云来源＝tsdf（config operators.pointcloud_fusion.finalCloud）时也要构网器——
+            // 与 Z6 开关无关；顶点/三角留给终版点云选源（见下方 selectFinalCloud）
+            const bool wantFinalTsdf = cfg_.pointcloudFinalMode == PointcloudFinalMode::Tsdf;
+            std::vector<float> tsdfFinalVerts;
+            std::vector<uint32_t> tsdfFinalTris;
+            std::vector<double> tsdfCamCenters;   // 3*K：各已灌帧实际使用的光心（终版法线朝外翻向用）
+            if (cfg_.zgOrigFusionEnabled || wantFinalTsdf) {
 #ifdef JMW_BUILD_CUDA
-                if (cfg_.zgOrigFusionUseGpu) {
+                // Z6 走 GPU 后端，或 Z6 关但终版点云要 TSDF（Z6 开且 cpu 后端时不抢它的后端→终版走回退）
+                if (cfg_.zgOrigFusionUseGpu || (wantFinalTsdf && !cfg_.zgOrigFusionEnabled)) {
                     try {
                         auto gb = std::make_unique<jmw::livemesh::LiveMeshGpuBuilder>(
                             static_cast<float>(cfg_.zgOrigFusionCfg.grid),
@@ -1148,10 +1155,17 @@ Scanner::Result GlobalOptimObject::runLocked(FrameObsAccumulator& obsAcc,
                             cfg_.zgOrigFusionCarveSteps);
                         if (gb->healthy()) {
                             gpuFinalMesh = std::move(gb);
-                            JMW_LOG_INFO("07-GlobalOptim",
-                                "[GlobalOptim] Z6 GPU 全量帧终局构网已启用: grid={}mm minHitFrames={} carveSteps={} (stride=1 零抽帧) out={}",
-                                cfg_.zgOrigFusionCfg.grid, cfg_.zgOrigFusionMinHitFrames,
-                                cfg_.zgOrigFusionCarveSteps, cfg_.zgOrigFusionOutPath);
+                            if (cfg_.zgOrigFusionEnabled) {
+                                JMW_LOG_INFO("07-GlobalOptim",
+                                    "[GlobalOptim] Z6 GPU 全量帧终局构网已启用: grid={}mm minHitFrames={} carveSteps={} (stride=1 零抽帧) out={}",
+                                    cfg_.zgOrigFusionCfg.grid, cfg_.zgOrigFusionMinHitFrames,
+                                    cfg_.zgOrigFusionCarveSteps, cfg_.zgOrigFusionOutPath);
+                            } else {
+                                JMW_LOG_INFO("07-GlobalOptim",
+                                    "[GlobalOptim] 终版点云 TSDF 构网器已启用（Z6 关，不出网格产物）: grid={}mm minHitFrames={} carveSteps={}",
+                                    cfg_.zgOrigFusionCfg.grid, cfg_.zgOrigFusionMinHitFrames,
+                                    cfg_.zgOrigFusionCarveSteps);
+                            }
                         } else {
                             JMW_LOG_WARN("07-GlobalOptim",
                                 "[GlobalOptim] GPU 终局构网初始化失败（回退 CPU Z6）: {}",
@@ -1168,7 +1182,8 @@ Scanner::Result GlobalOptimObject::runLocked(FrameObsAccumulator& obsAcc,
 #ifdef JMW_BUILD_CUDA
                 if (gpuFinalMesh) useCpuZ6 = false;
 #endif
-                if (useCpuZ6) {
+                // 261220：Z6 关（只为终版点云构网）时不建 CPU 复刻件
+                if (useCpuZ6 && cfg_.zgOrigFusionEnabled) {
                     if (cfg_.zgOrigFusionMaxFrames > 0) {
                         size_t elig = 0;
                         for (size_t i = 0; i < snap.obs.size(); ++i) {
@@ -1271,6 +1286,9 @@ Scanner::Result GlobalOptimObject::runLocked(FrameObsAccumulator& obsAcc,
                     const int np = static_cast<int>(xyzIn->size() / 3);
                     if (gpuFinalMesh->feedFrame(xyzIn->data(), np, out_.poses[i].R, tUse)) {
                         ++zgOrigFedFrames;
+                        tsdfCamCenters.push_back(tUse[0]);
+                        tsdfCamCenters.push_back(tUse[1]);
+                        tsdfCamCenters.push_back(tUse[2]);
                     }
                 }
 #endif
@@ -1319,17 +1337,26 @@ Scanner::Result GlobalOptimObject::runLocked(FrameObsAccumulator& obsAcc,
                 if (gpuFinalMesh->finish(gv, gt) && !gv.empty() && !gt.empty()) {
                     const size_t nv = gv.size() / 3;
                     const size_t nt = gt.size() / 3;
-                    const bool wrOk = writeZgMeshBinaryPly(
-                        cfg_.zgOrigFusionOutPath, gv.data(), nv, gt.data(), nt, false);
-                    out_.zgOrigMeshGenerated = wrOk;
-                    out_.zgOrigMeshPath = cfg_.zgOrigFusionOutPath;
-                    out_.zgOrigMeshVerts = nv;
-                    out_.zgOrigMeshTris = nt;
-                    out_.zgOrigVertsOcv = std::move(gv);
-                    out_.zgOrigTrisOcv = std::move(gt);
-                    JMW_LOG_INFO("07-GlobalOptim",
-                        "[GlobalOptim] Z6 GPU 全量帧终局构网完成: 帧={} (stride=1) 顶点={} 三角={} 导出{}({})",
-                        zgOrigFedFrames, nv, nt, wrOk ? "成功" : "失败", cfg_.zgOrigFusionOutPath);
+                    // 261220 顶点/三角留给终版点云选源（与 Z6 开关无关）
+                    tsdfFinalVerts = gv;
+                    tsdfFinalTris = gt;
+                    if (cfg_.zgOrigFusionEnabled) {
+                        const bool wrOk = writeZgMeshBinaryPly(
+                            cfg_.zgOrigFusionOutPath, gv.data(), nv, gt.data(), nt, false);
+                        out_.zgOrigMeshGenerated = wrOk;
+                        out_.zgOrigMeshPath = cfg_.zgOrigFusionOutPath;
+                        out_.zgOrigMeshVerts = nv;
+                        out_.zgOrigMeshTris = nt;
+                        out_.zgOrigVertsOcv = std::move(gv);
+                        out_.zgOrigTrisOcv = std::move(gt);
+                        JMW_LOG_INFO("07-GlobalOptim",
+                            "[GlobalOptim] Z6 GPU 全量帧终局构网完成: 帧={} (stride=1) 顶点={} 三角={} 导出{}({})",
+                            zgOrigFedFrames, nv, nt, wrOk ? "成功" : "失败", cfg_.zgOrigFusionOutPath);
+                    } else {
+                        JMW_LOG_INFO("07-GlobalOptim",
+                            "[GlobalOptim] 终版点云 TSDF 构网完成（Z6 关，不出网格产物）: 帧={} 顶点={} 三角={}",
+                            zgOrigFedFrames, nv, nt);
+                    }
                 } else {
                     JMW_LOG_WARN("07-GlobalOptim",
                         "[GlobalOptim] Z6 GPU 全量帧终局构网未产网格: 帧={} err={}",
@@ -1408,6 +1435,26 @@ Scanner::Result GlobalOptimObject::runLocked(FrameObsAccumulator& obsAcc,
                         "[GlobalOptim] 重放法线数 {} ≠ 终版点数×3 {} —— 弃用（防错位）",
                         out_.laserNrmFinal.size(), out_.laserXyzFinal.size());
                     out_.laserNrmFinal.clear();
+                }
+                // 261220 终版点云来源（设计 §5）：tsdf＝TSDF 构网顶点＋视线法线（指向最近采集光心；
+                // 真机验证后定稿，不用按绕向估计的表面法线——见 pointcloud_final_source.h 头注）；
+                // 不成形/无光心→回退首点。
+                // firstpoint 模式下 selectFinalCloud 原样返回——laserXyzFinal/laserNrmFinal 逐位不变
+                FinalCloudPick pick = selectFinalCloud(
+                    cfg_.pointcloudFinalMode == PointcloudFinalMode::Tsdf,
+                    std::move(out_.laserXyzFinal), std::move(out_.laserNrmFinal),
+                    tsdfFinalVerts, tsdfFinalTris, tsdfCamCenters);
+                out_.finalCloudFromTsdf = pick.usedTsdf;
+                out_.laserXyzFinal = std::move(pick.xyz);
+                out_.laserNrmFinal = std::move(pick.nrm);
+                if (pick.usedTsdf) {
+                    JMW_LOG_INFO("07-GlobalOptim",
+                        "[GlobalOptim] 终版点云来源=TSDF 构网顶点: 点={} 法线={}",
+                        out_.laserXyzFinal.size() / 3, out_.laserNrmFinal.size() / 3);
+                } else if (cfg_.pointcloudFinalMode == PointcloudFinalMode::Tsdf) {
+                    JMW_LOG_WARN("07-GlobalOptim",
+                        "[GlobalOptim] 终版点云来源=TSDF 不可用（{}），回退首点重放: 点={}",
+                        pick.reason, out_.laserXyzFinal.size() / 3);
                 }
             }
             if (laserFuseFails > 0) {

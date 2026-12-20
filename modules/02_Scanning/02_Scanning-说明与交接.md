@@ -16,7 +16,7 @@
 - 点火/完成提交毫秒级返回（装配/GBA 均后台线程）：达成｜start() 后台装配失败自清理拒启；finish_scan 后台线程执行 stop()（GBA 分钟级不卡 UI）；app 侧 armScanSession 就绪点火
 - 门禁失败带因拒绝：达成｜无 ring/无标定时 configure/start 返 fail 不崩、装配失败自清理拒启
 - 无标定/两表全空拒绝启动：部分达成｜无标定拒启已证（configure/start 返 fail）；激光温度表全档无 mapData 时空表走同行配对旁路不拒启——与「两表全空拒绝启动」相悖〔待核·目标待人定稿〕
-- GBA 失败沿初值重融合兜底：部分达成｜有什么：stop() runFinalBA 构造 07 GlobalOptimObject（冻结→GBA＋位姿图→重融合→解冻推修正云）；261206 起终版激光云随带视线法线入仓（关闭会话后的显示带着色）；缺：失败兜底分支无明证、GBA 迭代=0 降级根因待查（问题段〔待定〕）
+- GBA 失败沿初值重融合兜底：部分达成｜有什么：stop() runFinalBA 构造 07 GlobalOptimObject（冻结→GBA＋位姿图→重融合→解冻推修正云）；261206 起终版激光云随带视线法线入仓（关闭会话后的显示带着色）；261220 起终版点云来源可选 TSDF（07 收工选源，config `pointcloud_fusion.finalCloud`，代码缺省首点；见日志同日条）；缺：失败兜底分支无明证、GBA 迭代=0 降级根因待查（问题段〔待定〕）
 - 五类 L4 产物全落盘：达成｜artifacts/ 五类：poses_optimized／markers_gba／session_meta／scan_laser_final.ply／scan_obs_checkpoint.dat（兼崩溃恢复链）
 - 采集启停只认硬件按键（M 键电报）：达成｜app 侧 armScanSession 备会话不启采、开扫归设备 M 键
 - 自身不算帧：达成｜帧处理移交 07 ScanPipeline（旧 scanLoop 五 Stage 退役）；记账只记数值不碰帧
@@ -29,6 +29,7 @@
 
 ## 4. 日志
 
+- 261220｜终版点云来源透传＋入仓日志带来源（07 实现终版选源；人工指令「不是就切换成 TSDF 融合」→ 法线口径改定 B「用真表面法线」；未提交）：`runFinalBA` 装配 `GlobalOptimObject::Config` 时取 `pipeline_->pointcloudFinalMode()`（07 `ScanPipeline::start` 读 `config/fivechain_operators.json` 的 `pointcloud_fusion.finalCloud`，代码缺省 `firstpoint`；源码配置 `"tsdf"`，运行副本未动）；`out.laserXyzFinal/laserNrmFinal` 此后可能是 TSDF 构网顶点＋真表面法线（`out.finalCloudFromTsdf` 为真时），本目录「编辑排除→飞点过滤→`pushSessionCloud`→`setSessionCloudNormals`」链路不变；入仓日志改为 `[终局遍] 激光终版入仓: N 点（来源=TSDF 构网顶点／首点重放；替换 C 线中间版）`｜行为差异：终版点数≈Z6 顶点数（12-19 08:45 趟 0.3 mm：首点 ≈289,143 → Z6 顶点 136,662）；关闭会话后的显示变真实明暗；后处理输入与定向参考变为真表面法线（逐点翻成朝最近采集光心）｜验证：02 编入 exe、无自动化测试；全量 ctest 140/140（Release）；真机待人工（只跑 Release；运行副本须先加 `pointcloud_fusion` 节，否则仍走首点）｜人工触发·AI 实施｜规范 §2.3
 - 261213｜二进制流式终局落盘、增量编辑排除转发与终局飞点过滤 1000× 提速（已提交推送 `78f03c4`、`7ec33bd`）：
   - **① 终局激光切二进制流式落盘 ＋ 增量编辑排除转发**（`ScanWorkflow.h/.cpp`，`78f03c4`、`7ec33bd`）：`runFinalBA` 落盘 `scan_laser_final.ply` 改调 `exportPLYInterleaved`（真机 911 万点实测 **30 ms**）；新增 `appendLiveLaserEditExclusions` 转发实时链增量删除。
   - **② 终局飞点过滤卡死 159.7 s 导致后处理门禁拒绝**（`ScanWorkflow.cpp`，`7ec33bd`）：**问题描述**——0.1 mm 全局优化报 100% 弹窗关闭后，点击「后处理」连续提示门禁拒绝（当前态 `ScanMarkerLaser`）；**原因分析**——日志实证 `runFinalBA` 终局飞点过滤在 911 万点下耗时 **159,712 ms（2 分 40 秒）**（5 mm `unordered_map` 桶含 ~2,500 点且先查 13 个对角邻格做 ~3 万次无效距离计算才查本格），期间状态机迟迟未切回 `Standby`；**解决方案**——改 100% 数学等价的两级快路：Stage A 先按 `2.88 mm` 子格（体对角线 `2.88×√3 < 5.0 mm`）开放寻址计数，子格点数 `≥ 3` 直接 O(1) 放行（99.99% 零距离计算）；Stage B 仅对极少数稀疏点建 5 mm 扁平 CSR 本格优先复核；**测试结果**——构建与回归通过，911 万点飞点过滤 159.7 s→**< 0.2 s**（配合 app 弹窗改由 `sessionEnded` 关闭，消除后处理门禁误拒）。

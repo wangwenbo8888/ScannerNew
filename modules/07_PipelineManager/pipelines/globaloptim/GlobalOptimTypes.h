@@ -50,6 +50,9 @@ struct GlobalOptimOutput {
     // 适配器不提供）。定义与扫描中头灯着色一致：法线＝「点位置 − 采集它的那一帧的相机
     // 光心」方向，光心取修正后位姿的 t（人工「带上法线」——关闭会话后的终版显示带着色）
     std::vector<float> laserNrmFinal;
+    // 261220 终版点云来源：true＝laserXyzFinal/laserNrmFinal 取自 TSDF 构网顶点；
+    // false＝首点重放（含 finalCloud=tsdf 但回退的情形——看 07 日志 WARN）
+    bool finalCloudFromTsdf = false;
 #endif
 };
 

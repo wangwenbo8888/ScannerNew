@@ -20,6 +20,7 @@
 
 #include "core/common/calib_result_types.h"       // calib::LaserPlaneMapTempTable
 #include "pipelines/IPipelineObject.h"
+#include "pipelines/pointcloud_final_source.h"   // 261220 终版点云来源（config pointcloud_fusion.finalCloud）
 #include "pipelines/PipelineEventSink.h"
 #include "pipelines/globaloptim/gba_frame_health.h"
 #include "pipelines/globaloptim/laser_edit_exclusion.h"
@@ -82,6 +83,8 @@ public:
     int zgOrigFusionMaxFrames() const { return zgOrigFusionMaxFrames_; }
     int liveMeshMinHitFrames() const { return liveMeshMinHitFrames_; }
     int liveMeshCarveSteps() const { return liveMeshCarveSteps_; }
+    /// 261220 终版点云来源（config pointcloud_fusion.finalCloud；02 装配 GlobalOptimObject 时取用）
+    PointcloudFinalMode pointcloudFinalMode() const { return pointcloudFinalMode_; }
     /// 261206 会话内续采（config session_resume.keepChainAlive，start() 读入）：true＝M 停采
     /// 为链保活暂停、M 启采原链续跑（pause()/resume()）；缺省 false＝原行为（停采即停链）
     bool resumeKeepAlive() const { return resumeKeepAlive_; }
@@ -155,6 +158,7 @@ private:
     int    zgOrigFusionMaxFrames_ = 300;           // 261212 均匀抽帧上限（0＝不限）
     int    liveMeshMinHitFrames_ = 1;              // 261213 live_mesh_preview.minHitFrames（同步终局 GPU 构网）
     int    liveMeshCarveSteps_ = 0;                // 261213 live_mesh_preview.carveSteps（同步终局 GPU 构网）
+    PointcloudFinalMode pointcloudFinalMode_ = PointcloudFinalMode::FirstPoint;  // 261220 config pointcloud_fusion.finalCloud（缺省首点＝零回归）
     bool   resumeKeepAlive_ = false;               // 261206 config session_resume.keepChainAlive（缺省关＝停采即停链）
 
     // —— 运行时观测 ——

@@ -503,6 +503,7 @@ void ScanWorkflow::runFinalBA() {
             goCfg.zgOrigFusionMaxFrames = pipeline_->zgOrigFusionMaxFrames();
             goCfg.zgOrigFusionMinHitFrames = pipeline_->liveMeshMinHitFrames();
             goCfg.zgOrigFusionCarveSteps = pipeline_->liveMeshCarveSteps();
+            goCfg.pointcloudFinalMode = pipeline_->pointcloudFinalMode();   // 261220 终版点云来源
         }
         sp::GlobalOptimObject go(goCfg);
         // 261206 激光编辑排除（按来源帧）：被删融合点所在体素格里的原料点不参与重放——
@@ -805,7 +806,8 @@ void ScanWorkflow::runFinalBA() {
             }
             ctx_->pointCloudBuffer()->pushSessionCloud(finalLaser);
             JMW_LOG_INFO("02-ScanWorkflow",
-                "[终局遍] 激光终版入仓: {} 点（替换 C 线中间版）", finalLaser.size() / 3);
+                "[终局遍] 激光终版入仓: {} 点（来源={}；替换 C 线中间版）", finalLaser.size() / 3,
+                out.finalCloudFromTsdf ? "TSDF 构网顶点" : "首点重放");
             // 261206 视线法线入仓（仓库会话法线通道）：关闭会话后的显示走扫描中同一条着色
             // 路径。这里只管 finalNrm 与 finalLaser 自身对齐；不齐则不设（显示不带着色，
             // 不崩不错位）。261211：入仓时仓库若按「已删位置记忆」滤了点（全局优化把点挪了

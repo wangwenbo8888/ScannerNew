@@ -12,14 +12,17 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cmath>
+#include <filesystem>
 #include <vector>
 
 #include <opencv2/core.hpp>
 
 #include "base/EventBus.h"
 #include "pipelines/globaloptim/GlobalOptimObject.h"
+#include "pipelines/pointcloud_final_source.h"   // 261220 终版点云来源（纯逻辑）
 #include "pipelines/globaloptim/gba_pose_gate.h"
 #include "pipelines/globaloptim/laser_edit_exclusion.h"   // 激光编辑排除（按来源帧）
 #include "pipelines/globaloptim/laser_pose_consistency.h"   // 激光重放位姿一致性门（体素膨胀）
@@ -27,6 +30,7 @@
 #include "pipelines/scan/FrameObsAccumulator.h"
 #include "pipelines/scan/ScanTypes.h"
 #include "scanning/global_optim/global_ba_cpu.h"
+#include "live_mesh/live_mesh_api.h"   // 261220 终版点云来源集成用例（GPU 构网器可用性探测）
 
 using namespace Scanner::pipeline;
 using Scanner::infra::EventBus;
@@ -120,6 +124,91 @@ double relAngleDeg(const cv::Matx33d& A, const cv::Matx33d& B) {   // 相对旋�
 
 cv::Matx33d toMatx(const Scanner::Pose& p) {
     return cv::Matx33d(p.R[0], p.R[1], p.R[2], p.R[3], p.R[4], p.R[5], p.R[6], p.R[7], p.R[8]);
+}
+
+// ============================================================================
+// 261220 终版点云来源（纯逻辑；设计 docs/plans/2026-12-20-点云融合切换TSDF-design.md §5）
+// ============================================================================
+TEST(PointcloudFinalSourceTest, ParseRecognizesBothModesAndFallsBack) {
+    EXPECT_EQ(parsePointcloudFinalMode("tsdf", PointcloudFinalMode::FirstPoint), PointcloudFinalMode::Tsdf);
+    EXPECT_EQ(parsePointcloudFinalMode("TSDf", PointcloudFinalMode::FirstPoint), PointcloudFinalMode::Tsdf);
+    EXPECT_EQ(parsePointcloudFinalMode("firstpoint", PointcloudFinalMode::Tsdf), PointcloudFinalMode::FirstPoint);
+    std::string bad;
+    EXPECT_EQ(parsePointcloudFinalMode("tsf", PointcloudFinalMode::FirstPoint, &bad), PointcloudFinalMode::FirstPoint);
+    EXPECT_EQ(bad, "tsf");
+}
+
+// 视线法线（261220 真机验证后定稿）：TSDF 点的法线＝指向最近采集光心的单位向量——不依赖表面估计，
+// 天然平滑、永远在朝外一侧。后处理拿这份法线给 PCA 法线定符号：离线用真实 558 万点实测，视线法线
+// 做参考输出仅 0.33% 背向相机，而按面绕向估计的表面法线做参考 19%（Z6 网格在 0.3 mm 尺度绕向混乱）。
+TEST(PointcloudFinalSourceTest, ViewNormalsPointToNearestCamera) {
+    const std::vector<float> v = {0, 0, 0,  100, 0, 0,  50, 50, 50};
+    const auto n = computeViewNormals(v, {0, 0, 10,  100, 0, -10});
+    ASSERT_EQ(n.size(), 9u);
+    // 点 0 → 光心 (0,0,10)；点 1 → (100,0,−10)；点 2 (50,50,50)：到 (0,0,10) 81.2 < 到 (100,0,−10) 92.2 → 取前者
+    const double ex[3][3] = {{0, 0, 10}, {0, 0, -10}, {-50, -50, -40}};
+    for (int k = 0; k < 3; ++k) {
+        const double l = std::sqrt(ex[k][0] * ex[k][0] + ex[k][1] * ex[k][1] + ex[k][2] * ex[k][2]);
+        EXPECT_NEAR(n[3 * k + 0], ex[k][0] / l, 1e-6);
+        EXPECT_NEAR(n[3 * k + 1], ex[k][1] / l, 1e-6);
+        EXPECT_NEAR(n[3 * k + 2], ex[k][2] / l, 1e-6);
+    }
+    // 光心与点重合（零向量）→ 该点法线为 0；点 (1,0,0) 到光心原点 → (−1,0,0)；无光心 → 空
+    const auto n2 = computeViewNormals({0, 0, 0,  1, 0, 0}, {0, 0, 0});
+    ASSERT_EQ(n2.size(), 6u);
+    EXPECT_EQ(n2[0] + n2[1] + n2[2], 0.0f);
+    EXPECT_NEAR(n2[3], -1.0f, 1e-6);
+    EXPECT_NEAR(n2[4] + n2[5], 0.0f, 1e-6);
+    EXPECT_TRUE(computeViewNormals(v, {}).empty());
+}
+
+TEST(PointcloudFinalSourceTest, SelectFirstpointIsPassthrough) {
+    auto pick = selectFinalCloud(false, {1.f, 2.f, 3.f}, {0.f, 0.f, 1.f},
+                                 {9.f, 9.f, 9.f, 8.f, 8.f, 8.f, 7.f, 7.f, 7.f}, {0, 1, 2}, {});
+    EXPECT_FALSE(pick.usedTsdf);
+    EXPECT_EQ(pick.xyz, (std::vector<float>{1.f, 2.f, 3.f}));
+    EXPECT_EQ(pick.nrm, (std::vector<float>{0.f, 0.f, 1.f}));
+    EXPECT_TRUE(pick.reason.empty());
+}
+
+// 选源取 TSDF 时法线＝视线法线（与网格绕向无关）——逐顶点等于 单位(光心 − 点)
+TEST(PointcloudFinalSourceTest, SelectTsdfTakesVerticesWithViewNormals) {
+    const std::vector<float> v = {0, 0, 0,  2, 0, 0,  0, 2, 0};
+    const std::vector<uint32_t> t = {0, 1, 2};
+    auto pick = selectFinalCloud(true, {1.f, 2.f, 3.f}, {0.f, 0.f, 1.f}, v, t, {0, 0, -10});
+    EXPECT_TRUE(pick.usedTsdf);
+    EXPECT_EQ(pick.xyz, v);
+    ASSERT_EQ(pick.nrm.size(), 9u);
+    for (int k = 0; k < 3; ++k) {
+        const cv::Vec3f d(-v[3 * k], -v[3 * k + 1], -v[3 * k + 2] - 10.f);
+        const cv::Vec3f n(pick.nrm[3 * k], pick.nrm[3 * k + 1], pick.nrm[3 * k + 2]);
+        EXPECT_NEAR(cv::norm(n), 1.0f, 1e-5);
+        EXPECT_NEAR(n.dot(d) / cv::norm(d), 1.0f, 1e-5) << "顶点 " << k;
+    }
+    EXPECT_TRUE(pick.reason.empty());
+}
+
+TEST(PointcloudFinalSourceTest, SelectTsdfFallsBackOnEmptyOrBadMesh) {
+    const std::vector<double> cams = {0, 0, 10};
+    // 空网格
+    auto p1 = selectFinalCloud(true, {1.f, 2.f, 3.f}, {0.f, 0.f, 1.f}, {}, {}, cams);
+    EXPECT_FALSE(p1.usedTsdf);
+    EXPECT_EQ(p1.xyz, (std::vector<float>{1.f, 2.f, 3.f}));
+    EXPECT_EQ(p1.nrm, (std::vector<float>{0.f, 0.f, 1.f}));
+    EXPECT_FALSE(p1.reason.empty());
+    // 索引越界
+    auto p2 = selectFinalCloud(true, {1.f, 2.f, 3.f}, {}, {0, 0, 0, 1, 0, 0, 0, 1, 0}, {0, 1, 7}, cams);
+    EXPECT_FALSE(p2.usedTsdf);
+    EXPECT_TRUE(p2.nrm.empty()) << "回退时首点法线原样（这里是空）";
+    // 不足 3 个顶点
+    auto p3 = selectFinalCloud(true, {1.f, 2.f, 3.f}, {}, {0, 0, 0, 1, 0, 0}, {0, 1, 0}, cams);
+    EXPECT_FALSE(p3.usedTsdf);
+    EXPECT_EQ(p3.xyz, (std::vector<float>{1.f, 2.f, 3.f}));
+    // 网格成形但没有采集光心：无法保证法线朝外 → 同样回退
+    auto p4 = selectFinalCloud(true, {1.f, 2.f, 3.f}, {}, {0, 0, 0, 1, 0, 0, 0, 1, 0}, {0, 1, 2}, {});
+    EXPECT_FALSE(p4.usedTsdf);
+    EXPECT_EQ(p4.xyz, (std::vector<float>{1.f, 2.f, 3.f}));
+    EXPECT_NE(p4.reason.find("光心"), std::string::npos) << p4.reason;
 }
 
 // —— 假场景推送：记录冻结序列与修正点云句柄 ——
@@ -1842,5 +1931,222 @@ TEST(GlobalOptimObjectTest, LaserReplayNormalsStayAlignedAcrossFrames) {
     for (size_t i = 0; i + 2 < out.laserNrmFinal.size(); i += 3)
         EXPECT_NEAR(cv::norm(cv::Vec3f(out.laserNrmFinal[i], out.laserNrmFinal[i + 1],
                                         out.laserNrmFinal[i + 2])), 1.0f, 1e-4);
+}
+
+// ============================================================================
+// 261220 终版点云来源＝TSDF 构网顶点（设计 docs/plans/2026-12-20-点云融合切换TSDF-design.md §5；
+// 需 GPU 构网器，无 GPU 的机器自动跳过——汇报时须写明 SKIPPED 数）
+// ============================================================================
+static bool gpuFinalMeshAvailable() {
+    static const bool ok = [] {
+        jmw::livemesh::LiveMeshGpuBuilder probe(0.5f, 1, 0);
+        return probe.healthy();
+    }();
+    return ok;
+}
+
+// 相机系 z=300mm 的平面网格（x,y∈[-6,6]，间距 step）——两帧同面，足够 InstantMesh 出网格
+static std::vector<std::vector<float>> makePlaneFrames(double step) {
+    std::vector<std::vector<float>> frames(2);
+    for (int f = 0; f < 2; ++f) {
+        for (double y = -6.0; y <= 6.0; y += step)
+            for (double x = -6.0; x <= 6.0; x += step)
+                frames[f].insert(frames[f].end(),
+                                 {static_cast<float>(x), static_cast<float>(y), 300.0f});
+    }
+    return frames;
+}
+
+// 假 GBA：位姿＝初值（本组用例的初值即真值）
+static void attachIdentityGba(GlobalOptimObject& obj) {
+    obj.attachTestGba([](const calib::GlobalBAInput& in, const calib::GlobalBAParams&) {
+        calib::GlobalBAResult r;
+        r.success = true;
+        for (const auto& f : in.frames) {
+            calib::FramePose p;
+            p.frameId = f.frameId;
+            for (int a = 0; a < 3; ++a)
+                for (int b = 0; b < 3; ++b) p.R(a, b) = f.R_init(a, b);
+            p.t = f.t_init;
+            r.optimizedPoses.push_back(p);
+        }
+        return r;
+    });
+}
+
+// 20：finalCloud=tsdf 且 Z6 GPU 构网成形 → 终版点云＝Z6 顶点（逐位），法线＝面加权单位法线
+TEST(GlobalOptimObjectTest, FinalCloudTsdfUsesZ6Vertices) {
+    if (!gpuFinalMeshAvailable()) GTEST_SKIP() << "本机无可用 GPU 构网器";
+    const ScanScene scene = makeScanScene(2, 4, 0.0, 0.0);
+    FrameObsAccumulator acc(1 << 20);
+    pushObs(acc, scene, makePlaneFrames(0.25));
+    ASSERT_FALSE(acc.degradedLaser());
+
+    GlobalOptimObject::Config cfg;
+    cfg.laserVoxelSizeMm = 0.5f;
+    cfg.pointcloudFinalMode = PointcloudFinalMode::Tsdf;
+    cfg.zgOrigFusionEnabled = true;
+    cfg.zgOrigFusionUseGpu = true;
+    cfg.zgOrigFusionCfg.grid = 0.5;
+    const auto tmpPly = std::filesystem::temp_directory_path() / "test_globaloptim_tsdf_final_mesh.ply";
+    cfg.zgOrigFusionOutPath = tmpPly.string();
+    GlobalOptimObject obj(cfg);
+    FakeSceneFeed sf;
+    FakeCloudRepo repo;
+    PipelineDeps deps;
+    deps.sceneFeed = &sf;
+    deps.cloudRepo = &repo;
+    ASSERT_TRUE(obj.configure(deps).success);
+    attachIdentityGba(obj);
+
+    CancelToken cancel;
+    const auto res = obj.run(acc, nullptr, cancel);
+    ASSERT_TRUE(res.success) << res.message;
+    const auto& out = obj.output();
+    ASSERT_TRUE(out.laserReplayed);
+    ASSERT_TRUE(out.finalCloudFromTsdf) << "finalCloud=tsdf 且构网成形 → 取 TSDF";
+    ASSERT_FALSE(out.zgOrigVertsOcv.empty());
+    EXPECT_EQ(out.laserXyzFinal, out.zgOrigVertsOcv) << "终版点云＝Z6 TSDF 构网顶点（逐位）";
+    ASSERT_EQ(out.laserNrmFinal.size(), out.laserXyzFinal.size());
+    for (size_t i = 0; i + 2 < out.laserNrmFinal.size(); i += 3) {
+        const cv::Vec3f n(out.laserNrmFinal[i], out.laserNrmFinal[i + 1], out.laserNrmFinal[i + 2]);
+        ASSERT_GT(cv::norm(n), 0.99f) << "顶点 " << i / 3 << " 无相邻面（法线为 0）";
+        // B 口径：真表面法线，逐点翻成朝最近采集光心（两帧光心 (0,0,0)／(0.6,0.2,0)）→ 平面 z=300 的法线≈−z
+        EXPECT_NEAR(n[2], -1.0f, 0.05f) << "平面顶点法线≈−z（朝相机；顶点 " << i / 3 << "）";
+        const cv::Vec3f p(out.laserXyzFinal[i], out.laserXyzFinal[i + 1], out.laserXyzFinal[i + 2]);
+        const float d0 = cv::norm(p), d1 = cv::norm(p - cv::Vec3f(0.6f, 0.2f, 0.0f));
+        const cv::Vec3f c = d1 < d0 ? cv::Vec3f(0.6f, 0.2f, 0.0f) : cv::Vec3f(0.0f, 0.0f, 0.0f);
+        EXPECT_GT(n.dot(c - p), 0.0f) << "法线朝最近光心（顶点 " << i / 3 << "）";
+        EXPECT_NEAR(out.laserXyzFinal[i + 2], 300.0f, 0.75f) << "顶点落在平面上（顶点 " << i / 3 << "）";
+    }
+    std::error_code ec;
+    std::filesystem::remove(tmpPly, ec);
+}
+
+// 21：firstpoint 模式下 Z6 开/关都不改变首点终版——开关关对拍。
+//     融合数组是 GPU 原子追加序（跨次运行不保证同序）→ 比点数与排序后的点集；
+//     重放体素取 0.25（点距 0.5）保证一格一点，代表点不受同格竞态影响
+TEST(GlobalOptimObjectTest, FinalCloudFirstpointUnchangedByZ6) {
+    if (!gpuFinalMeshAvailable()) GTEST_SKIP() << "本机无可用 GPU 构网器";
+    const ScanScene scene = makeScanScene(2, 4, 0.0, 0.0);
+    const auto laser = makePlaneFrames(0.5);
+    const auto tmpPly = std::filesystem::temp_directory_path() / "test_globaloptim_z6_on_mesh.ply";
+    auto runWith = [&](bool z6On) {
+        FrameObsAccumulator acc(1 << 20);
+        pushObs(acc, scene, laser);
+        GlobalOptimObject::Config cfg;
+        cfg.laserVoxelSizeMm = 0.25f;
+        cfg.pointcloudFinalMode = PointcloudFinalMode::FirstPoint;
+        cfg.zgOrigFusionEnabled = z6On;
+        cfg.zgOrigFusionUseGpu = z6On;
+        cfg.zgOrigFusionCfg.grid = 0.5;
+        cfg.zgOrigFusionOutPath = tmpPly.string();
+        GlobalOptimObject obj(cfg);
+        FakeSceneFeed sf;
+        FakeCloudRepo repo;
+        PipelineDeps deps;
+        deps.sceneFeed = &sf;
+        deps.cloudRepo = &repo;
+        EXPECT_TRUE(obj.configure(deps).success);
+        attachIdentityGba(obj);
+        CancelToken cancel;
+        EXPECT_TRUE(obj.run(acc, nullptr, cancel).success);
+        return std::make_pair(obj.output().laserXyzFinal, obj.output().finalCloudFromTsdf);
+    };
+    const auto off = runWith(false);
+    const auto on = runWith(true);
+    ASSERT_FALSE(off.first.empty());
+    EXPECT_FALSE(off.second) << "firstpoint 模式不取 TSDF";
+    EXPECT_FALSE(on.second) << "Z6 开也不改 firstpoint 模式的终版";
+    ASSERT_EQ(off.first.size(), on.first.size());
+    auto toSortedPoints = [](const std::vector<float>& v) {
+        std::vector<std::array<float, 3>> pts;
+        pts.reserve(v.size() / 3);
+        for (size_t i = 0; i + 2 < v.size(); i += 3)
+            pts.push_back({v[i], v[i + 1], v[i + 2]});
+        std::sort(pts.begin(), pts.end());
+        return pts;
+    };
+    EXPECT_EQ(toSortedPoints(off.first), toSortedPoints(on.first))
+        << "Z6 开关不改变首点终版（点集逐位相同；不比融合数组的顺序）";
+    std::error_code ec;
+    std::filesystem::remove(tmpPly, ec);
+}
+
+// 22：finalCloud=tsdf 但构不出网格（孤立点）→ 回退首点，法线仍对齐
+TEST(GlobalOptimObjectTest, FinalCloudTsdfFallsBackWhenMeshEmpty) {
+    if (!gpuFinalMeshAvailable()) GTEST_SKIP() << "本机无可用 GPU 构网器";
+    const ScanScene scene = makeScanScene(2, 4, 1.5, 0.8);
+    std::vector<std::vector<float>> laser(1);
+    laser[0] = {10.0f, 5.0f, 300.0f, 20.0f, -8.0f, 320.0f, -30.0f, 12.0f, 340.0f,
+                45.5f, 30.25f, 310.0f, -60.0f, -45.0f, 330.0f};   // 5 个孤立点：构不成面
+    FrameObsAccumulator acc(1 << 20);
+    pushObs(acc, scene, laser);
+    ASSERT_FALSE(acc.degradedLaser());
+
+    GlobalOptimObject::Config cfg;
+    cfg.laserVoxelSizeMm = 0.5f;
+    cfg.pointcloudFinalMode = PointcloudFinalMode::Tsdf;
+    cfg.zgOrigFusionEnabled = true;
+    cfg.zgOrigFusionUseGpu = true;
+    cfg.zgOrigFusionCfg.grid = 0.5;
+    cfg.zgOrigFusionOutPath =
+        (std::filesystem::temp_directory_path() / "test_globaloptim_fallback_mesh.ply").string();
+    GlobalOptimObject obj(cfg);
+    FakeSceneFeed sf;
+    FakeCloudRepo repo;
+    PipelineDeps deps;
+    deps.sceneFeed = &sf;
+    deps.cloudRepo = &repo;
+    ASSERT_TRUE(obj.configure(deps).success);
+    attachIdentityGba(obj);
+    CancelToken cancel;
+    ASSERT_TRUE(obj.run(acc, nullptr, cancel).success);
+    const auto& out = obj.output();
+    ASSERT_TRUE(out.laserReplayed);
+    EXPECT_TRUE(out.zgOrigVertsOcv.empty()) << "前提：孤立点构不出网格";
+    EXPECT_FALSE(out.finalCloudFromTsdf) << "空网格 → 回退首点";
+    EXPECT_EQ(out.laserXyzFinal.size(), 5u * 3) << "回退后＝首点重放结果（同 LaserReplayCarriesViewNormals）";
+    EXPECT_EQ(out.laserNrmFinal.size(), out.laserXyzFinal.size()) << "回退法线仍与点对齐";
+}
+
+// 23：Z6 关、finalCloud=tsdf → 仍构网出点；但不出网格产物（02 不会把它推上屏）
+TEST(GlobalOptimObjectTest, FinalCloudTsdfBuildsMeshWhenZ6Off) {
+    if (!gpuFinalMeshAvailable()) GTEST_SKIP() << "本机无可用 GPU 构网器";
+    const ScanScene scene = makeScanScene(2, 4, 0.0, 0.0);
+    FrameObsAccumulator acc(1 << 20);
+    pushObs(acc, scene, makePlaneFrames(0.25));
+    ASSERT_FALSE(acc.degradedLaser());
+
+    GlobalOptimObject::Config cfg;
+    cfg.laserVoxelSizeMm = 0.5f;
+    cfg.pointcloudFinalMode = PointcloudFinalMode::Tsdf;
+    cfg.zgOrigFusionEnabled = false;      // Z6 关
+    cfg.zgOrigFusionUseGpu = false;
+    cfg.zgOrigFusionCfg.grid = 0.5;
+    cfg.zgOrigFusionOutPath =
+        (std::filesystem::temp_directory_path() / "test_globaloptim_z6off_must_not_exist.ply").string();
+    GlobalOptimObject obj(cfg);
+    FakeSceneFeed sf;
+    FakeCloudRepo repo;
+    PipelineDeps deps;
+    deps.sceneFeed = &sf;
+    deps.cloudRepo = &repo;
+    ASSERT_TRUE(obj.configure(deps).success);
+    attachIdentityGba(obj);
+    CancelToken cancel;
+    ASSERT_TRUE(obj.run(acc, nullptr, cancel).success);
+    const auto& out = obj.output();
+    EXPECT_TRUE(out.finalCloudFromTsdf) << "Z6 关也构网出点";
+    EXPECT_FALSE(out.laserXyzFinal.empty());
+    ASSERT_EQ(out.laserNrmFinal.size(), out.laserXyzFinal.size());
+    for (size_t i = 0; i + 2 < out.laserNrmFinal.size(); i += 3) {
+        const cv::Vec3f n(out.laserNrmFinal[i], out.laserNrmFinal[i + 1], out.laserNrmFinal[i + 2]);
+        const cv::Vec3f p(out.laserXyzFinal[i], out.laserXyzFinal[i + 1], out.laserXyzFinal[i + 2]);
+        EXPECT_GT(n.dot(-p), 0.0f) << "法线朝相机侧（光心在原点附近；顶点 " << i / 3 << "）";
+    }
+    EXPECT_TRUE(out.zgOrigVertsOcv.empty()) << "Z6 关：不出网格产物（02 不会把它推上屏）";
+    EXPECT_FALSE(out.zgOrigMeshGenerated);
+    EXPECT_FALSE(std::filesystem::exists(cfg.zgOrigFusionOutPath)) << "Z6 关：不落盘网格 PLY";
 }
 #endif
