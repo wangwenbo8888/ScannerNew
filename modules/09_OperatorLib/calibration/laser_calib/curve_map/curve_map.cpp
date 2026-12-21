@@ -254,7 +254,12 @@ CurveMapResult CurveMapGenerator::Generate(const CurveMapInput& in) {
         if (nThreads <= 0) nThreads = omp_get_max_threads();
         if (nThreads > nRows) nThreads = nRows;
         if (nThreads < 1) nThreads = 1;
-        omp_set_num_threads(nThreads);
+        // 261220：外层已处于并行区时不得调用——curve_map_temp_table 按温表档位并行、循环体里调本函数，
+        // 嵌套调用在 Release 的 vcomp140.dll 被静默放过，Debug 的 vcomp140d.dll 却弹
+        // 「User Error 1001: omp_set_num_threads should only be called in serial regions」模态框
+        //（test_cmtt_cuda 每跑 17 个，无人值守的 ctest 卡死）。嵌套区在 MSVC OpenMP 2.0 下本就
+        // 串行化，跳过该调用不改结果；串行上下文行为不变。
+        if (!omp_in_parallel()) omp_set_num_threads(nThreads);
 #endif
         (void)nThreads;
 

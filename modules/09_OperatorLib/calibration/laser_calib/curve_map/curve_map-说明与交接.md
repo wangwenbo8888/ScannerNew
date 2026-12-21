@@ -21,6 +21,7 @@
 
 ## 4. 日志
 
+- 261220｜`CurveMapGenerator::Generate` 在并行区内不再调用 `omp_set_num_threads`（`curve_map.cpp:257`；二期步骤 1 做 Debug 全量 ctest 时定位，人工「现在修」）：**问题描述**——Debug 下 `test_cmtt_cuda` 每跑弹 17 个 `vcomp140d` 模态报错框（`User Error 1001: omp_set_num_threads should only be called in serial regions`），无人值守的 ctest 卡住；**原因分析**——`curve_map_temp_table.cpp:357` 按温表档位 `#pragma omp parallel for`，循环体里调本函数，本函数内部的 `omp_set_num_threads` 成了并行区内调用；Release 的 `vcomp140.dll` 静默放过，Debug 的 `vcomp140d.dll` 弹框；**解决方案**——`if (!omp_in_parallel()) omp_set_num_threads(nThreads);`（嵌套区在 MSVC OpenMP 2.0 下本就串行化，不改结果；串行上下文行为不变）；**测试结果**——Debug `test_cmtt_cuda` 弹框 17→0、3 过 2 跳过；Release／Debug 全量 ctest **各 140/140**（Release 276 s；Debug 2,083 s，`test_cmtt_cuda` 8 s，全程窗口监视器 0 报错框）｜人工触发·AI 实施｜规范 §2.3
 - 261102｜现状改目标达成对照制｜规范 §2.3
 - 261102｜转四段新制：目标待人定稿；问题段自下一步迁入（均〔待定〕）｜规范 §2.3
 - 261102｜现状段扩充：本算子无存量参考卡（生成侧调用方疑在 factory_calib），按已核实事实小幅补颗粒｜—｜—
