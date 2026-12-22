@@ -182,3 +182,51 @@ TEST(LaserCloudFuseCuda, EmptyFrame_Fails) {
     auto r = fuse.Execute(empty);
     EXPECT_FALSE(r.success);
 }
+
+// 261221 growth path (had no automated coverage before; rehashGrow now checks VRAM headroom and
+// every cudaMalloc). 1024 initial slots, 15 frames x 200 distinct voxels -> load > 70% triggers
+// rehashGrow (+growSlotCount) several times; all voxels must survive and the event chain must add up.
+TEST(LaserCloudFuseCuda, GrowKeepsAllVoxelsAndRecordsEvents) {
+    LaserCloudFuseCUDAParams p; p.voxelSize = 1.0f; p.saturationThreshold = 5;
+    p.reserveVoxelCount = 1024;
+    p.growSlotCount = 512;
+    LaserCloudFuseCuda fuse(p);
+    const size_t cap0 = fuse.GetHashCapacity();
+    EXPECT_EQ(cap0, 1024u);
+
+    int next = 0;
+    auto feed = [&](int n) {
+        std::vector<cv::Point3f> pts;
+        pts.reserve(static_cast<size_t>(n));
+        for (int k = 0; k < n; ++k, ++next)
+            pts.emplace_back(static_cast<float>(next) + 0.5f, 0.5f, 0.5f);   // one voxel per index
+        cv::Mat h(1, n, CV_32FC3, pts.data());
+        cv::cuda::GpuMat d(h);
+        return fuse.Execute(d);
+    };
+    for (int f = 0; f < 15; ++f) {
+        auto r = feed(200);
+        ASSERT_TRUE(r.success) << r.message;
+    }
+    EXPECT_EQ(fuse.GetFusedPointCount(), 3000u) << "all voxels survive growth";
+
+    const size_t cap1 = fuse.GetHashCapacity();
+    EXPECT_GT(cap1, cap0);
+    EXPECT_EQ((cap1 - cap0) % p.growSlotCount, 0u) << "fixed-increment growth";
+    const auto events = fuse.GetRehashEvents();
+    ASSERT_FALSE(events.empty());
+    size_t expect = cap0;
+    for (const auto& ev : events) {
+        EXPECT_EQ(ev.oldCapacity, expect);
+        expect += p.growSlotCount;
+        EXPECT_EQ(ev.newCapacity, expect);
+        EXPECT_GT(ev.timeMs, 0.0);
+    }
+    EXPECT_EQ(expect, cap1) << "event chain ends at the current capacity";
+
+    // the grown table keeps fusing new voxels (new device pointers in effect)
+    auto r2 = feed(1);
+    ASSERT_TRUE(r2.success) << r2.message;
+    EXPECT_EQ(r2.newVoxelCount, 1);
+    EXPECT_EQ(fuse.GetFusedPointCount(), 3001u);
+}

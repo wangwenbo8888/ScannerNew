@@ -347,6 +347,7 @@ void LaserCloudFuseCuda::Impl::allocateHash(size_t voxelCount) {
     freeAll();
 
     capacity_ = want;
+    growExhausted_ = false;   // 【261221】新表已成功分配：扩容失败标记复位
 
     // 261103 集成重放【分配全检】：裸 cudaMalloc 失败＝null 指针流入内核
     // ＝null+0xC 访问冲突（exe 全会话显存/pinned 压力下必现——GBA 重放双
@@ -438,22 +439,59 @@ void LaserCloudFuseCuda::Impl::freeAll() {
 // ============================================================
 // 负载 >70% 触发：容量 += growSlotCount（默认 1000 万，2601021 人工裁定，
 // laser_fuse_stress 压测验证），保留全部已累积数据（对比 Reserve() 清空重来）。
-// 步骤：① 新表分配清零 → ② 内核搬移旧槽（key/idx/counts）→
+// 步骤：⓪ 显存余量预检 → ① 新表分配清零（逐一检查）→ ② 内核搬移旧槽（key/idx/counts）→
 //       ③ 点/法线缓冲扩容（D2D 拷贝保数据）→ ④ 释放旧资源切换指针。
 // 计时：全程 wall-clock，末尾 stream 同步后入账 rehashEvents_。
-void LaserCloudFuseCuda::Impl::rehashGrow(cudaStream_t stream) {
+// 【261221 分配全检】此前五处 cudaMalloc 均不查返回值：显存不足时空指针流入搬移内核＝崩溃。
+// 现任一失败即释放新块、保留旧表、置 growExhausted_（之后不再重试）并返回 false——
+// 新体素装不下时按探测链上限丢弃，把「崩溃」变成「降级」；另加余量预检：扩容期间新旧两套
+// 并存需额外 newCap×40 B，WDDM 下显存见底不是报错而是换页卡死（261213 真机 131 s），
+// 余量不足 25% 就不扩。
+bool LaserCloudFuseCuda::Impl::rehashGrow(cudaStream_t stream) {
+    if (growExhausted_) return false;
     auto t0 = std::chrono::high_resolution_clock::now();
 
     const size_t oldCap = capacity_;
     const size_t newCap = oldCap + params_.growSlotCount;
 
-    // ① 新哈希表三数组（keys 清零即空槽；idx/cnts 由搬移覆写）
+    // ⓪ 余量预检
+    {
+        size_t freeB = 0, totalB = 0;
+        const size_t needB = newCap * (sizeof(unsigned long long) + 2 * sizeof(unsigned int)
+                                       + 6 * sizeof(float));
+        if (cudaMemGetInfo(&freeB, &totalB) != cudaSuccess || freeB < needB + needB / 4) {
+            cudaGetLastError();
+            growExhausted_ = true;
+            CALIB_LOG_WARN("rehashGrow: not enough free VRAM, grow {}->{} skipped (need ~{:.0f} MB, free ~{:.0f} MB)"
+                           " -- keep old table, stop growing; new voxels beyond capacity will be dropped",
+                           oldCap, newCap, needB / 1048576.0, freeB / 1048576.0);
+            return false;
+        }
+    }
+
+    // ① 新哈希表三数组＋点/法线缓冲（keys 清零即空槽；idx/cnts 由搬移覆写）——逐一检查分配结果
     unsigned long long* nKeys = nullptr;
     unsigned int*       nIdx  = nullptr;
     unsigned int*       nCnt  = nullptr;
-    cudaMalloc(&nKeys, newCap * sizeof(unsigned long long));
-    cudaMalloc(&nIdx,  newCap * sizeof(unsigned int));
-    cudaMalloc(&nCnt,  newCap * sizeof(unsigned int));
+    float*              nXyz  = nullptr;
+    float*              nNorm = nullptr;
+    const bool allocOk =
+        cudaMalloc(&nKeys, newCap * sizeof(unsigned long long)) == cudaSuccess &&
+        cudaMalloc(&nIdx,  newCap * sizeof(unsigned int)) == cudaSuccess &&
+        cudaMalloc(&nCnt,  newCap * sizeof(unsigned int)) == cudaSuccess &&
+        cudaMalloc(&nXyz,  newCap * 3 * sizeof(float)) == cudaSuccess &&
+        cudaMalloc(&nNorm, newCap * 3 * sizeof(float)) == cudaSuccess;
+    if (!allocOk) {
+        const cudaError_t err = cudaGetLastError();   // 读走并清掉错误态，防污染后续 CUDA 调用
+        safeCudaFree(nKeys); safeCudaFree(nIdx); safeCudaFree(nCnt);
+        safeCudaFree(nXyz);  safeCudaFree(nNorm);
+        growExhausted_ = true;
+        // 保留旧表、停止扩容；超出现有容量的新体素将被丢弃（日志串用 ASCII：NVCC 不认字符串里的中文）
+        CALIB_LOG_WARN("rehashGrow: grow {}->{} allocation failed ({}) -- keep old table, stop growing; "
+                       "new voxels beyond capacity will be dropped",
+                       oldCap, newCap, cudaGetErrorString(err));
+        return false;
+    }
     cudaMemsetAsync(nKeys, 0, newCap * sizeof(unsigned long long), stream);
     cudaMemsetAsync(nIdx,  0, newCap * sizeof(unsigned int), stream);
     cudaMemsetAsync(nCnt,  0, newCap * sizeof(unsigned int), stream);
@@ -465,11 +503,7 @@ void LaserCloudFuseCuda::Impl::rehashGrow(cudaStream_t stream) {
         d_keys_, d_fusedIdx_, d_counts_, oldCap,
         nKeys, nIdx, nCnt, newCapacity);
 
-    // ③ 点/法线缓冲扩到 newCap（保数据：旧 maxFusedPoints_ 区段 D2D 拷贝）
-    float* nXyz = nullptr;
-    float* nNorm = nullptr;
-    cudaMalloc(&nXyz,  newCap * 3 * sizeof(float));
-    cudaMalloc(&nNorm, newCap * 3 * sizeof(float));
+    // ③ 点/法线缓冲（已在 ① 分配并检查）：旧 maxFusedPoints_ 区段 D2D 拷贝保数据
     const size_t oldPtsBytes = maxFusedPoints_ * 3 * sizeof(float);
     cudaMemcpyAsync(nXyz,  d_fusedXyz_,    oldPtsBytes, cudaMemcpyDeviceToDevice, stream);
     cudaMemcpyAsync(nNorm, d_fusedNormal_, oldPtsBytes, cudaMemcpyDeviceToDevice, stream);
@@ -495,6 +529,7 @@ void LaserCloudFuseCuda::Impl::rehashGrow(cudaStream_t stream) {
 
     CALIB_LOG_INFO("rehashGrow: voxels={} cap {}->{} took {:.3f}ms",
                    ev.triggerVoxelCount, ev.oldCapacity, ev.newCapacity, ev.timeMs);
+    return true;
 }
 
 // ============================================================
@@ -783,12 +818,16 @@ LaserCloudFuseCudaResult LaserCloudFuseCuda::Impl::finishImpl()
     // 【P0-b】滞后读：扩容判定随 Finish 滞后一帧（voxelReserve 12M vs 峰值
     // 5.7M 双倍余量，audit 裁决可接受）
     result.hashCapacity = capacity_;
+    bool growRefused = false;
     if ((double)h_fusedPointCount_ > LOAD_FACTOR * (double)capacity_) {
-        rehashGrow(deferStream_);
-        result.rehashHappened = true;
-        result.rehashTimeMs   = rehashEvents_.back().timeMs;
-        result.hashCapacity   = capacity_;
-        fuseNeedRecapture_ = true;   // 【批F】rehash 毁图重捕守卫（下一帧 Deferred）
+        if (rehashGrow(deferStream_)) {
+            result.rehashHappened = true;
+            result.rehashTimeMs   = rehashEvents_.back().timeMs;
+            result.hashCapacity   = capacity_;
+            fuseNeedRecapture_ = true;   // 【批F】rehash 毁图重捕守卫（下一帧 Deferred）
+        } else {
+            growRefused = true;          // 【261221】显存不足扩不了：保留旧表继续融合（见 rehashGrow）
+        }
     }
 
     double keepRatio = inputCount > 0
@@ -796,6 +835,10 @@ LaserCloudFuseCudaResult LaserCloudFuseCuda::Impl::finishImpl()
     result.qualityFlag = keepRatio >= 0.5 ? calib::QualityFlag::Normal :
                          (keepRatio >= 0.1 ? calib::QualityFlag::Degraded :
                                              calib::QualityFlag::Warning);
+    // 【261221】表已过扩容线却扩不了：此后装不下的新体素会被丢弃——按降级上报
+    //（每帧，直到 Clear/Reserve 重置 growExhausted_）
+    if (growRefused && result.qualityFlag == calib::QualityFlag::Normal)
+        result.qualityFlag = calib::QualityFlag::Degraded;
 
     h_voxelCount_ = h_fusedPointCount_; // 每个体素一个代表点
 
@@ -813,6 +856,7 @@ LaserCloudFuseCudaResult LaserCloudFuseCuda::Impl::finishImpl()
 void LaserCloudFuseCuda::Impl::clearImpl(cudaStream_t stream) {
     if (pendingDefer_) finishImpl();   // 【P0-b】滞后读新鲜度守卫
     if (!d_keys_) return;
+    growExhausted_ = false;            // 【261221】表清空后允许再次尝试扩容
     size_t grid = (capacity_ + BLOCK_SIZE - 1) / BLOCK_SIZE;
     clearKeysKernel<<<grid, BLOCK_SIZE, 0, stream>>>(d_keys_, capacity_);
     cudaMemsetAsync(d_counts_, 0, capacity_ * sizeof(unsigned int), stream);

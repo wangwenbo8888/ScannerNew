@@ -103,7 +103,10 @@ struct LaserCloudFuseCuda::Impl {
 
     // --- 【2601021 扩容改造】非破坏性扩容（负载>70% 固定增量 +growSlotCount） ---
     std::vector<RehashEvent> rehashEvents_;   // 扩容事件账本（含耗时）
-    void rehashGrow(cudaStream_t stream);     // 分配新表搬移旧槽＋点缓冲扩容
+    // 返回 false＝显存余量不足或分配失败：释放新块、保留旧表、置 growExhausted_（之后不再尝试）
+    bool rehashGrow(cudaStream_t stream);     // 分配新表搬移旧槽＋点缓冲扩容
+    // 261221：扩容因显存不足失败后置位——不再重试（新体素装不下时丢弃，降级而非崩溃）
+    bool growExhausted_ = false;
 
     // --- 每帧临时缓冲（复用） ---
     int* d_survivingFlags_ = nullptr;   // inputCount
