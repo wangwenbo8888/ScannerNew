@@ -9,9 +9,7 @@
 #include "core/marker/marker_cloud_fuse_cpu/marker_cloud_fuse_cpu.h"   // MarkerCloudPoint
 #include "scanning/global_optim/global_ba_cpu.h"                       // GlobalMarker/GlobalBAStats
 
-#ifdef JMW_BUILD_CUDA
-#include "scanning/fusion/laser_cloud_fuse_cuda/laser_cloud_fuse_cuda.h"  // LaserCloudFuseDeviceContext
-#endif
+#include "pipelines/pointcloud_final_source.h"   // FinalCloudSource（终版点云来源，三级回退）
 
 namespace Scanner::pipeline {
 
@@ -40,19 +38,17 @@ struct GlobalOptimOutput {
     std::vector<uint32_t> zgOrigTrisOcv;    // OpenCV 世界系三角索引（3*nt，绕序已对齐）
 
 #ifdef JMW_BUILD_CUDA
-    // 激光重放累积器设备上下文（模数：laserReplayed 时有效）——外部渲染器指针：
-    // 调用方注意 GlobalOptimObject 析构（下一次 run 重建前）内有效。
-    calib::LaserCloudFuseDeviceContext laserCtx{};
-    // 终版激光融合云 host 拷贝（n×3 交错 float；260920 完善流程：入仓/显示——
+    // 终版激光点云 host 拷贝（n×3 交错 float；260920 完善流程：入仓/显示——
     // 值拷贝长生命周期，消费方无悬垂顾虑）
     std::vector<float> laserXyzFinal;
-    // 261206 终版激光融合云的视线法线（3n 交错 float，与 laserXyzFinal 逐点对齐；空＝重放
-    // 适配器不提供）。定义与扫描中头灯着色一致：法线＝「点位置 − 采集它的那一帧的相机
-    // 光心」方向，光心取修正后位姿的 t（人工「带上法线」——关闭会话后的终版显示带着色）
+    // 终版点云的法线（3n 交错 float，与 laserXyzFinal 逐点对齐）——框架算的视线法线：每个点指向
+    // 最近的采集光心（光心＝重放各帧实际使用的位姿 t；261220 真机验证：后处理定向背向 0.33%；
+    // 人工「带上法线」——关闭会话后的终版显示带着色）。空＝来源为未替换
     std::vector<float> laserNrmFinal;
-    // 261220 终版点云来源：true＝laserXyzFinal/laserNrmFinal 取自 TSDF 构网顶点；
-    // false＝首点重放（含 finalCloud=tsdf 但回退的情形——看 07 日志 WARN）
-    bool finalCloudFromTsdf = false;
+    // 261226 三期全切：终版点云来源与回退原因（三级回退见 pointcloud_final_source.h）。
+    // None＝未替换——laserXyzFinal/laserNrmFinal 为空，02 保留仓库里的会话层快照
+    FinalCloudSource finalCloudSource = FinalCloudSource::None;
+    std::string finalCloudReason;
     // 261220 终局构网实际采用的 TSDF 格长（mm）：收工定档后可能粗于请求格长；0＝未走 GPU 构网器
     double finalTsdfGridMm = 0.0;
 #endif

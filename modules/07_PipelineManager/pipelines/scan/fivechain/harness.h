@@ -33,7 +33,6 @@
 
 // 沙盒算子（Phase 1 已合入主库——同 namespace calib）
 #include "scanning/preprocess/mask_separation/laser_markingpoint_mask_separation_cuda.h"
-#include "scanning/fusion/laser_cloud_fuse_cuda/laser_cloud_fuse_cuda.h"
 #include "scanning/fusion/laser_cloud_tsdf_cuda/laser_cloud_tsdf_cuda.h"   // 261221 数据 TSDF（二期步骤 2）
 #include "scanning/laser/laser_match_scan_v3_split/laser_match_scan_v3_split.h"
 #include "core/laser/laser_reconstruct/laser_reconstruct_cpu.h"
@@ -215,9 +214,8 @@ public:
     // 算子（适配器自持实例）
     calib::LaserMarkingSeparationCUDA* sepLaserL_ = nullptr;
     calib::LaserMarkingSeparationCUDA* sepLaserR_ = nullptr;
-    calib::LaserCloudFuseCuda* voxelFuseOp_ = nullptr;
-    // 261221 二期步骤 2：数据 TSDF（空＝首点模式）。融合线程在首点算子之后同帧、同位姿、同流喂入；
-    // tsdfPending_ 与 fusePending_ 同步起落（首点 Finish 已同步整条 fS_，本算子 Finish 只读计数＋按需降档）
+    // 261226 三期全切：数据 TSDF——唯一的激光融合算子（空＝标点模式，无激光算子）。融合线程同帧、同位姿
+    // 喂入；tsdfPending_ 与 fusePending_ 同步起落（本算子的 Finish 同步整条 fS_ 流，之后才能回收 E 块）
     calib::LaserCloudTsdfCuda* tsdfOp_ = nullptr;
     bool tsdfPending_ = false;
 
@@ -746,34 +744,6 @@ public:
     std::atomic<long> rdSatFrames_{0};                         // 左图饱和占比≥30% 的帧数
     std::atomic<long> rdConicComp_{0};                         // 竞争落败对累计
 
-    // ========================================================================
-    // 【261205 激光点视线法线（头灯着色原料）】人工定义：激光点的法线＝该点与
-    // 左相机光心的连线（采集视线）。激光点在设备系以左相机光心为原点，经位姿
-    // (R,T) 入世界系后视线＝normalize(q − T)，故只需记下「每个融合点是相机在
-    // 哪个位置扫到的」。融合点下标顺序追加：fuseLoop 每帧融合完成即落账一段
-    // [上次末, 本次末) ← 该帧 T。纯记账——不改融合结果、不进仓库。
-    //   写者：fuse 线程（noteFusedEnqueue/noteFusedFinished）；读者：collector
-    //   线程（FiveChainAdapter::laserNormalsCacheUpdate，锁内整体拷出）。
-    // ========================================================================
-    std::mutex fusedCamMtx_;                                        // 账本互斥（追加 O(1)）
-    std::vector<std::pair<uint64_t, cv::Vec3d>> fusedCamLedger_;   // (段末下标(开区间), 该段采集光心 T)
-    double fusedCamPendingT_[3] = {0.0, 0.0, 0.0};                 // 在飞 Deferred 帧的 T（fuse 线程私有）
-    // ExecuteDeferred 成功后调（fuse 线程）：记下本帧位姿，待其 Finish 落账
-    void noteFusedEnqueue(const double T[3]) {
-        fusedCamPendingT_[0] = T[0];
-        fusedCamPendingT_[1] = T[1];
-        fusedCamPendingT_[2] = T[2];
-    }
-    // Finish 成功后调（fuse 线程）：本帧新增体素区段落账——段末＝当前融合点计数
-    void noteFusedFinished() {
-        if (!voxelFuseOp_) return;
-        const uint64_t end = static_cast<uint64_t>(voxelFuseOp_->GetFusedPointCount());
-        std::lock_guard<std::mutex> lk(fusedCamMtx_);
-        if (!fusedCamLedger_.empty() && fusedCamLedger_.back().first >= end) return;   // 本帧零新增
-        fusedCamLedger_.emplace_back(
-            end, cv::Vec3d(fusedCamPendingT_[0], fusedCamPendingT_[1], fusedCamPendingT_[2]));
-    }
-
     // 配准链方法（沙盒 harness.cpp L1269-1726 逐段对齐）
     void adoptRegistration(calib::MarkerOpticalFlowFuseCPUResult& res,
                            scr::CycleProductsCompat& p);
@@ -798,11 +768,6 @@ public:
     };
     CalibDataCompat calib_;
 
-    // 融合计数
-    std::atomic<uint64_t> fuseFrameCount_{0};
-    std::atomic<uint64_t> fuseInputTotal_{0};
-    std::atomic<uint64_t> fuseOverloadCount_{0};
-    std::atomic<uint64_t> fuseRehashCount_{0};
     std::atomic<bool> fcActive_{false};
 
     // 输出

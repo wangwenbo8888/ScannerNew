@@ -44,7 +44,7 @@
 #include "pipelines/globaloptim/gba_pose_gate.h"
 #include "pipelines/globaloptim/laser_edit_exclusion.h"
 #include "pipelines/globaloptim/laser_pose_consistency.h"
-#include "pipelines/pointcloud_final_source.h"   // 261220 终版点云来源（FirstPoint／Tsdf）
+#include "pipelines/pointcloud_final_source.h"   // 终版点云来源枚举与三级回退判定（261226 三期全切）
 #include "pipelines/scan/FrameObsAccumulator.h"
 #include "scanning/global_optim/global_ba_cpu.h"   // calib::GlobalBAParams（baParamsOf 返回类型）
 #include "zfo/zfo_api.h"                           // 261212 Z6 原版 PointFusion 复刻引擎
@@ -52,21 +52,13 @@
 namespace Scanner::pipeline {
 
 #ifdef JMW_BUILD_CUDA
-// 激光重融合重放窄接口（host xyz + 修正位姿 R/T）。生产适配器：host→GpuMat
-// 上传 + 新 LaserCloudFuseCuda::Execute（每次 run 新实例=重放语义；法线不随
-// 重放重估计——沿 C 线法线语义）。fuse 返回 false=本帧融合失败/异常——调用方
-// 聚合进质量（>0 帧 → Degraded + 1609 一次）。测试注入假实现免 GPU（注入式
-// 适配形态对齐 FuseConsumer::ILaserFuse）。
+// 激光重放窄接口（host xyz + 位姿 R/T；逐帧 fuse）。生产实现：TsdfReplayFuse（数据 TSDF 重放表，
+// 三期全切）；测试注入假实现免 GPU。fuse 返回 false=本帧失败/异常——调用方聚合（>0 帧 → 第 1 级
+// 不可用＋Degraded＋1609 一次）。extract＝重放结束取零交叉表面点（终版法线由框架算，不经此口）
 struct ILaserReplayFuse {
     virtual ~ILaserReplayFuse() = default;
     virtual bool fuse(const std::vector<float>& xyz, const double R[9], const double T[3]) = 0;
-    /// 重放累积器设备上下文（供 output/渲染；默认空）
-    virtual calib::LaserCloudFuseDeviceContext deviceContext() const { return {}; }
-    /// 重放融合云 host 下载（交错 xyz，n×3 float；终版入仓/显示——默认空）
-    virtual std::vector<float> downloadFusedXyz() const { return {}; }
-    /// 261206 重放融合云的视线法线 host 下载（交错 nx,ny,nz，n×3 float，与 downloadFusedXyz
-    /// 逐点对齐；默认空＝不提供——终版显示不带着色）
-    virtual std::vector<float> downloadFusedNormal() const { return {}; }
+    virtual bool extract(std::vector<float>& xyzInterleaved) = 0;   // false＝提取失败或为空
 };
 #endif
 
@@ -133,10 +125,9 @@ public:
         bool zgOrigFusionAutoFitGrid = true;
         long long zgOrigFusionGridBudgetSlots = 45000000LL;
         int zgOrigFusionGridMaxFactor = 8;
-        // ── 261220 终版点云来源（config operators.pointcloud_fusion.finalCloud；设计
-        //    docs/plans/2026-12-20-点云融合切换TSDF-design.md §5）：Tsdf＝取 Z6 那次 TSDF 重放的
-        //    构网顶点＋面加权法线，不成形回退首点并记 WARN；FirstPoint＝现役（缺省零回归）──
-        PointcloudFinalMode pointcloudFinalMode = PointcloudFinalMode::FirstPoint;
+        // ── 261226 三期全切：收工重放表（数据 TSDF）与实时表同参——02 自 config pointcloud_fusion.live* 注入 ──
+        int    tsdfMinHitFrames = 1;             // 独立命中帧数门（同 liveMinHitFrames）
+        size_t tsdfMaxSurfacePoints = 16000000;  // 终版提取缓冲上限（同 live_maxSurfacePoints；再受显存预算约束）
     };
 
     /// GBA 执行函数（测试注入假 09 适配；空=真 GlobalBundleAdjustmentCPU::Execute）

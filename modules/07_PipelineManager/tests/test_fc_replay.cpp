@@ -306,7 +306,7 @@ struct ReplayRig {
         hh->candidates_.clear();
         hh->cycleCount_ = 0;
         hh->trajT_.clear();
-        adapter->fuse().Clear();   // 会话融合云复位（防 N 迭代体素爆内存）
+        adapter->tsdf().Clear();   // 会话数据 TSDF 复位（防 N 迭代体素爆内存）
     }
 };
 
@@ -433,7 +433,7 @@ bool buildRig(const fs::path& sb, ReplayRig& rig, std::string& err) {
     }
     h->sepLaserL_ = &rig.adapter->sepL();
     h->sepLaserR_ = &rig.adapter->sepR();
-    h->voxelFuseOp_ = &rig.adapter->fuse();
+    h->tsdfOp_ = &rig.adapter->tsdf();   // 261226 三期全切：数据 TSDF 是唯一的融合算子
     h->prodProfile_ = false;    // 沙盒口径：统计记账开（dispMedPx 等）
     h->preallocGrayLanes(fcCfg.graySlots, rig.tc.H, rig.tc.W);   // 捕获窗竞态根治
     if (rig.operators.contains("ccl")) {
@@ -937,7 +937,7 @@ ContRun runContinuous(ReplayRig& rig, Scanner::pipeline::FcHarnessCompat* h,
             lastSampleT = ts.back();
             Sample s;
             s.t = ts.back(); s.frames = frames;
-            s.fusedPts = rig.adapter->fuse().GetFusedPointCount();
+            s.fusedPts = rig.adapter->tsdf().GetSlotCountInUse();   // 三期全切：数据 TSDF 活槽数（只进日志）
             s.libSize = h->globalSet_.positions.size();
             size_t freeB = 0, totalB = 0;
             cudaMemGetInfo(&freeB, &totalB);
@@ -1089,7 +1089,11 @@ TEST(FcReplay, Continuous4MinStability) {
 
     // —— 门禁（261026 本机实测 289 FPS/CV 3.7%/显存 10→6GB——阈值含余量）——
     EXPECT_GE(r.nLoops, 2) << "整环数不足（吞吐异常低）";
-    EXPECT_GE(r.meanFps, 150.0) << "整体吞吐低于门限（实测基线 289）";
+    // 261226 人工裁定门限 125（「先最大130fps」→「改成125」）：工程帧率同日定为 125——原因：130 fps 的帧
+    // 间隔时间不是固定值（1000/130≈7.69 ms，不是整数毫秒），125 fps 间隔固定 8 ms。门禁看住工程帧率：
+    // 链路离线吞吐须不低于它（三期全切、数据 TSDF 为唯一融合后本机实测约 137~146fps：每帧约 7.3ms，
+    // 上传／二级链各约 7ms 是瓶颈，融合段仅 0.7~1.1ms；原 150 门限压线不过）
+    EXPECT_GE(r.meanFps, 125.0) << "整体吞吐低于门限（261026 基线 289；261226 人工裁定门限 125＝工程帧率）";
     EXPECT_LE(r.cvPct, 10.0) << "逐秒变异系数超门限（实测基线 3.7%）";
     EXPECT_GE(r.lastMinMean, 0.8 * r.firstMinMean)
         << "末分钟吞吐较首分钟衰减超 20%（实测基线无衰减）";
@@ -4443,8 +4447,8 @@ TEST(FcReplay, LaserViewNormals) {
         poses = ff->poses;
     }
     ASSERT_FALSE(poses.empty()) << "未收到位姿通道";
-    size_t nWithPts = 0, nWithNrm = 0, nUnknown = 0, nBadLen = 0, nBadDir = 0, totalPts = 0;
-    double worstCos = 1.0;
+    size_t nWithPts = 0, nWithNrm = 0, nUnknown = 0, nBadLen = 0, totalPts = 0, nBack = 0, nToward = 0;
+    double worstCos = -1.0;   // 「最背向」的一个：法线与「最近已见光心→点」视线的最大余弦
     for (const auto& p : pushes) {
         if (p.pts.empty()) continue;
         ++nWithPts;
@@ -4460,18 +4464,22 @@ TEST(FcReplay, LaserViewNormals) {
             const float l = std::sqrt(n.dot(n));
             if (l < 0.5f) { ++nUnknown; continue; }
             if (std::fabs(l - 1.f) > 0.01f) ++nBadLen;
-            // 几何：存在已见位姿光心 T 使 normalize(q − T) 与 n 同向
-            double best = -1.0;
+            // 三期全切（261226）：上屏的是算子的梯度法线（−∇w，朝外＝朝向相机侧），不再逐点等于视线
+            //（261205 首点制口径：normalize(q − T) 与 n 同向）。朝外口径：取离该点最近的已见光心 T，
+            // 视线 v＝(q − T)/|q − T|（由相机指向点），朝外的法线应与 v 反向（余弦 ≤ 0）
             const cv::Point3f& q = p.pts[i];
+            double bestD2 = 1e300, cNear = 0.0;
             for (const cv::Vec3d& T : poses) {
                 const double dx = q.x - T(0), dy = q.y - T(1), dz = q.z - T(2);
-                const double dl = std::sqrt(dx * dx + dy * dy + dz * dz);
-                if (dl < 1e-9) continue;
-                const double c = (n(0) * dx + n(1) * dy + n(2) * dz) / (l * dl);
-                if (c > best) best = c;
+                const double d2 = dx * dx + dy * dy + dz * dz;
+                if (d2 < bestD2) {
+                    bestD2 = d2;
+                    cNear = (n(0) * dx + n(1) * dy + n(2) * dz) / (l * std::sqrt(d2));
+                }
             }
-            if (best < worstCos) worstCos = best;
-            if (best < 0.995) ++nBadDir;
+            if (cNear > worstCos) worstCos = cNear;
+            if (cNear > 0.2) ++nBack;      // 背向最近光心（掠射面/边缘以外不应出现
+            if (cNear < -0.5) ++nToward;   // 明确朝向相机
         }
     }
     EXPECT_GT(nWithPts, 0u) << "全程无带点推送（激光链未出点？）";
@@ -4482,7 +4490,11 @@ TEST(FcReplay, LaserViewNormals) {
     if (!shadeOff) EXPECT_EQ(nWithNrm, nWithPts) << "带点推送缺法线";
     EXPECT_EQ(nUnknown, 0u) << "未知法线(0,0,0)数量";
     EXPECT_EQ(nBadLen, 0u) << "非法线长度的法线数量";
-    EXPECT_EQ(nBadDir, 0u) << "法线与「点−光心」方向不符的点数（最差余弦 " << worstCos << "）";
+    // 三期全切（261226）：上屏法线＝数据 TSDF 的梯度法线（−∇w，朝外＝朝相机侧），供头灯着色；
+    // 不再要求逐点等于视线法线（261205 首点制口径）。朝外口径保留：与「最近已见光心→点」的视线
+    // 同向（即背向相机）的点不应超过 2%；明确朝向相机的应占八成以上
+    EXPECT_LE(nBack * 50, totalPts) << "背向最近光心的法线占比超过 2%（最背向余弦 " << worstCos << "）";
+    EXPECT_GE(nToward * 5, totalPts * 4) << "朝向最近光心的法线不足八成";
     // ④终局全量推送：非增量、覆盖全部点、法线齐全
     const auto& last = pushes.back();
     EXPECT_FALSE(last.append) << "终局应为全量推送";
@@ -4690,19 +4702,18 @@ TEST(FcReplay, PauseResumeKeepsChainAlive) {
     const auto fullAfter = lastPush();                 // 定案后的全量推送（融合算子已压缩）
     ASSERT_FALSE(fullAfter.append);
     EXPECT_EQ(countInBall(fullAfter.pts, center), 0u) << "已删的点不再在融合云里";
-    // 融合算子里被移除的＝距任一已删位置 ≤0.5mm 的点（球面外侧容差内的点也算——与仓库
-    // 「已删位置 0.5mm 容差」同口径）
-    size_t expectedRemoved = 0;
+    // 三期全切（融合算子＝数据 TSDF）：定案＝擦除已删位置周围的体素后重新出快照——擦除按体素走
+    //（距已删位置 ≤ max(0.5mm, 格长)），不再逐点精确到 0.5mm。只断范围：球心侧 1mm 内的点必须没了；
+    // 球外 1mm 的点必须还在
+    size_t mustGone = 0, mayGone = 0;
     for (const auto& x : fullBefore.pts) {
-        if (dist2(x, center) > (kBall + 0.6f) * (kBall + 0.6f)) continue;
-        for (const auto& d : ball)
-            if (dist2(x, d) <= 0.5f * 0.5f) {
-                ++expectedRemoved;
-                break;
-            }
+        const float d2 = dist2(x, center);
+        if (d2 <= (kBall - 1.0f) * (kBall - 1.0f)) ++mustGone;
+        if (d2 <= (kBall + 1.0f) * (kBall + 1.0f)) ++mayGone;
     }
-    EXPECT_GE(expectedRemoved, s);
-    EXPECT_EQ(fullAfter.pts.size(), fullBefore.pts.size() - expectedRemoved) << "其余点照推";
+    EXPECT_GE(mustGone, s / 2) << "前提：球内点大多在球心侧 1mm 内";
+    EXPECT_LE(fullAfter.pts.size(), fullBefore.pts.size() - mustGone) << "被删区域已擦除（定案后快照变少）";
+    EXPECT_GE(fullAfter.pts.size(), fullBefore.pts.size() - mayGone) << "擦除只动被删区域附近";
     if (!fullAfter.nrm.empty())
         EXPECT_EQ(fullAfter.nrm.size(), fullAfter.pts.size()) << "法线与点逐点对齐（按幸存序重排）";
     EXPECT_EQ(whp->lastFullCopy().size() / 3, fullAfter.pts.size()) << "仓库全量同步为压缩后的融合云";
@@ -4790,6 +4801,8 @@ struct RtRecoveryResult {
     bool replayed = false;       // 全局优化的激光重放是否执行
     size_t replayPts = 0;        // 重放产出点数
     float replayVoxelMm = 0.0f;  // 重放实际使用的体素（mm）
+    Scanner::pipeline::FinalCloudSource src = Scanner::pipeline::FinalCloudSource::None;   // 终版来源（三期全切）
+    double replayGridMm = 0.0;   // 重放表格长（mm）——终版表面点按它分布
     bool runOk = false;
     std::string runMsg, gbaMsg;
     std::vector<cv::Point3f> live;     // 扫描中实时融合的点云（终局全量推送）
@@ -4891,6 +4904,8 @@ RtRecoveryResult runRecoveryCase(const fs::path& sb, const nlohmann::json& recov
     res.gbaMsg = out.gbaMessage;
     res.replayed = out.laserReplayed;
     res.replayPts = out.laserXyzFinal.size() / 3;
+    res.src = out.finalCloudSource;
+    res.replayGridMm = out.finalTsdfGridMm;
     res.replay.reserve(res.replayPts);
     for (size_t i = 0; i + 2 < out.laserXyzFinal.size(); i += 3)
         res.replay.emplace_back(out.laserXyzFinal[i], out.laserXyzFinal[i + 1],
@@ -5020,13 +5035,33 @@ TEST(FcReplay, ReplayVoxelMatchesLiveChain) {
               << " 点 重放 " << same.replayPts << " 点（比 " << ratioOf(same) << "）｜旧口径 0.25mm：实时 "
               << legacy.live.size() << " 点 重放 " << legacy.replayPts << " 点（比 " << ratioOf(legacy) << "）"
               << std::endl;
-    // 判据同一条：重放点数应与实时融合云相当。同源体素须达标；旧口径（02 自钳 0.25）
-    // 须不达标——否则说明本数据的体素敏感度不足以暴露该分叉，用例对照失效
-    EXPECT_GT(ratioOf(same), 0.6) << "同源体素下重放点数不应明显少于实时融合云";
-    EXPECT_LT(ratioOf(same), 1.5) << "同源体素下重放点数不应明显多于实时融合云（口径又分叉）";
-    EXPECT_GT(ratioOf(legacy), 1.5)
-        << "旧口径 0.25mm 的重放点数应明显多于实时融合云（真机「实时 225 万 → 终版 417 万」的离线对应）——"
-           "若此处达标，说明本数据对体素不敏感，对照失效";
+    // 三期全切（数据 TSDF）：终版＝收工重放里数据 TSDF 的零交叉表面点，格长＝重放表格长（与 Z6 同源），
+    // 不再随 laserVoxelSizeMm 变——首点制下「旧口径 0.25mm 重放点数明显偏多」的分叉不复存在。新判据：
+    //   ① 两次运行终版都来自数据 TSDF 重放；② 实时表格长不影响终版（同一批原料、同一重放格长 →
+    //   两次运行的终版点数一致）；比值与「按格长量化的去重格数」只进日志
+    EXPECT_EQ(same.src, Scanner::pipeline::FinalCloudSource::TsdfReplay) << same.runMsg;
+    EXPECT_EQ(legacy.src, Scanner::pipeline::FinalCloudSource::TsdfReplay) << legacy.runMsg;
+    ASSERT_GT(same.replayGridMm, 0.0);
+    ASSERT_GT(same.replayPts, 0u);
+    EXPECT_EQ(same.replayPts, legacy.replayPts) << "终版不应随实时表格长变化";
+    {   // 观察量（只进日志）：按重放格长量化的去重格数／点数。算子「每条棱只归下标角点所有」，一个角点
+        // 沿 x/y/z 三条棱各可出一点——不是「一格一点」（261226 实测 560623/684454≈0.82）
+        auto key = [](double v) {
+            return static_cast<uint64_t>(static_cast<int64_t>(std::floor(v)) & 0xFFFFF);
+        };
+        const double inv = 1.0 / same.replayGridMm;
+        std::vector<uint64_t> cells;
+        cells.reserve(same.replay.size());
+        for (const auto& q : same.replay)
+            cells.push_back((key(std::floor(q.x * inv)) << 42) | (key(std::floor(q.y * inv)) << 21)
+                            | key(std::floor(q.z * inv)));
+        std::sort(cells.begin(), cells.end());
+        const size_t distinct = static_cast<size_t>(std::unique(cells.begin(), cells.end()) - cells.begin());
+        std::cout << "[ReplayVoxel] 重放 " << same.replayPts << " 点，按格长 " << same.replayGridMm
+                  << "mm 量化去重 " << distinct << " 格（格数/点数=" << static_cast<double>(distinct) / same.replayPts
+                  << "）" << std::endl;
+    }
+    EXPECT_EQ(same.replayPts, legacy.replayPts) << "终版不应随实时表格长变化";
 }
 
 // ============================================================================
@@ -5361,18 +5396,13 @@ TEST(FcReplay, GbaOptimizedMarkersAndLaser) {
     EXPECT_FALSE(rig.obs->degradedLaser()) << "激光缓存降级（预算不足）";
     EXPECT_GT(laserCachedFrames, 0u) << "逐帧激光缓存为空（fuseLoop 填充链断）";
 
-    // ── C 线基线云下载（优化后激光对照）──
+    // ── C 线基线云下载（优化后激光对照）——三期全切：融合算子＝数据 TSDF，取会话层快照 ──
     std::vector<float> cline;
     {
-        const auto ctx = rig.adapter->fuse().GetDeviceContext();
-        ASSERT_NE(ctx.d_fusedXyz, nullptr);
-        ASSERT_GT(ctx.fusedPointCount, 0u);
-        cline.resize(static_cast<size_t>(ctx.fusedPointCount) * 3);
-        ASSERT_EQ(cudaMemcpy(cline.data(), ctx.d_fusedXyz,
-                             cline.size() * sizeof(float), cudaMemcpyDeviceToHost),
-                  cudaSuccess);
+        std::vector<float> cnrm;
+        ASSERT_TRUE(rig.adapter->tsdf().extractAndDownload(cline, &cnrm, cv::cuda::Stream::Null()).success);
     }
-    ASSERT_GE(cline.size() / 3, size_t{10000}) << "C 线融合云不足 1 万点";
+    ASSERT_GE(cline.size() / 3, size_t{10000}) << "C 线快照不足 1 万点";
 
     // ── 全局优化（GBA 批算＋激光重放——app runFinalBA 同款默认参）──
     sp::GlobalOptimObject go;
@@ -6573,17 +6603,15 @@ TEST(FcReplay, NoiseDump) {
     fr.close();
     ex.reset();   // 收尾：末帧 Finish 落地、线程 join
 
-    auto& fuse = rig.adapter->fuse();
-    const size_t m = fuse.GetFusedPointCount();
+    size_t m = 0;
     {
-        auto ctx = fuse.GetDeviceContext();
-        ASSERT_EQ(ctx.fusedPointCount, m);
-        cv::cuda::GpuMat g(static_cast<int>(m), 1, CV_32FC3, const_cast<float*>(ctx.d_fusedXyz));
-        cv::Mat host;
-        g.download(host);
+        // 三期全切：融合算子＝数据 TSDF——转储最后一次快照（零交叉表面点）
+        std::vector<float> snap, snapNrm;
+        ASSERT_TRUE(rig.adapter->tsdf().extractAndDownload(snap, &snapNrm, cv::cuda::Stream::Null()).success);
+        m = snap.size() / 3;
         std::ofstream of((out / "fused_f32.bin").string(), std::ios::binary);
         ASSERT_TRUE(of);
-        of.write(reinterpret_cast<const char*>(host.data),
+        of.write(reinterpret_cast<const char*>(snap.data()),
                  static_cast<std::streamsize>(m) * 3 * sizeof(float));
     }
     {

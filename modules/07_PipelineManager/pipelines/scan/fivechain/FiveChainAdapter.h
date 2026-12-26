@@ -63,16 +63,11 @@ struct FiveChainConfig {
     int fCap = 8, trCap = 8;
     int maxInflight = 0;
     int memCapMB = 512;
-    // 261103 用户定档：格子 0.25→0.5、预留 12M→50M（与 09 算子 2026-10-29
-    // 用户决定对齐——0.5mm 格子唯一格子数 ~1.4M/全扫，50M 覆盖多次会话冗余）
-    long long voxelReserve = 50000000;
+    // 261103 用户定档：格子 0.25→0.5。261226 三期全切：这是数据 TSDF 的初始格长（＝界面点云分辨率）；
+    // 首点表专用的预留/扩容/负载线/饱和门四项随首点路径删除（全仓已无读者）
     double voxelSizeMm = 0.5;
-    double voxelLoadFactor = 0.75;
-    long long voxelGrowSlots = 20000000;   // 261103 用户定档：扩容增量 2M→20M
-    int voxelSatThreshold = 3;             // 261103 用户定档：格内饱和计数门 5→3
-    // 261221 二期步骤 2：扫描中数据点云来源＝TSDF（config pointcloud_fusion.liveCloud）；
-    // 缺省关＝首点代表制（零行为变化、零显存代价）
-    bool   liveCloudTsdf = false;
+    // 261226 三期全切：数据 TSDF 是唯一的激光融合（config pointcloud_fusion.live*；原 liveCloud 开关退役）
+    size_t tsdfMaxSurfacePoints = 16000000;  // 提取缓冲上限（config live_maxSurfacePoints；实际取显存预算允许的最大值）
     size_t tsdfSlots = 1ull << 26;         // 26 B/槽
     int    tsdfMinHitFrames = 1;           // 同 live_mesh_preview.minHitFrames
     double tsdfRegridLoad = 0.60;          // 占用超此比例 → 隔点降档（格长×2）
@@ -139,7 +134,7 @@ public:
     // —— fc_executor/harness 兼容口 ——
     calib::LaserMarkingSeparationCUDA& sepL() { return *sepL_; }
     calib::LaserMarkingSeparationCUDA& sepR() { return *sepR_; }
-    calib::LaserCloudFuseCuda& fuse() { return *fuse_; }
+    calib::LaserCloudTsdfCuda& tsdf() { return *tsdf_; }   // 三期全切：测试夹具的访问口（原 fuse() 的替身）
     cv::cuda::GpuMat& grayL(int slot) { return grayLanesL_[static_cast<size_t>(slot)]; }
     cv::cuda::GpuMat& grayR(int slot) { return grayLanesR_[static_cast<size_t>(slot)]; }
     void ensureGrayLanes(int slots);
@@ -217,7 +212,6 @@ public:
     /// 返回是否完成
     bool sealPendingDeletions();
     /// 整幅融合云下载到宿主（静默态调用）；失败＝false 且 out 清空
-    bool downloadFusedAll(std::vector<float>& out);
     /// 等链内排空（暂停排水判据；pauseRealtime 与删除定案共用）：入链帧全部收割完、收割
     /// 线程回到 collect 等待态、融合线程滞后 Finish 已落地。调用前桥已在暂停（无新帧入链）
     bool waitDrained(int timeoutMs);
@@ -259,10 +253,13 @@ private:
     bool liveMeshShowBackdrop_ = false;
     std::shared_ptr<std::mutex> liveMeshDevLock_;
     std::shared_ptr<std::atomic<bool>> liveMeshDevAlive_;
-    std::unique_ptr<calib::LaserCloudFuseCuda> fuse_;
-    // 261221 二期步骤 2：数据 TSDF（FiveChainConfig.liveCloudTsdf 时于构造期建表——早于 LiveMesh
-    // 会话启动，让预览的显存选档把它算进去）；空＝首点模式（renderPushIfDue 走原路径）
+    // 261226 三期全切：数据 TSDF——唯一的激光融合（构造期建表——早于 LiveMesh 会话启动，让预览的显存选档
+    // 把它算进去；停采时 Destroy 释放显存，同一适配器再启会话时 startRealtime 重建）
     std::unique_ptr<calib::LaserCloudTsdfCuda> tsdf_;
+    /// 按显存预算（重新）建数据 TSDF 表：已在则直接返回；不在则查显存、选尺寸、建表。
+    /// 失败 → false，原因在 tsdfInitError_（构造期与 startRealtime 各调一次）
+    bool ensureTsdfTable_();
+    std::string tsdfInitError_;
     int tsdfExtractMinIntervalMs_ = 200;
     std::chrono::steady_clock::time_point lastTsdfExtract_{};
     // 261222：点云层隐藏期（纯三角面预览，261212 提速捷径）的只计数节流刷新——不下载点、不推仓库，
@@ -300,13 +297,11 @@ private:
     mutable std::mutex liveDeletedMtx_;             // liveDeleted_ 读写互斥（UI 线程写/收割线程读）
     std::shared_ptr<const fc::FcDeletedPositions> liveDeleted_;   // 已删位置索引（惰性构建；空＝未建或无删）
     std::vector<cv::Point3f> liveDeletedPositions_;                // 同上——待定案的已删位置（定案时入删除账）
-    size_t liveDeletedBeforeCount_ = 0;                            // 登记待删集时的融合点数（过滤只对下标小于它的旧点）
     float liveDeletedTolMm_ = 0.5f;                                // 待删集容差（定案时带进删除账）
     bool liveDeletedDirty_ = false;                                // 261213 惰性建表脏标志（暂停期连续圈选不建表）
     uint64_t liveDeletedGen_ = 0;                                  // 261213 版本代号（替代指针比较判并发更新）
     std::shared_ptr<const fc::FcDeletedPositions> ensureLiveDeletedIndex(
-        uint64_t* genOut = nullptr, std::vector<cv::Point3f>* positionsOut = nullptr,
-        size_t* beforeCountOut = nullptr);
+        uint64_t* genOut = nullptr, std::vector<cv::Point3f>* positionsOut = nullptr);
     LaserEditLedger sealedEdits_;                                  // 已定案的删除账（带帧水位；02 终局遍取用）
     std::atomic<bool> lastResumeSealed_{false};                    // 最近一次续采是否做了删除定案
     // 261205 启停互斥：startRealtime/stopRealtime 串行化——两条停止路径（M 键停采
@@ -317,23 +312,12 @@ private:
 
     // 渲染节流/推送状态（collector 线程私有——镜像 FuseConsumer 口径）
     std::chrono::steady_clock::time_point lastRenderPush_{};
-    size_t lastPushedLaserPts_ = 0;
-    uint64_t pushSeq_ = 0;
     // 261103 显示链路旋钮 JSON 化（fivechain_operators.json operators.display_push
     // ——改配置重启生效；缺省 500/10 与原代码常量一致）
     int renderMinIntervalMs_ = 500;   // 渲染推送最小间隔（ms）
     int renderFullEvery_ = 10;        // 每 N 次推送做一次全量重传
     std::vector<float> renderKeep_;                          // CloudViewHandle 指针宿主（活到下次推送）
     std::vector<float> renderKeepNrm_;                       // 261205 同上——法线宿主（与 renderKeep_ 逐点对齐）
-    // 261205 激光点视线法线（头灯着色原料——人工定义法线＝点与左相机光心连线）：
-    // 与融合点下标对齐的打包法线缓存（collector 线程私有；bit31=有效，
-    // [29:20]/[19:10]/[9:0]＝x/y/z 的 10bit 量化 0..1023，0=未知）。每点只在首次
-    // 被推送时算一次；全量推送复用（源＝harness 融合线程记账 fusedCamLedger_）。
-    std::vector<uint32_t> laserNrmPack_;
-    bool laserNrmStale_ = false;        // 融合云收缩/下标重排（编辑账本移除）→账本失配，兜底最近位姿
-    double lastPoseT_[3] = {0.0, 0.0, 0.0};   // 最近一帧配准位姿平移（collector 写；法线兜底用）
-    /// 把 [from, from+n) 段的法线补进缓存（xyz＝该段宿主坐标 n×3；total＝当前融合点总数）
-    void laserNormalsCacheUpdate(const std::vector<float>& xyz, size_t from, size_t total);
     cv::cuda::Stream dlStream_{cudaStreamNonBlocking};         // 融合云 D2H 下载流（非阻塞：见 fc_executor.h upS_ 注）
     // 261028 实时标志点云（扫描中边扫边出——conic 有效圆去重累积）
     std::vector<calib::MarkerCloudPoint> markerCloud_;       // hostMarker 指针宿主

@@ -1,14 +1,15 @@
 #pragma once
 // ============================================================================
-// pointcloud_final_source.h — 终版点云来源（纯逻辑；261220）
-// 设计：docs/plans/2026-12-20-点云融合切换TSDF-design.md §5
+// pointcloud_final_source.h — 终版点云来源与三级回退判定（纯逻辑；261220 立，261226 三期全切修订）
+// 设计：docs/plans/2026-12-26-点云融合切换TSDF-三期全切-design.md §6.2／§6.3
 // ----------------------------------------------------------------------------
-// 底层点云数组（入仓/scan_laser_final.ply/导出/后处理输入）的收工终版来源：
-//   FirstPoint＝现役首点代表重放（代码缺省＝旧配置零回归）；
-//   Tsdf      ＝Z6 那次 TSDF 重放（LiveMeshGpuBuilder）的构网顶点＋视线法线
-//               （指向最近采集光心的单位向量；261220 真机验证后定稿，见 §11-8）。
-// 本头只有「解析／视线法线／选源」三件纯函数：不触 GPU、不读配置、不依赖 CUDA，
-// 接线在 GlobalOptimObject（构网器产出→selectFinalCloud→laserXyzFinal/NrmFinal）。
+// 底层点云数组（入仓／scan_laser_final.ply／导出／后处理输入）的收工终版来源，三级回退（261226 三期全切）：
+//   ① TsdfReplay ＝ 收工重放里数据 TSDF 重放表的零交叉表面点（与成品网格同格长）；
+//   ② Z6Vertices ＝ Z6 收工构网的顶点（一期实现，留作回退）；
+//   ③ None       ＝ 都不成形——02 不替换，保留仓库里的会话层快照（停采全量快照），标降级。
+// 取舍原则：宁要完整的次优，不要残缺的主选（重放有一帧失败就不当终版）。
+// 法线一律由框架算视线法线（computeViewNormals，见下）。
+// 本头只有纯函数：不触 GPU、不读配置、不依赖 CUDA；接线在 GlobalOptimObject。
 //
 // 【为什么是视线法线而不是真表面法线】这份法线有两个消费方：关闭会话后的头灯着色，以及
 // 后处理法线阶段给 PCA 法线定「朝外」符号（mesh_normal_est 逐点 dot(PCA, 参考) < 0 即翻）。
@@ -27,26 +28,6 @@
 
 namespace Scanner::pipeline {
 
-enum class PointcloudFinalMode {
-    FirstPoint = 0,   // 现役首点代表重放
-    Tsdf = 1,         // TSDF 构网顶点＋视线法线（config operators.pointcloud_fusion.finalCloud="tsdf"）
-};
-
-/// 配置串→枚举（大小写不敏感："tsdf"／"firstpoint"，另收 first_point／first-point）。
-/// 认不出→返回 fallback，并把原文写进 *unrecognized（非空时）供调用方告警。
-inline PointcloudFinalMode parsePointcloudFinalMode(const std::string& text,
-                                                    PointcloudFinalMode fallback,
-                                                    std::string* unrecognized = nullptr) {
-    std::string lower;
-    lower.reserve(text.size());
-    for (char c : text)
-        lower.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(c))));
-    if (lower == "tsdf") return PointcloudFinalMode::Tsdf;
-    if (lower == "firstpoint" || lower == "first_point" || lower == "first-point")
-        return PointcloudFinalMode::FirstPoint;
-    if (unrecognized) *unrecognized = text;
-    return fallback;
-}
 
 /// 视线法线：每个点的法线＝指向**最近采集光心**的单位向量（3*n 交错）。
 /// camCenters＝3*K 交错（重放各帧实际使用的位姿 t）。点数×光心数过大时对光心按步长抽稀
@@ -87,58 +68,71 @@ inline std::vector<float> computeViewNormals(const std::vector<float>& xyz,
     return nrm;
 }
 
-/// 选源结果
-struct FinalCloudPick {
-    std::vector<float> xyz;    // 3*n 交错
-    std::vector<float> nrm;    // 3*n 交错，与 xyz 等长（首点源＝传入法线原样，可为空）
-    bool usedTsdf = false;     // true＝取自 TSDF 构网顶点
-    std::string reason;        // wantTsdf 且回退时的原因（成功或未要求时为空）
+
+/// 终版点云来源（GlobalOptimOutput.finalCloudSource；三期全切 §6.3）
+enum class FinalCloudSource : uint8_t {
+    None = 0,         // 未替换：02 保留仓库里的会话层快照（停采时的全量快照），质量 Degraded
+    TsdfReplay = 1,   // 收工重放里数据 TSDF 重放表的零交叉表面点（与成品网格同格长）
+    Z6Vertices = 2,   // Z6 收工构网的顶点（回退第 2 级）
 };
 
-/// 终版点云选源。
-///   wantTsdf=false → 首点结果原样返回（逐位不动＝零回归）。
-///   wantTsdf=true  且 tsdfVerts/tsdfTris 成形（长度是 3 的倍数、顶点 ≥3、三角 ≥1、
-///                  索引不越界）且有采集光心（camCenters＝3*K，K≥1）→ xyz＝顶点、
-///                  nrm＝视线法线（指向最近采集光心）；
-///   否则回退首点并写 reason（调用方记 WARN）。
-inline FinalCloudPick selectFinalCloud(bool wantTsdf,
-                                       std::vector<float> firstXyz,
-                                       std::vector<float> firstNrm,
-                                       const std::vector<float>& tsdfVerts,
-                                       const std::vector<uint32_t>& tsdfTris,
-                                       const std::vector<double>& camCenters) {
-    FinalCloudPick p;
-    if (!wantTsdf) {
-        p.xyz = std::move(firstXyz);
-        p.nrm = std::move(firstNrm);
-        return p;
+inline const char* finalCloudSourceName(FinalCloudSource s) {
+    switch (s) {
+        case FinalCloudSource::TsdfReplay: return "数据 TSDF 重放";
+        case FinalCloudSource::Z6Vertices: return "Z6 构网顶点（回退）";
+        default:                          return "未替换（保留会话层快照）";
     }
-    const size_t nv = tsdfVerts.size() / 3;
-    const size_t nt = tsdfTris.size() / 3;
-    const bool hasCam = camCenters.size() >= 3 && camCenters.size() % 3 == 0;
-    bool ok = tsdfVerts.size() % 3 == 0 && tsdfTris.size() % 3 == 0 && nv >= 3 && nt >= 1;
-    if (ok) {
-        for (uint32_t i : tsdfTris) {
-            if (i >= nv) { ok = false; break; }
-        }
-    }
-    if (!ok) {
-        p.xyz = std::move(firstXyz);
-        p.nrm = std::move(firstNrm);
-        p.reason = "TSDF 构网无产出或不成形（顶点=" + std::to_string(nv) +
-                   " 三角=" + std::to_string(nt) + "）";
-        return p;
-    }
-    if (!hasCam) {
-        p.xyz = std::move(firstXyz);
-        p.nrm = std::move(firstNrm);
-        p.reason = "TSDF 构网成形但无采集光心（无法确定法线朝外一侧）";
-        return p;
-    }
-    p.xyz = tsdfVerts;
-    p.nrm = computeViewNormals(p.xyz, camCenters);
-    p.usedTsdf = true;
-    return p;
 }
+
+inline bool hasCamCenters(const std::vector<double>& camCenters) {
+    return camCenters.size() >= 3 && camCenters.size() % 3 == 0;
+}
+
+/// Z6 构网是否成形：长度是 3 的倍数、顶点 ≥3、三角 ≥1、索引不越界（与一期 selectFinalCloud 同一判据）
+inline bool z6MeshWellFormed(const std::vector<float>& verts, const std::vector<uint32_t>& tris) {
+    const size_t nv = verts.size() / 3;
+    if (verts.size() % 3 != 0 || tris.size() % 3 != 0 || nv < 3 || tris.size() / 3 < 1) return false;
+    for (uint32_t i : tris)
+        if (i >= nv) return false;
+    return true;
+}
+
+/// 三级回退判定结果
+struct FinalCloudChoice {
+    FinalCloudSource source = FinalCloudSource::None;
+    std::vector<float> xyz;    // 3*n；source=None 时为空
+    std::vector<float> nrm;    // 3*n 视线法线，与 xyz 等长
+    std::string reason;        // 回退原因（逐级以「；」追加；source=None 时非空）
+};
+
+/// 三级回退：① 数据 TSDF 重放（tsdfReplayOk＝表建成且无失败帧；点非空、长度成 3 的倍数、有采集光心）
+/// → ② Z6 构网顶点（成形且有采集光心）→ ③ None（调用方保留会话层快照）。
+/// 宁要完整的次优，不要残缺的主选：①有一帧失败即整体让位。
+inline FinalCloudChoice chooseFinalCloud(bool tsdfReplayOk, std::vector<float> tsdfXyz,
+                                         const std::vector<double>& tsdfCamCenters,
+                                         const std::vector<float>& z6Verts,
+                                         const std::vector<uint32_t>& z6Tris,
+                                         const std::vector<double>& z6CamCenters) {
+    FinalCloudChoice c;
+    if (tsdfReplayOk && !tsdfXyz.empty() && tsdfXyz.size() % 3 == 0 && hasCamCenters(tsdfCamCenters)) {
+        c.source = FinalCloudSource::TsdfReplay;
+        c.nrm = computeViewNormals(tsdfXyz, tsdfCamCenters);
+        c.xyz = std::move(tsdfXyz);
+        return c;
+    }
+    if (!tsdfReplayOk)             c.reason = "数据 TSDF 重放表未建成或有失败帧";
+    else if (tsdfXyz.empty())      c.reason = "数据 TSDF 重放无表面点";
+    else if (tsdfXyz.size() % 3)   c.reason = "数据 TSDF 重放点数据不成形";
+    else                           c.reason = "数据 TSDF 重放无采集光心";
+    if (z6MeshWellFormed(z6Verts, z6Tris) && hasCamCenters(z6CamCenters)) {
+        c.source = FinalCloudSource::Z6Vertices;
+        c.xyz = z6Verts;
+        c.nrm = computeViewNormals(c.xyz, z6CamCenters);
+        return c;
+    }
+    c.reason += "；Z6 构网无产出、不成形或无采集光心";
+    return c;
+}
+
 
 } // namespace Scanner::pipeline

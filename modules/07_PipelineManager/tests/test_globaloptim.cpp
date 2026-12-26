@@ -130,14 +130,6 @@ cv::Matx33d toMatx(const Scanner::Pose& p) {
 // ============================================================================
 // 261220 终版点云来源（纯逻辑；设计 docs/plans/2026-12-20-点云融合切换TSDF-design.md §5）
 // ============================================================================
-TEST(PointcloudFinalSourceTest, ParseRecognizesBothModesAndFallsBack) {
-    EXPECT_EQ(parsePointcloudFinalMode("tsdf", PointcloudFinalMode::FirstPoint), PointcloudFinalMode::Tsdf);
-    EXPECT_EQ(parsePointcloudFinalMode("TSDf", PointcloudFinalMode::FirstPoint), PointcloudFinalMode::Tsdf);
-    EXPECT_EQ(parsePointcloudFinalMode("firstpoint", PointcloudFinalMode::Tsdf), PointcloudFinalMode::FirstPoint);
-    std::string bad;
-    EXPECT_EQ(parsePointcloudFinalMode("tsf", PointcloudFinalMode::FirstPoint, &bad), PointcloudFinalMode::FirstPoint);
-    EXPECT_EQ(bad, "tsf");
-}
 
 // 视线法线（261220 真机验证后定稿）：TSDF 点的法线＝指向最近采集光心的单位向量——不依赖表面估计，
 // 天然平滑、永远在朝外一侧。后处理拿这份法线给 PCA 法线定符号：离线用真实 558 万点实测，视线法线
@@ -161,55 +153,6 @@ TEST(PointcloudFinalSourceTest, ViewNormalsPointToNearestCamera) {
     EXPECT_NEAR(n2[3], -1.0f, 1e-6);
     EXPECT_NEAR(n2[4] + n2[5], 0.0f, 1e-6);
     EXPECT_TRUE(computeViewNormals(v, {}).empty());
-}
-
-TEST(PointcloudFinalSourceTest, SelectFirstpointIsPassthrough) {
-    auto pick = selectFinalCloud(false, {1.f, 2.f, 3.f}, {0.f, 0.f, 1.f},
-                                 {9.f, 9.f, 9.f, 8.f, 8.f, 8.f, 7.f, 7.f, 7.f}, {0, 1, 2}, {});
-    EXPECT_FALSE(pick.usedTsdf);
-    EXPECT_EQ(pick.xyz, (std::vector<float>{1.f, 2.f, 3.f}));
-    EXPECT_EQ(pick.nrm, (std::vector<float>{0.f, 0.f, 1.f}));
-    EXPECT_TRUE(pick.reason.empty());
-}
-
-// 选源取 TSDF 时法线＝视线法线（与网格绕向无关）——逐顶点等于 单位(光心 − 点)
-TEST(PointcloudFinalSourceTest, SelectTsdfTakesVerticesWithViewNormals) {
-    const std::vector<float> v = {0, 0, 0,  2, 0, 0,  0, 2, 0};
-    const std::vector<uint32_t> t = {0, 1, 2};
-    auto pick = selectFinalCloud(true, {1.f, 2.f, 3.f}, {0.f, 0.f, 1.f}, v, t, {0, 0, -10});
-    EXPECT_TRUE(pick.usedTsdf);
-    EXPECT_EQ(pick.xyz, v);
-    ASSERT_EQ(pick.nrm.size(), 9u);
-    for (int k = 0; k < 3; ++k) {
-        const cv::Vec3f d(-v[3 * k], -v[3 * k + 1], -v[3 * k + 2] - 10.f);
-        const cv::Vec3f n(pick.nrm[3 * k], pick.nrm[3 * k + 1], pick.nrm[3 * k + 2]);
-        EXPECT_NEAR(cv::norm(n), 1.0f, 1e-5);
-        EXPECT_NEAR(n.dot(d) / cv::norm(d), 1.0f, 1e-5) << "顶点 " << k;
-    }
-    EXPECT_TRUE(pick.reason.empty());
-}
-
-TEST(PointcloudFinalSourceTest, SelectTsdfFallsBackOnEmptyOrBadMesh) {
-    const std::vector<double> cams = {0, 0, 10};
-    // 空网格
-    auto p1 = selectFinalCloud(true, {1.f, 2.f, 3.f}, {0.f, 0.f, 1.f}, {}, {}, cams);
-    EXPECT_FALSE(p1.usedTsdf);
-    EXPECT_EQ(p1.xyz, (std::vector<float>{1.f, 2.f, 3.f}));
-    EXPECT_EQ(p1.nrm, (std::vector<float>{0.f, 0.f, 1.f}));
-    EXPECT_FALSE(p1.reason.empty());
-    // 索引越界
-    auto p2 = selectFinalCloud(true, {1.f, 2.f, 3.f}, {}, {0, 0, 0, 1, 0, 0, 0, 1, 0}, {0, 1, 7}, cams);
-    EXPECT_FALSE(p2.usedTsdf);
-    EXPECT_TRUE(p2.nrm.empty()) << "回退时首点法线原样（这里是空）";
-    // 不足 3 个顶点
-    auto p3 = selectFinalCloud(true, {1.f, 2.f, 3.f}, {}, {0, 0, 0, 1, 0, 0}, {0, 1, 0}, cams);
-    EXPECT_FALSE(p3.usedTsdf);
-    EXPECT_EQ(p3.xyz, (std::vector<float>{1.f, 2.f, 3.f}));
-    // 网格成形但没有采集光心：无法保证法线朝外 → 同样回退
-    auto p4 = selectFinalCloud(true, {1.f, 2.f, 3.f}, {}, {0, 0, 0, 1, 0, 0, 0, 1, 0}, {0, 1, 2}, {});
-    EXPECT_FALSE(p4.usedTsdf);
-    EXPECT_EQ(p4.xyz, (std::vector<float>{1.f, 2.f, 3.f}));
-    EXPECT_NE(p4.reason.find("光心"), std::string::npos) << p4.reason;
 }
 
 // ============================================================================
@@ -328,6 +271,8 @@ struct FakeLaserReplay : ILaserReplayFuse {
     std::shared_ptr<std::vector<Call>> log;          // 多实例共享（工厂每 run 新建）
     uint64_t failOn = 0;
     uint64_t seen = 0;
+    std::vector<float> outXyz;   // extract 交出的「重放点」（useFed=false 时生效）
+    bool useFed = true;          // 缺省：假装重放成功——把喂过的原料点原样交出（注入缝用例据此「终版成形、质量 Normal」）
     explicit FakeLaserReplay(std::shared_ptr<std::vector<Call>> l,
                              uint64_t fail = 0)
         : log(std::move(l)), failOn(fail) {}
@@ -340,6 +285,14 @@ struct FakeLaserReplay : ILaserReplayFuse {
         for (int i = 0; i < 3; ++i) c.T[i] = T[i];
         log->push_back(std::move(c));
         return seen != failOn;
+    }
+    bool extract(std::vector<float>& xyz) override {
+        xyz = outXyz;
+        if (useFed) {
+            xyz.clear();
+            for (const auto& c : *log) xyz.insert(xyz.end(), c.xyz.begin(), c.xyz.end());
+        }
+        return !xyz.empty();
     }
 };
 
@@ -492,7 +445,7 @@ TEST(GlobalOptimObjectTest, LaserNotDegradedReplay) {
     const auto& out = obj.output();
     EXPECT_TRUE(out.laserReplayed);
     ASSERT_EQ(log->size(), 2u);                     // 重放调用次数 = 帧数
-    EXPECT_TRUE(out.laserNrmFinal.empty()) << "假重放不提供法线 → 终版法线为空（不崩、不错位）";
+    EXPECT_EQ(out.laserNrmFinal.size(), out.laserXyzFinal.size()) << "终版法线由框架算（视线法线），与点逐点对齐";
     for (int i = 0; i < 2; ++i) {
         EXPECT_EQ((*log)[i].xyz, laser[i]);         // host 激光逐帧一致
         for (int k = 0; k < 9; ++k)
@@ -1056,176 +1009,119 @@ TEST(GbaPoseGateTest, PairsByIndexWhenFrameIdsRepeat) {
 
 // ============================================================================
 // 261206 激光编辑排除（按来源帧原料点）。真机趟 3：扫描中圈选删掉 28.5 万点，关闭会话后
-// 只拦住 4.5 万——原「终版云按位置 0.5mm 剔除」追不上全局优化的位姿修正（趟 3 仅 0.4%
-// 的激光点位移 <0.5mm）。融合点＝落进该体素格的第一个原料点（09 laser_cloud_fuse_cuda
-// 「代表点」），被删格里的原料点在重放时不参与——无论位姿修正多少都不会把它重新填上。
+// 只拦住 4.5 万——原「终版云按位置 0.5mm 剔除」追不上全局优化的位姿修正。
+// 三期全切（261226）修订 3：账本只留「已删位置（带容差）＋定案时的帧序号」，重放按实时位姿与
+// 优化后位姿各判一次；原「整格排除」由「容差取到体素对角线」替代（见 laserEditTolMm）。
 // ============================================================================
 
-// 14：纯逻辑——与融合算子同一体素量化；同格并入点一并排除；邻格不误伤；恰在格界上的
-//     代表点两侧格都保护（GPU 单精度与本头双精度运算差）；整帧过滤保序
-TEST(LaserEditExclusionTest, ExcludesRawPointsOfDeletedVoxelOnly) {
-    const double R[9] = {1, 0, 0, 0, 1, 0, 0, 0, 1};
-    const double t[3] = {100.0, 50.0, 300.0};
-    // 被删融合点（代表点）＝原料点 (10.20, 5.30, 60.40) 按实时位姿的世界位置
-    const float q0[3] = {10.20f, 5.30f, 60.40f};
-    const cv::Point3f rep(static_cast<float>(t[0] + q0[0]),
-                          static_cast<float>(t[1] + q0[1]),
-                          static_cast<float>(t[2] + q0[2]));
-    LaserEditExclusion ex;
-    EXPECT_FALSE(LaserEditExclusion::build({}, 0.5, ex)) << "空排除集＝不启用";
-    EXPECT_FALSE(LaserEditExclusion::build({rep}, 0.0, ex)) << "体素非正＝不启用";
-    ASSERT_TRUE(LaserEditExclusion::build({rep}, 0.5, ex));
-    ASSERT_FALSE(ex.empty());
-    ASSERT_EQ(ex.cells.size(), 1u) << "代表点不在格界附近：恰一个格";
-    EXPECT_TRUE(ex.excluded(q0[0], q0[1], q0[2], R, t)) << "代表点本身";
-    EXPECT_TRUE(ex.excluded(q0[0] + 0.10f, q0[1] - 0.10f, q0[2] + 0.05f, R, t))
-        << "同格并入点";
-    EXPECT_FALSE(ex.excluded(q0[0] + 0.60f, q0[1], q0[2], R, t)) << "邻格点不误伤";
-    EXPECT_FALSE(ex.excluded(q0[0], q0[1] + 0.60f, q0[2], R, t));
-    // 与融合算子同一量化：格键＝floor(g/voxel)，三轴各 21 位
+// 14：体素格键（位姿一致性门数格用）：floor(g/voxel)，三轴各 21 位
+TEST(LaserEditExclusionTest, CellKeyQuantizesLikeVoxelFloor) {
     EXPECT_EQ(LaserEditExclusion::cellKey(0.0, 0.0, 0.0, 2.0), 0ull);
     EXPECT_EQ(LaserEditExclusion::cellKey(0.49, 0.0, 0.0, 2.0), 0ull);          // 仍在第 0 格
     EXPECT_EQ(LaserEditExclusion::cellKey(0.50, 0.0, 0.0, 2.0), 1ull << 42);
     EXPECT_EQ(LaserEditExclusion::cellKey(-0.01, 0.0, 0.0, 2.0), 0x1FFFFFull << 42);   // 负向 floor
     EXPECT_EQ(LaserEditExclusion::cellKey(0.0, 0.50, 0.0, 2.0), 1ull << 21);
     EXPECT_EQ(LaserEditExclusion::cellKey(0.0, 0.0, 0.50, 2.0), 1ull);
-    // 整帧过滤保序：5 点去 2 留 3
-    const std::vector<float> xyz = {q0[0], q0[1], q0[2],
-                                    q0[0] + 0.10f, q0[1] - 0.10f, q0[2] + 0.05f,
-                                    q0[0] + 0.60f, q0[1], q0[2],
-                                    0.f, 0.f, 0.f,
-                                    5.f, 5.f, 5.f};
-    std::vector<float> kept;
-    EXPECT_EQ(ex.filter(xyz, R, t, kept), 3u);
-    ASSERT_EQ(kept.size(), 9u);
-    EXPECT_FLOAT_EQ(kept[0], q0[0] + 0.60f);
-    EXPECT_FLOAT_EQ(kept[1], q0[1]);
-    EXPECT_FLOAT_EQ(kept[3], 0.f);
-    EXPECT_FLOAT_EQ(kept[6], 5.f);
-    // 恰在格界上的代表点：两侧格都保护
-    LaserEditExclusion onBoundary;
-    ASSERT_TRUE(LaserEditExclusion::build({cv::Point3f(110.5f, 55.3f, 360.4f)}, 0.5, onBoundary));
-    EXPECT_TRUE(onBoundary.excluded(10.49f, 5.3f, 60.4f, R, t));
-    EXPECT_TRUE(onBoundary.excluded(10.51f, 5.3f, 60.4f, R, t));
-    EXPECT_FALSE(onBoundary.excluded(10.49f, 5.3f, 60.9f, R, t)) << "只保护跨界的那一轴";
+}
+
+// 登记容差：原容差与体素对角线的较大者（0.5mm 格 → 0.866；1.0mm 格 → 1.732）
+TEST(LaserEditExclusionTest, TolMmTakesVoxelDiagonal) {
+    EXPECT_NEAR(laserEditTolMm(0.5f, 0.5), 0.866f, 1e-3f);
+    EXPECT_NEAR(laserEditTolMm(0.5f, 1.0), 1.732f, 1e-3f);
+    EXPECT_FLOAT_EQ(laserEditTolMm(2.0f, 0.5), 2.0f) << "原容差更大时保持原容差";
+    EXPECT_FLOAT_EQ(laserEditTolMm(0.5f, 0.0), 0.5f) << "体素非正＝原容差";
 }
 
 // ============================================================================
-// 261206 激光删除账（带定案水位；LaserEditLedger）。人工报「删除了那一部分的点后，继续
-// 扫描，扫描仪没动，那一部分的点扫描不出来了」：续采（M 启采）时把已删点从融合算子里真正
-// 移除，此前的删除就此定案——关闭会话的重放只对「定案之前的帧」排除这些体素格里的原料
-// 点；定案之后重扫进同一格的点是新的，不排除。水位＝定案时的观测帧数（帧的观测序号
-// < 水位才排除）；kAllFrames＝对所有帧（关闭会话时未定案的删除）
+// 261206 激光删除账（带定案水位；LaserEditLedger）：续采时把已删区域从融合算子里真正移除，
+// 此前的删除就此定案——关闭会话的重放只对「定案之前的帧」排除这些位置附近的原料点；
+// 定案之后重扫到同一位置的点是新的，不排除。水位＝定案时的观测帧数（帧的观测序号 < 水位
+// 才排除）；kAllFrames＝对所有帧（关闭会话时未定案的删除）
 // ============================================================================
 
-// 24a：只对观测序号 < 水位的帧排除；邻格不受影响；同格多次定案取最大水位；
-//     merge 取逐格最大；空账不排除
+// 24a：只对观测序号 < 水位的帧排除；容差内排除、容差外不误伤；同一位置再次定案各组独立；
+//     kAllFrames＝对所有帧；空集／容差非正＝不登记
 TEST(LaserEditLedgerTest, WatermarkScopesExclusionToEarlierFrames) {
     const double R[9] = {1, 0, 0, 0, 1, 0, 0, 0, 1};
     const double t[3] = {100.0, 50.0, 300.0};
-    // 被删融合点（代表点）＝原料点 (10.20, 5.30, 60.40) 按实时位姿的世界位置（同用例 14）
-    const cv::Point3f rep(110.20f, 55.30f, 360.40f);
+    const cv::Point3f rep(110.20f, 55.30f, 360.40f);   // 被删显示点（世界位置）
 
     LaserEditLedger empty;
     EXPECT_TRUE(empty.empty());
     EXPECT_FALSE(empty.excluded(10.20f, 5.30f, 60.40f, R, t, 0));
 
     LaserEditLedger led;
-    led.voxelSizeMm = 0.5;
-    led.add({rep}, 40);
+    led.add({rep}, 40, 0.5f);
     ASSERT_EQ(led.positionCount(), 1u);
+    EXPECT_EQ(led.groupCount(), 1u);
     EXPECT_TRUE(led.excluded(10.20f, 5.30f, 60.40f, R, t, 39)) << "定案之前的帧：排除";
     EXPECT_FALSE(led.excluded(10.20f, 5.30f, 60.40f, R, t, 40)) << "定案之后的帧（重扫的新点）：不排除";
-    // 容差 0.5mm（与仓库、原「终版云按位置 0.5mm 剔除」同口径）：被删格边界外侧容差内的
-    // 邻格点也排除——否则删除区域边缘会留一圈毛边；容差外不误伤
-    EXPECT_TRUE(led.excluded(9.90f, 5.30f, 60.40f, R, t, 39)) << "邻格内 0.3mm：容差内";
-    EXPECT_FALSE(led.excluded(9.60f, 5.30f, 60.40f, R, t, 39)) << "邻格内 0.6mm：容差外";
-    EXPECT_FALSE(led.excluded(10.80f, 5.30f, 60.40f, R, t, 0)) << "另一侧 0.6mm：容差外";
+    // 容差 0.5mm（与仓库同口径）：被删位置边界外侧容差内的点也排除——否则删除区域边缘会留毛边
+    EXPECT_TRUE(led.excluded(9.90f, 5.30f, 60.40f, R, t, 39)) << "0.3mm：容差内";
+    EXPECT_FALSE(led.excluded(9.60f, 5.30f, 60.40f, R, t, 39)) << "0.6mm：容差外";
 
-    led.add({rep}, 100);                                   // 同一位置再次定案：水位更晚的组生效
+    led.add({rep}, 100, 0.5f);                            // 同一位置再次定案：各组独立判
     EXPECT_EQ(led.positionCount(), 2u);
     EXPECT_TRUE(led.excluded(10.20f, 5.30f, 60.40f, R, t, 99));
     EXPECT_FALSE(led.excluded(10.20f, 5.30f, 60.40f, R, t, 100));
 
-    LaserEditLedger a, b;
-    a.voxelSizeMm = b.voxelSizeMm = 0.5;
-    a.add({rep}, 5);
-    b.add({rep}, 10);
-    b.add({cv::Point3f(200.25f, 55.25f, 360.25f)}, 7);     // 另一处
-    a.merge(b);
-    EXPECT_EQ(a.positionCount(), 3u);
-    EXPECT_TRUE(a.excluded(10.20f, 5.30f, 60.40f, R, t, 9)) << "merge：逐格取最大水位";
-    EXPECT_FALSE(a.excluded(10.20f, 5.30f, 60.40f, R, t, 10));
-    EXPECT_TRUE(a.excluded(100.25f, 5.25f, 60.25f, R, t, 6));
-    EXPECT_FALSE(a.excluded(100.25f, 5.25f, 60.25f, R, t, 7));
-
-    const auto all = LaserEditLedger::fromPositions({rep}, 0.5);
+    LaserEditLedger all;
+    all.add({rep}, LaserEditLedger::kAllFrames, 0.5f);
     ASSERT_FALSE(all.empty());
     EXPECT_TRUE(all.excluded(10.20f, 5.30f, 60.40f, R, t, LaserEditLedger::kAllFrames - 1))
         << "kAllFrames＝对所有帧";
-    EXPECT_FALSE(LaserEditLedger::fromPositions({}, 0.5).excluded(0.f, 0.f, 0.f, R, t, 0))
-        << "空集＝不排除";
-    EXPECT_TRUE(LaserEditLedger::fromPositions({rep}, 0.0).empty()) << "体素非正＝空账";
+    LaserEditLedger none1, none2;
+    none1.add({}, 40, 0.5f);
+    EXPECT_TRUE(none1.empty()) << "空集＝不登记";
+    none2.add({rep}, 40, 0.f);
+    EXPECT_TRUE(none2.empty()) << "容差非正＝不登记";
 }
 
-// 24b：filter——按帧序号过滤一帧原料（交错 xyz），保留点按原序追加
+// 24b：filterDualPose——按帧序号过滤一帧原料（交错 xyz），保留点按原序追加（两种位姿相同即单次判定）
 TEST(LaserEditLedgerTest, FilterKeepsOrderAndHonorsWatermark) {
     const double R[9] = {1, 0, 0, 0, 1, 0, 0, 0, 1};
     const double t[3] = {0, 0, 0};
     LaserEditLedger led;
-    led.voxelSizeMm = 0.5;
-    led.add({cv::Point3f(10.20f, 5.30f, 60.40f)}, 40);
-    const std::vector<float> xyz = {10.20f, 5.30f, 60.40f,     // 被删格
+    led.add({cv::Point3f(10.20f, 5.30f, 60.40f)}, 40, 0.5f);
+    const std::vector<float> xyz = {10.20f, 5.30f, 60.40f,     // 被删位置
                                     20.25f, 20.25f, 20.25f,     // 别处
-                                    10.21f, 5.31f, 60.41f};     // 被删格（同格）
+                                    10.21f, 5.31f, 60.41f};     // 被删位置旁（容差内）
     std::vector<float> kept;
-    EXPECT_EQ(led.filter(xyz, R, t, 39, kept), 1u);
+    EXPECT_EQ(led.filterDualPose(xyz, R, t, R, t, 39, kept), 1u);
     ASSERT_EQ(kept.size(), 3u);
     EXPECT_FLOAT_EQ(kept[0], 20.25f);
     kept.clear();
-    EXPECT_EQ(led.filter(xyz, R, t, 40, kept), 3u) << "定案之后的帧：全保留";
+    EXPECT_EQ(led.filterDualPose(xyz, R, t, R, t, 40, kept), 3u) << "定案之后的帧：全保留";
     EXPECT_EQ(kept.size(), 9u);
 }
 
-// 24c：261211 被删格子整格排除。显示点只是落进该格的第一个原料点，同格其余原料点（并入点）
-//     离它最远可达 0.87mm（格对角线），容差 0.5mm 盖不住——漏网的并入点在重放时把已删的格
-//     重新填上（人工报「扫描中删了很多点，全局优化后蹦出很多噪点，都在删过的位置、不在工件
-//     上」：261211 18:41 趟终版离面点里 4,729 个由此而来，扫描中已删、关会话后才出现）。
-//     水位不变：定案之后重扫进同一格的仍是新点
-TEST(LaserEditLedgerTest, DeletedVoxelTakesAllItsRawPoints) {
+// 24c（三期全切修订 3）：容差取到体素对角线——同格其余原料点离显示点最远可达格对角线，
+//     必须一并排除（原「整格排除」的职责；261211 真机：漏网的并入点在重放时把已删的格重新填上，
+//     终版离面点里 4,729 个由此而来）；对角线之外不误伤；水位照常生效
+TEST(LaserEditLedgerTest, DiagonalToleranceCoversSameVoxelRawPoints) {
     const double R[9] = {1, 0, 0, 0, 1, 0, 0, 0, 1};
     const double t[3] = {100.0, 50.0, 300.0};
-    // 被删显示点（代表点）贴着格子的一个角：世界 (110.01, 55.01, 360.01)，格 = [110,110.5)×
-    // [55,55.5)×[360,360.5)
+    // 被删显示点贴着格子的一个角：世界 (110.01, 55.01, 360.01)，格 = [110,110.5)³（0.5mm 格）
     const cv::Point3f rep(110.01f, 55.01f, 360.01f);
     LaserEditLedger led;
-    led.voxelSizeMm = 0.5;
-    led.add({rep}, 40);
-    // 同格对角的并入点：世界 (110.49, 55.49, 360.49)，距显示点 0.83mm（容差 0.5mm 之外）
+    led.add({rep}, 40, laserEditTolMm(0.5f, 0.5));      // 容差 0.866mm
+    // 同格对角的原料点：世界 (110.49, 55.49, 360.49)，距显示点 0.83mm——0.5mm 容差之外、对角线之内
     const float qm[3] = {10.49f, 5.49f, 60.49f};
-    EXPECT_TRUE(led.excluded(qm[0], qm[1], qm[2], R, t, 39)) << "同格并入点：整格排除";
+    EXPECT_TRUE(led.excluded(qm[0], qm[1], qm[2], R, t, 39)) << "同格对角点：对角线容差内";
     EXPECT_FALSE(led.excluded(qm[0], qm[1], qm[2], R, t, 40)) << "定案之后的帧：重扫的新点不排除";
-    // 邻格点（x 低一格）离显示点 0.87mm：容差之外、也不在被删格里——不误伤
-    EXPECT_FALSE(led.excluded(9.49f, 5.49f, 60.49f, R, t, 39)) << "邻格点不误伤";
-    // 整帧过滤保序：并入点去掉，邻格点与别处的点按原序保留
+    // 距显示点 1.14mm 的点：对角线之外——不误伤
+    EXPECT_FALSE(led.excluded(8.99f, 5.49f, 60.49f, R, t, 39)) << "对角线之外：不误伤";
+    // 整帧过滤保序
     const std::vector<float> xyz = {qm[0], qm[1], qm[2],
-                                    9.49f, 5.49f, 60.49f,
+                                    8.99f, 5.49f, 60.49f,
                                     20.25f, 20.25f, 20.25f};
     std::vector<float> kept;
-    EXPECT_EQ(led.filter(xyz, R, t, 39, kept), 2u);
+    EXPECT_EQ(led.filterDualPose(xyz, R, t, R, t, 39, kept), 2u);
     ASSERT_EQ(kept.size(), 6u);
-    EXPECT_FLOAT_EQ(kept[0], 9.49f);
+    EXPECT_FLOAT_EQ(kept[0], 8.99f);
     EXPECT_FLOAT_EQ(kept[3], 20.25f);
     kept.clear();
-    EXPECT_EQ(led.filter(xyz, R, t, 40, kept), 3u) << "定案之后的帧：全保留";
-
-    // 显示点恰在格界（格角）上：显卡单精度与这里双精度算格可能各落一侧——两侧格都算被删格
-    LaserEditLedger onCorner;
-    onCorner.voxelSizeMm = 0.5;
-    onCorner.add({cv::Point3f(110.5f, 55.0f, 360.0f)}, 40);
-    EXPECT_TRUE(onCorner.excluded(10.99f, 5.49f, 60.49f, R, t, 39)) << "格界 +x 侧的同格并入点";
-    EXPECT_TRUE(onCorner.excluded(10.49f, 5.49f, 60.49f, R, t, 39)) << "格界 -x 侧的同格并入点";
-    EXPECT_FALSE(onCorner.excluded(10.49f, 5.49f, 61.49f, R, t, 39)) << "离格界远了（z 高两格）：不误伤";
+    EXPECT_EQ(led.filterDualPose(xyz, R, t, R, t, 40, kept), 3u) << "定案之后的帧：全保留";
 }
 
 // 261212 双位姿排除：实时位姿未命中但优化位姿挪进已删区的漏网点须拦截，
@@ -1234,13 +1130,12 @@ TEST(LaserEditLedgerTest, FilterDualPoseBlocksOptShiftedIntoDeletedAndPreservesR
     const double R[9] = {1, 0, 0, 0, 1, 0, 0, 0, 1};
     const double tInit[3] = {100.0, 50.0, 300.0};
     const double tOpt[3]  = {102.0, 50.0, 300.0};  // GBA 修正 +2mm
-    // 被删位置在世界 (112.2, 55.2, 360.2)，1.0mm 格长
+    // 被删位置在世界 (112.2, 55.2, 360.2)，1.0mm 格长 → 容差 1.732mm
     LaserEditLedger led;
-    led.voxelSizeMm = 1.0;
-    led.add({cv::Point3f(112.2f, 55.2f, 360.2f)}, 40);
+    led.add({cv::Point3f(112.2f, 55.2f, 360.2f)}, 40, laserEditTolMm(0.5f, 1.0));
     led.preparePrefilter();
-    // 原料点 q=(10.2, 5.2, 60.2)：实时位姿落在 (110.2, 55.2, 360.2) 不在被删格，
-    // 但优化后位姿挪到 (112.2, 55.2, 360.2) 落进被删区；另放一远点 (30.0, 5.2, 60.2) 应保留
+    // 原料点 q=(10.2, 5.2, 60.2)：实时位姿落在 (110.2, 55.2, 360.2)，离已删位置 2.0mm——不在容差内，
+    // 但优化后位姿挪到 (112.2, 55.2, 360.2) 落进已删区；另放一远点 (30.0, 5.2, 60.2) 应保留
     const std::vector<float> xyz = {10.2f, 5.2f, 60.2f,  30.0f, 5.2f, 60.2f};
     std::vector<float> kept;
     EXPECT_EQ(led.filterDualPose(xyz, R, tInit, R, tOpt, 39, kept), 1u)
@@ -1305,9 +1200,8 @@ TEST(LaserEditLedgerTest, PrefilterSpeedsUpWithoutChangingVerdicts) {
                          static_cast<float>(-300.0 + 600.0 * u01()),
                          static_cast<float>(-300.0 + 600.0 * u01()));
     LaserEditLedger led;
-    led.voxelSizeMm = 0.5;
-    led.add(near, 40);
-    led.add(far, 100);
+    led.add(near, 40, 0.87f);
+    led.add(far, 100, 0.87f);
     LaserEditLedger plain = led;              // 不建预筛
     led.preparePrefilter();
     ASSERT_TRUE(led.prefilter);
@@ -1875,9 +1769,8 @@ TEST(GlobalOptimObjectTest, LaserReplayHonorsSealedLedgerWatermark) {
     ASSERT_FALSE(acc.degradedLaser());
 
     LaserEditLedger ledger;
-    ledger.voxelSizeMm = 0.5;
     ledger.add({cv::Point3f(static_cast<float>(W[0]), static_cast<float>(W[1]),
-                            static_cast<float>(W[2]))}, 2);
+                            static_cast<float>(W[2]))}, 2, 0.5f);
 
     GlobalOptimObject::Config cfg29;                    // 与账本同体素（生产口径：02 两侧同源）
     cfg29.laserVoxelSizeMm = 0.5f;
@@ -1911,107 +1804,6 @@ TEST(GlobalOptimObjectTest, LaserReplayHonorsSealedLedgerWatermark) {
 // 不带着色的快照路径，且重放终版云没有法线。现让重放为每个融合点给出法线，定义与扫描中
 // 一致：法线＝「点位置 − 采集它的那一帧的相机光心」方向（融合点＝体素格内首个原料点，
 // 其光心即该帧位姿的 t，取修正后位姿）。
-// ============================================================================
-
-// 18：真重放适配器（CUDA）——单帧激光：融合点＝该帧原料点按修正后位姿放到世界系，
-//     法线＝normalize(p − t)，单位长
-TEST(GlobalOptimObjectTest, LaserReplayCarriesViewNormals) {
-    const ScanScene scene = makeScanScene(2, 4, 1.5, 0.8);
-    std::vector<std::vector<float>> laser(1);
-    laser[0] = {10.0f, 5.0f, 300.0f, 20.0f, -8.0f, 320.0f, -30.0f, 12.0f, 340.0f,
-                45.5f, 30.25f, 310.0f, -60.0f, -45.0f, 330.0f};
-    FrameObsAccumulator acc(1 << 20);
-    pushObs(acc, scene, laser);
-    ASSERT_FALSE(acc.degradedLaser());
-
-    GlobalOptimObject::Config cfg;
-    cfg.laserVoxelSizeMm = 0.5f;
-    GlobalOptimObject obj(cfg);
-    FakeSceneFeed sf;
-    FakeCloudRepo repo;
-    PipelineDeps deps;
-    deps.sceneFeed = &sf;
-    deps.cloudRepo = &repo;
-    ASSERT_TRUE(obj.configure(deps).success);
-    // 假 GBA：位姿＝初值，光心各挪 (2,0,0)——与初值可区分
-    const cv::Vec3d shift(2.0, 0.0, 0.0);
-    obj.attachTestGba([&shift](const calib::GlobalBAInput& in, const calib::GlobalBAParams&) {
-        calib::GlobalBAResult r;
-        r.success = true;
-        for (const auto& f : in.frames) {
-            calib::FramePose p;
-            p.frameId = f.frameId;
-            for (int a = 0; a < 3; ++a)
-                for (int b = 0; b < 3; ++b) p.R(a, b) = f.R_init(a, b);
-            p.t = f.t_init + shift;
-            r.optimizedPoses.push_back(p);
-        }
-        return r;
-    });
-
-    CancelToken cancel;
-    const auto res = obj.run(acc, nullptr, cancel);
-    ASSERT_TRUE(res.success) << res.message;
-    const auto& out = obj.output();
-    ASSERT_TRUE(out.laserReplayed);
-    ASSERT_EQ(out.laserXyzFinal.size(), 5u * 3) << "5 个原料点互不同格 → 5 个融合点";
-    ASSERT_EQ(out.laserNrmFinal.size(), out.laserXyzFinal.size())
-        << "终版法线与点一一对应（3N 交错）";
-    const cv::Vec3f c = cv::Vec3f(static_cast<float>(scene.tinit[0][0] + shift[0]),
-                                  static_cast<float>(scene.tinit[0][1] + shift[1]),
-                                  static_cast<float>(scene.tinit[0][2] + shift[2]));
-    for (size_t i = 0; i + 2 < out.laserXyzFinal.size(); i += 3) {
-        const cv::Vec3f p(out.laserXyzFinal[i], out.laserXyzFinal[i + 1], out.laserXyzFinal[i + 2]);
-        const cv::Vec3f n(out.laserNrmFinal[i], out.laserNrmFinal[i + 1], out.laserNrmFinal[i + 2]);
-        const cv::Vec3f d = p - c;
-        ASSERT_GT(cv::norm(d), 1.0f);
-        EXPECT_NEAR(cv::norm(n), 1.0f, 1e-4) << "单位法线（点 " << i / 3 << "）";
-        EXPECT_NEAR(n.dot(d) / cv::norm(d), 1.0f, 1e-4)
-            << "法线＝(点位置 − 光心) 方向（点 " << i / 3 << "）";
-    }
-}
-
-// 19：两个融合点落在同一体素格 → 只留首个；法线仍与融合点一一对应（不因去重错位）
-TEST(GlobalOptimObjectTest, LaserReplayNormalsStayAlignedAcrossFrames) {
-    const ScanScene scene = makeScanScene(2, 4, 1.0, 0.5);
-    // 帧 0：(10,5,300)、(20,-8,320)；帧 1（平移初值不同）：(10,5,300) 与帧 0 的点经各自位姿
-    // 落进同一格附近＋一个新点——只保证「法线长度＝点数×3」与单位长
-    std::vector<std::vector<float>> laser = {{10.0f, 5.0f, 300.0f, 20.0f, -8.0f, 320.0f},
-                                             {10.02f, 5.01f, 300.0f, -40.0f, 22.0f, 330.0f}};
-    FrameObsAccumulator acc(1 << 20);
-    pushObs(acc, scene, laser);
-    GlobalOptimObject::Config cfg;
-    cfg.laserVoxelSizeMm = 0.5f;
-    GlobalOptimObject obj(cfg);
-    FakeSceneFeed sf;
-    FakeCloudRepo repo;
-    PipelineDeps deps;
-    deps.sceneFeed = &sf;
-    deps.cloudRepo = &repo;
-    ASSERT_TRUE(obj.configure(deps).success);
-    obj.attachTestGba([](const calib::GlobalBAInput& in, const calib::GlobalBAParams&) {
-        calib::GlobalBAResult r;
-        r.success = true;
-        for (const auto& f : in.frames) {
-            calib::FramePose p;
-            p.frameId = f.frameId;
-            for (int a = 0; a < 3; ++a)
-                for (int b = 0; b < 3; ++b) p.R(a, b) = f.R_init(a, b);
-            p.t = f.t_init;
-            r.optimizedPoses.push_back(p);
-        }
-        return r;
-    });
-    CancelToken cancel;
-    ASSERT_TRUE(obj.run(acc, nullptr, cancel).success);
-    const auto& out = obj.output();
-    ASSERT_TRUE(out.laserReplayed);
-    ASSERT_FALSE(out.laserXyzFinal.empty());
-    ASSERT_EQ(out.laserNrmFinal.size(), out.laserXyzFinal.size());
-    for (size_t i = 0; i + 2 < out.laserNrmFinal.size(); i += 3)
-        EXPECT_NEAR(cv::norm(cv::Vec3f(out.laserNrmFinal[i], out.laserNrmFinal[i + 1],
-                                        out.laserNrmFinal[i + 2])), 1.0f, 1e-4);
-}
 
 // ============================================================================
 // 261220 终版点云来源＝TSDF 构网顶点（设计 docs/plans/2026-12-20-点云融合切换TSDF-design.md §5；
@@ -2054,119 +1846,22 @@ static void attachIdentityGba(GlobalOptimObject& obj) {
     });
 }
 
-// 20：finalCloud=tsdf 且 Z6 GPU 构网成形 → 终版点云＝Z6 顶点（逐位），法线＝面加权单位法线
-TEST(GlobalOptimObjectTest, FinalCloudTsdfUsesZ6Vertices) {
-    if (!gpuFinalMeshAvailable()) GTEST_SKIP() << "本机无可用 GPU 构网器";
-    const ScanScene scene = makeScanScene(2, 4, 0.0, 0.0);
-    FrameObsAccumulator acc(1 << 20);
-    pushObs(acc, scene, makePlaneFrames(0.25));
-    ASSERT_FALSE(acc.degradedLaser());
-
-    GlobalOptimObject::Config cfg;
-    cfg.laserVoxelSizeMm = 0.5f;
-    cfg.pointcloudFinalMode = PointcloudFinalMode::Tsdf;
-    cfg.zgOrigFusionEnabled = true;
-    cfg.zgOrigFusionUseGpu = true;
-    cfg.zgOrigFusionCfg.grid = 0.5;
-    const auto tmpPly = std::filesystem::temp_directory_path() / "test_globaloptim_tsdf_final_mesh.ply";
-    cfg.zgOrigFusionOutPath = tmpPly.string();
-    GlobalOptimObject obj(cfg);
-    FakeSceneFeed sf;
-    FakeCloudRepo repo;
-    PipelineDeps deps;
-    deps.sceneFeed = &sf;
-    deps.cloudRepo = &repo;
-    ASSERT_TRUE(obj.configure(deps).success);
-    attachIdentityGba(obj);
-
-    CancelToken cancel;
-    const auto res = obj.run(acc, nullptr, cancel);
-    ASSERT_TRUE(res.success) << res.message;
-    const auto& out = obj.output();
-    ASSERT_TRUE(out.laserReplayed);
-    ASSERT_TRUE(out.finalCloudFromTsdf) << "finalCloud=tsdf 且构网成形 → 取 TSDF";
-    ASSERT_FALSE(out.zgOrigVertsOcv.empty());
-    EXPECT_EQ(out.laserXyzFinal, out.zgOrigVertsOcv) << "终版点云＝Z6 TSDF 构网顶点（逐位）";
-    ASSERT_EQ(out.laserNrmFinal.size(), out.laserXyzFinal.size());
-    for (size_t i = 0; i + 2 < out.laserNrmFinal.size(); i += 3) {
-        const cv::Vec3f n(out.laserNrmFinal[i], out.laserNrmFinal[i + 1], out.laserNrmFinal[i + 2]);
-        ASSERT_GT(cv::norm(n), 0.99f) << "顶点 " << i / 3 << " 无相邻面（法线为 0）";
-        // B 口径：真表面法线，逐点翻成朝最近采集光心（两帧光心 (0,0,0)／(0.6,0.2,0)）→ 平面 z=300 的法线≈−z
-        EXPECT_NEAR(n[2], -1.0f, 0.05f) << "平面顶点法线≈−z（朝相机；顶点 " << i / 3 << "）";
-        const cv::Vec3f p(out.laserXyzFinal[i], out.laserXyzFinal[i + 1], out.laserXyzFinal[i + 2]);
-        const float d0 = cv::norm(p), d1 = cv::norm(p - cv::Vec3f(0.6f, 0.2f, 0.0f));
-        const cv::Vec3f c = d1 < d0 ? cv::Vec3f(0.6f, 0.2f, 0.0f) : cv::Vec3f(0.0f, 0.0f, 0.0f);
-        EXPECT_GT(n.dot(c - p), 0.0f) << "法线朝最近光心（顶点 " << i / 3 << "）";
-        EXPECT_NEAR(out.laserXyzFinal[i + 2], 300.0f, 0.75f) << "顶点落在平面上（顶点 " << i / 3 << "）";
-    }
-    std::error_code ec;
-    std::filesystem::remove(tmpPly, ec);
-}
-
-// 21：firstpoint 模式下 Z6 开/关都不改变首点终版——开关关对拍。
-//     融合数组是 GPU 原子追加序（跨次运行不保证同序）→ 比点数与排序后的点集；
-//     重放体素取 0.25（点距 0.5）保证一格一点，代表点不受同格竞态影响
-TEST(GlobalOptimObjectTest, FinalCloudFirstpointUnchangedByZ6) {
-    if (!gpuFinalMeshAvailable()) GTEST_SKIP() << "本机无可用 GPU 构网器";
-    const ScanScene scene = makeScanScene(2, 4, 0.0, 0.0);
-    const auto laser = makePlaneFrames(0.5);
-    const auto tmpPly = std::filesystem::temp_directory_path() / "test_globaloptim_z6_on_mesh.ply";
-    auto runWith = [&](bool z6On) {
-        FrameObsAccumulator acc(1 << 20);
-        pushObs(acc, scene, laser);
-        GlobalOptimObject::Config cfg;
-        cfg.laserVoxelSizeMm = 0.25f;
-        cfg.pointcloudFinalMode = PointcloudFinalMode::FirstPoint;
-        cfg.zgOrigFusionEnabled = z6On;
-        cfg.zgOrigFusionUseGpu = z6On;
-        cfg.zgOrigFusionCfg.grid = 0.5;
-        cfg.zgOrigFusionOutPath = tmpPly.string();
-        GlobalOptimObject obj(cfg);
-        FakeSceneFeed sf;
-        FakeCloudRepo repo;
-        PipelineDeps deps;
-        deps.sceneFeed = &sf;
-        deps.cloudRepo = &repo;
-        EXPECT_TRUE(obj.configure(deps).success);
-        attachIdentityGba(obj);
-        CancelToken cancel;
-        EXPECT_TRUE(obj.run(acc, nullptr, cancel).success);
-        return std::make_pair(obj.output().laserXyzFinal, obj.output().finalCloudFromTsdf);
-    };
-    const auto off = runWith(false);
-    const auto on = runWith(true);
-    ASSERT_FALSE(off.first.empty());
-    EXPECT_FALSE(off.second) << "firstpoint 模式不取 TSDF";
-    EXPECT_FALSE(on.second) << "Z6 开也不改 firstpoint 模式的终版";
-    ASSERT_EQ(off.first.size(), on.first.size());
-    auto toSortedPoints = [](const std::vector<float>& v) {
-        std::vector<std::array<float, 3>> pts;
-        pts.reserve(v.size() / 3);
-        for (size_t i = 0; i + 2 < v.size(); i += 3)
-            pts.push_back({v[i], v[i + 1], v[i + 2]});
-        std::sort(pts.begin(), pts.end());
-        return pts;
-    };
-    EXPECT_EQ(toSortedPoints(off.first), toSortedPoints(on.first))
-        << "Z6 开关不改变首点终版（点集逐位相同；不比融合数组的顺序）";
-    std::error_code ec;
-    std::filesystem::remove(tmpPly, ec);
-}
-
-// 22：finalCloud=tsdf 但构不出网格（孤立点）→ 回退首点，法线仍对齐
-TEST(GlobalOptimObjectTest, FinalCloudTsdfFallsBackWhenMeshEmpty) {
+// 22（三期全切改写）：三级回退都不成形——数据 TSDF 提取为空（注入缝模拟）、Z6 对孤立点构不出网格
+//     （261226 实测：5 个孤立点在数据 TSDF 里也会出 3 个零星表面点——「孤立点不成面」不成立，
+//      所以「数据 TSDF 交白卷」这一级只能注入模拟）
+//     → 来源＝未替换：点与法线皆空、质量 Degraded（02 据此保留会话层快照）
+TEST(GlobalOptimObjectTest, FinalCloudKeepsSnapshotWhenNothingForms) {
     if (!gpuFinalMeshAvailable()) GTEST_SKIP() << "本机无可用 GPU 构网器";
     const ScanScene scene = makeScanScene(2, 4, 1.5, 0.8);
     std::vector<std::vector<float>> laser(1);
     laser[0] = {10.0f, 5.0f, 300.0f, 20.0f, -8.0f, 320.0f, -30.0f, 12.0f, 340.0f,
-                45.5f, 30.25f, 310.0f, -60.0f, -45.0f, 330.0f};   // 5 个孤立点：构不成面
+                45.5f, 30.25f, 310.0f, -60.0f, -45.0f, 330.0f};   // 5 个孤立点：不成面
     FrameObsAccumulator acc(1 << 20);
     pushObs(acc, scene, laser);
     ASSERT_FALSE(acc.degradedLaser());
 
     GlobalOptimObject::Config cfg;
     cfg.laserVoxelSizeMm = 0.5f;
-    cfg.pointcloudFinalMode = PointcloudFinalMode::Tsdf;
     cfg.zgOrigFusionEnabled = true;
     cfg.zgOrigFusionUseGpu = true;
     cfg.zgOrigFusionCfg.grid = 0.5;
@@ -2178,70 +1873,40 @@ TEST(GlobalOptimObjectTest, FinalCloudTsdfFallsBackWhenMeshEmpty) {
     PipelineDeps deps;
     deps.sceneFeed = &sf;
     deps.cloudRepo = &repo;
+    EventCollector ev;
+    deps.eventBus = &ev.bus;
     ASSERT_TRUE(obj.configure(deps).success);
     attachIdentityGba(obj);
+    obj.attachTestLaserFuseFactory([] {
+        auto* f = new FakeLaserReplay(std::make_shared<std::vector<FakeLaserReplay::Call>>());
+        f->useFed = false;      // 提取为空
+        return std::unique_ptr<ILaserReplayFuse>(f);
+    });
     CancelToken cancel;
-    ASSERT_TRUE(obj.run(acc, nullptr, cancel).success);
+    const auto res = obj.run(acc, nullptr, cancel);
+    ASSERT_TRUE(res.success) << res.message;
     const auto& out = obj.output();
     ASSERT_TRUE(out.laserReplayed);
     EXPECT_TRUE(out.zgOrigVertsOcv.empty()) << "前提：孤立点构不出网格";
-    EXPECT_FALSE(out.finalCloudFromTsdf) << "空网格 → 回退首点";
-    EXPECT_EQ(out.laserXyzFinal.size(), 5u * 3) << "回退后＝首点重放结果（同 LaserReplayCarriesViewNormals）";
-    EXPECT_EQ(out.laserNrmFinal.size(), out.laserXyzFinal.size()) << "回退法线仍与点对齐";
+    EXPECT_TRUE(ev.hasCode(1609)) << "未替换时复用 1609 上报一次（不新增事件码）";
+    EXPECT_EQ(out.finalCloudSource, FinalCloudSource::None);
+    EXPECT_FALSE(out.finalCloudReason.empty());
+    EXPECT_TRUE(out.laserXyzFinal.empty()) << "未替换：02 保留会话层快照";
+    EXPECT_TRUE(out.laserNrmFinal.empty());
+    EXPECT_EQ(out.quality, Scanner::QualityFlag::Degraded);
 }
 
-// 23：Z6 关、finalCloud=tsdf → 仍构网出点；但不出网格产物（02 不会把它推上屏）
-TEST(GlobalOptimObjectTest, FinalCloudTsdfBuildsMeshWhenZ6Off) {
-    if (!gpuFinalMeshAvailable()) GTEST_SKIP() << "本机无可用 GPU 构网器";
-    const ScanScene scene = makeScanScene(2, 4, 0.0, 0.0);
-    FrameObsAccumulator acc(1 << 20);
-    pushObs(acc, scene, makePlaneFrames(0.25));
-    ASSERT_FALSE(acc.degradedLaser());
-
-    GlobalOptimObject::Config cfg;
-    cfg.laserVoxelSizeMm = 0.5f;
-    cfg.pointcloudFinalMode = PointcloudFinalMode::Tsdf;
-    cfg.zgOrigFusionEnabled = false;      // Z6 关
-    cfg.zgOrigFusionUseGpu = false;
-    cfg.zgOrigFusionCfg.grid = 0.5;
-    cfg.zgOrigFusionOutPath =
-        (std::filesystem::temp_directory_path() / "test_globaloptim_z6off_must_not_exist.ply").string();
-    GlobalOptimObject obj(cfg);
-    FakeSceneFeed sf;
-    FakeCloudRepo repo;
-    PipelineDeps deps;
-    deps.sceneFeed = &sf;
-    deps.cloudRepo = &repo;
-    ASSERT_TRUE(obj.configure(deps).success);
-    attachIdentityGba(obj);
-    CancelToken cancel;
-    ASSERT_TRUE(obj.run(acc, nullptr, cancel).success);
-    const auto& out = obj.output();
-    EXPECT_TRUE(out.finalCloudFromTsdf) << "Z6 关也构网出点";
-    EXPECT_FALSE(out.laserXyzFinal.empty());
-    ASSERT_EQ(out.laserNrmFinal.size(), out.laserXyzFinal.size());
-    for (size_t i = 0; i + 2 < out.laserNrmFinal.size(); i += 3) {
-        const cv::Vec3f n(out.laserNrmFinal[i], out.laserNrmFinal[i + 1], out.laserNrmFinal[i + 2]);
-        const cv::Vec3f p(out.laserXyzFinal[i], out.laserXyzFinal[i + 1], out.laserXyzFinal[i + 2]);
-        EXPECT_GT(n.dot(-p), 0.0f) << "法线朝相机侧（光心在原点附近；顶点 " << i / 3 << "）";
-    }
-    EXPECT_TRUE(out.zgOrigVertsOcv.empty()) << "Z6 关：不出网格产物（02 不会把它推上屏）";
-    EXPECT_FALSE(out.zgOrigMeshGenerated);
-    EXPECT_FALSE(std::filesystem::exists(cfg.zgOrigFusionOutPath)) << "Z6 关：不落盘网格 PLY";
-}
-
-// 24：收工定档——预算装不下请求格长时，构网器拿到更粗格长，终版点云仍取 TSDF（完整）
+// 24：收工定档——预算装不下请求格长时，重放表（与 Z6）拿到更粗格长，终版点云仍由数据 TSDF 重放出
 //     平面 x,y∈[-6,6] 间距 0.25：0.5 mm 槽数 >1000（约 1,400），1.0 mm 槽数约 392
 TEST(GlobalOptimObjectTest, FinalTsdfGridAutoFitCoarsensWhenOverBudget) {
     if (!gpuFinalMeshAvailable()) GTEST_SKIP() << "本机无可用 GPU 构网器";
-    struct RunOut { double gridMm; size_t points; bool fromTsdf; };
+    struct RunOut { double gridMm; size_t points; FinalCloudSource src; };
     auto runWith = [&](bool autoFit, long long budget) {
         const ScanScene scene = makeScanScene(2, 4, 0.0, 0.0);
         FrameObsAccumulator acc(1 << 20);
         pushObs(acc, scene, makePlaneFrames(0.25));
         GlobalOptimObject::Config cfg;
         cfg.laserVoxelSizeMm = 0.5f;
-        cfg.pointcloudFinalMode = PointcloudFinalMode::Tsdf;
         cfg.zgOrigFusionEnabled = true;
         cfg.zgOrigFusionUseGpu = true;
         cfg.zgOrigFusionCfg.grid = 0.5;
@@ -2262,21 +1927,133 @@ TEST(GlobalOptimObjectTest, FinalTsdfGridAutoFitCoarsensWhenOverBudget) {
         RunOut out;
         out.gridMm = obj.output().finalTsdfGridMm;
         out.points = obj.output().laserXyzFinal.size() / 3;
-        out.fromTsdf = obj.output().finalCloudFromTsdf;
+        out.src = obj.output().finalCloudSource;
+        std::error_code ec;
+        std::filesystem::remove(cfg.zgOrigFusionOutPath, ec);
         return out;
     };
     const RunOut ref = runWith(false, 45000000LL);     // 定档关：按请求格长 0.5 建
     EXPECT_DOUBLE_EQ(ref.gridMm, 0.5);
-    EXPECT_TRUE(ref.fromTsdf);
+    EXPECT_EQ(ref.src, FinalCloudSource::TsdfReplay) << "终版由数据 TSDF 重放出";
 
     const RunOut fit = runWith(true, 45000000LL);      // 定档开但预算充裕：保持 0.5
     EXPECT_DOUBLE_EQ(fit.gridMm, 0.5);
     EXPECT_EQ(fit.points, ref.points);
+    EXPECT_EQ(fit.src, FinalCloudSource::TsdfReplay);
 
     const RunOut coarse = runWith(true, 1000);         // 预算 1000：0.5 装不下 → 1.0
     EXPECT_DOUBLE_EQ(coarse.gridMm, 1.0);
-    EXPECT_TRUE(coarse.fromTsdf) << "定档后仍取 TSDF（不是回退首点）";
-    EXPECT_LT(coarse.points, ref.points) << "格长更粗 → 顶点更少";
+    EXPECT_EQ(coarse.src, FinalCloudSource::TsdfReplay) << "定档后终版仍由数据 TSDF 重放出，格长随定档变粗";
+    EXPECT_LT(coarse.points, ref.points) << "格长更粗 → 表面点更少";
     EXPECT_GT(coarse.points, 0u);
+}
+
+// 261226 三期全切：终版点云＝收工重放里数据 TSDF 重放表的零交叉表面点（真适配器，CUDA）
+// 18：两帧同一平面（相机系 z=300，间距 0.25）——点落在平面上；法线＝框架算的视线法线；
+//     Z6 关时重放表取请求格长、不出任何网格产物
+TEST(GlobalOptimObjectTest, TsdfReplayExtractsSurfaceWithViewNormals) {
+    if (!gpuFinalMeshAvailable()) GTEST_SKIP() << "本机无可用 GPU";
+    const ScanScene scene = makeScanScene(2, 4, 0.0, 0.0);
+    FrameObsAccumulator acc(1 << 20);
+    pushObs(acc, scene, makePlaneFrames(0.25));
+    ASSERT_FALSE(acc.degradedLaser());
+
+    GlobalOptimObject::Config cfg;
+    cfg.laserVoxelSizeMm = 0.5f;
+    cfg.zgOrigFusionCfg.grid = 0.5;                 // Z6 关：重放表取请求格长
+    GlobalOptimObject obj(cfg);
+    FakeSceneFeed sf;
+    FakeCloudRepo repo;
+    PipelineDeps deps;
+    deps.sceneFeed = &sf;
+    deps.cloudRepo = &repo;
+    ASSERT_TRUE(obj.configure(deps).success);
+    attachIdentityGba(obj);
+
+    CancelToken cancel;
+    const auto res = obj.run(acc, nullptr, cancel);
+    ASSERT_TRUE(res.success) << res.message;
+    const auto& out = obj.output();
+    ASSERT_TRUE(out.laserReplayed);
+    EXPECT_EQ(out.finalCloudSource, FinalCloudSource::TsdfReplay) << out.finalCloudReason;
+    EXPECT_DOUBLE_EQ(out.finalTsdfGridMm, 0.5);
+    ASSERT_GE(out.laserXyzFinal.size() / 3, 100u) << "平面 12×12mm／0.5mm 格：表面点应在数百量级";
+    ASSERT_EQ(out.laserNrmFinal.size(), out.laserXyzFinal.size());
+    for (size_t i = 0; i + 2 < out.laserXyzFinal.size(); i += 3) {
+        const cv::Vec3f p(out.laserXyzFinal[i], out.laserXyzFinal[i + 1], out.laserXyzFinal[i + 2]);
+        const cv::Vec3f n(out.laserNrmFinal[i], out.laserNrmFinal[i + 1], out.laserNrmFinal[i + 2]);
+        EXPECT_NEAR(p[2], 300.0f, 0.3f) << "表面点落在平面上（半格内；点 " << i / 3 << "）";
+        EXPECT_NEAR(cv::norm(n), 1.0f, 1e-4f) << "单位法线（点 " << i / 3 << "）";
+        EXPECT_GT(n.dot(-p), 0.9f * cv::norm(p)) << "朝相机侧（点 " << i / 3 << "）";
+    }
+    EXPECT_TRUE(out.zgOrigVertsOcv.empty()) << "Z6 关：不出网格产物";
+    EXPECT_FALSE(out.zgOrigMeshGenerated);
+}
+
+// 30：三级回退链（经逐帧注入缝）——① 假重放交出点 → 数据 TSDF 重放；② 交不出点、Z6 构网成形 →
+//     Z6 顶点（逐位）；③ 交不出点、Z6 关 → 未替换（点与法线皆空）
+TEST(GlobalOptimObjectTest, FinalCloudChainTsdfReplayThenZ6ThenSnapshot) {
+    if (!gpuFinalMeshAvailable()) GTEST_SKIP() << "本机无可用 GPU 构网器（第②级需要）";
+    const ScanScene scene = makeScanScene(2, 4, 0.0, 0.0);
+    const auto laser = makePlaneFrames(0.25);
+    struct RunOut { FinalCloudSource src; std::vector<float> xyz, nrm, z6; };
+    auto runWith = [&](bool z6On, std::vector<float> fakeOut) {
+        FrameObsAccumulator acc(1 << 20);
+        pushObs(acc, scene, laser);
+        GlobalOptimObject::Config cfg;
+        cfg.laserVoxelSizeMm = 0.5f;
+        cfg.zgOrigFusionEnabled = z6On;
+        cfg.zgOrigFusionUseGpu = z6On;
+        cfg.zgOrigFusionCfg.grid = 0.5;
+        cfg.zgOrigFusionOutPath =
+            (std::filesystem::temp_directory_path() / "test_globaloptim_chain_mesh.ply").string();
+        GlobalOptimObject obj(cfg);
+        FakeSceneFeed sf;
+        FakeCloudRepo repo;
+        PipelineDeps deps;
+        deps.sceneFeed = &sf;
+        deps.cloudRepo = &repo;
+        EXPECT_TRUE(obj.configure(deps).success);
+        attachIdentityGba(obj);
+        obj.attachTestLaserFuseFactory([fakeOut] {
+            auto* f = new FakeLaserReplay(std::make_shared<std::vector<FakeLaserReplay::Call>>());
+            f->outXyz = fakeOut;
+            f->useFed = false;   // 本用例要自己控制「交不交得出点」
+            return std::unique_ptr<ILaserReplayFuse>(f);
+        });
+        CancelToken cancel;
+        EXPECT_TRUE(obj.run(acc, nullptr, cancel).success);
+        RunOut o;
+        o.src = obj.output().finalCloudSource;
+        o.xyz = obj.output().laserXyzFinal;
+        o.nrm = obj.output().laserNrmFinal;
+        o.z6 = obj.output().zgOrigVertsOcv;
+        std::error_code ec;
+        std::filesystem::remove(cfg.zgOrigFusionOutPath, ec);
+        return o;
+    };
+    // ① 假重放交出 3 个点 → 主选成形即取主选，法线＝视线法线（光心 (0,0,0)／(0.6,0.2,0)）
+    const std::vector<float> three = {0, 0, 300, 10, 0, 300, 0, 10, 300};
+    const RunOut a = runWith(false, three);
+    EXPECT_EQ(a.src, FinalCloudSource::TsdfReplay);
+    EXPECT_EQ(a.xyz, three);
+    ASSERT_EQ(a.nrm.size(), three.size());
+    for (size_t i = 0; i + 2 < a.nrm.size(); i += 3) {
+        const cv::Vec3f n(a.nrm[i], a.nrm[i + 1], a.nrm[i + 2]);
+        const cv::Vec3f p(a.xyz[i], a.xyz[i + 1], a.xyz[i + 2]);
+        EXPECT_NEAR(cv::norm(n), 1.0f, 1e-5f);
+        EXPECT_GT(n.dot(-p), 0.99f * cv::norm(p)) << "朝最近光心（点 " << i / 3 << "）";
+    }
+    // ② 交不出点、Z6 构网成形 → Z6 顶点（逐位），法线与点对齐
+    const RunOut b = runWith(true, {});
+    EXPECT_EQ(b.src, FinalCloudSource::Z6Vertices);
+    ASSERT_FALSE(b.z6.empty()) << "前提：平面构得出网格";
+    EXPECT_EQ(b.xyz, b.z6) << "回退取 Z6 构网顶点（逐位）";
+    EXPECT_EQ(b.nrm.size(), b.xyz.size());
+    // ③ 交不出点、Z6 关 → 未替换
+    const RunOut c = runWith(false, {});
+    EXPECT_EQ(c.src, FinalCloudSource::None);
+    EXPECT_TRUE(c.xyz.empty());
+    EXPECT_TRUE(c.nrm.empty());
 }
 #endif

@@ -3354,19 +3354,15 @@ void FiveChainExecutor::fuseLoop() {
                 // 距其入队已过一整帧），再本帧 Deferred（零阻塞发射）。
                 if (fusePending_) {
                     const long long tfp0 = steadyNs();   // 261205 停机计时诊断
-                    auto prev = h_.voxelFuseOp_->Finish();
+                    const auto prev = tsdfFinishIfPending_();   // 数据 TSDF 的帧落地：Finish 同步整条 fS_
                     pubFzFinUs_.store((steadyNs() - tfp0) / 1000, std::memory_order_relaxed);
                     setFusePending_(false);
-                    tsdfFinishIfPending_();   // 261221 数据 TSDF：同点落地（流已被上面同步）
                     if (steadyNs() - tfp0 > 200000000LL)
                         JMW_LOG_WARN("07-FiveChain",
                             "[FC-STOP] 循环内 Finish（帧 {} 的滞后读）耗时 {:.0f} ms "
-                            "success={} rehash={} rehashMs={:.1f}",
+                            "success={} regrid={} slots={}",
                             j->idx, static_cast<double>(steadyNs() - tfp0) / 1000000.0,
-                            prev.success ? 1 : 0, prev.rehashHappened ? 1 : 0,
-                            prev.rehashTimeMs);
-                    if (prev.success) accountFuseResult_(prev);
-                    if (prev.success) h_.noteFusedFinished();   // 261205 视线法线记账（只记相机位置）
+                            prev.success ? 1 : 0, prev.regridHappened ? 1 : 0, prev.slotCountInUse);
                     // Finish 已同步整条 fS_ 流 → 在飞 E 槽的 H2D 全部落定，批量回收
                     drainPendingERelease_();
                 }
@@ -3397,27 +3393,20 @@ void FiveChainExecutor::fuseLoop() {
                 pendingERelease_.push_back(eSlot);
                 j->eSlot = -1;   // 已移交，走通用回收路径之外
                 const long long tExe0 = steadyNs();   // 261205 停机计时诊断
-                auto res = h_.voxelFuseOp_->ExecuteDeferred(
-                    view, cv::Matx33d(j->prod.R),
-                    cv::Vec3d(j->prod.T[0], j->prod.T[1], j->prod.T[2]), fS_);
-                pubFzExeUs_.store((steadyNs() - tExe0) / 1000, std::memory_order_relaxed);
-                if (!res.success) {
-                    fS_.waitForCompletion();   // 防御：排干后批量回收
-                    drainPendingERelease_();
-                    std::cout << "[fc:fuse] ExecuteDeferred 失败: " << res.message << std::endl;
-                } else {
-                    // 261221 二期步骤 2：数据 TSDF 同帧、同位姿、同流喂入——在首点算子的图捕获窗口之外
-                    //（其 ExecuteDeferred 已返回），同一 fS_ 上排在首点核之后；view 在下一次 Finish 前有效
-                    if (h_.tsdfOp_) {
-                        auto rt = h_.tsdfOp_->ExecuteDeferred(view, cv::Matx33d(j->prod.R),
-                                                              cv::Vec3d(j->prod.T[0], j->prod.T[1], j->prod.T[2]), fS_);
-                        h_.tsdfPending_ = rt.success;
-                        if (!rt.success)
-                            JMW_LOG_WARN("07-FiveChain", "[FC-TSDF] 数据 TSDF ExecuteDeferred 失败: {}", rt.message);
+                if (h_.tsdfOp_) {   // 空＝标点模式（无激光算子，不会有激光帧走到这里——防御）
+                    auto res = h_.tsdfOp_->ExecuteDeferred(
+                        view, cv::Matx33d(j->prod.R),
+                        cv::Vec3d(j->prod.T[0], j->prod.T[1], j->prod.T[2]), fS_);
+                    pubFzExeUs_.store((steadyNs() - tExe0) / 1000, std::memory_order_relaxed);
+                    if (res.success) {
+                        h_.tsdfPending_ = true;   // 与 fusePending_ 同步起落
+                        setFusePending_(true);
+                        fusePendingSince = std::chrono::steady_clock::now();   // 261205 超时落地计时起点
+                    } else {
+                        fS_.waitForCompletion();   // 防御：排干后批量回收（本帧无人替它同步）
+                        drainPendingERelease_();
+                        std::cout << "[fc:fuse] 数据 TSDF ExecuteDeferred 失败: " << res.message << std::endl;
                     }
-                    setFusePending_(true);
-                    fusePendingSince = std::chrono::steady_clock::now();   // 261205 超时落地计时起点
-                    h_.noteFusedEnqueue(j->prod.T);   // 261205 视线法线记账（只记本帧位姿）
                 }
                 h_.timeEnd("accumulate_global_laser", j->prod, j->record, false);
                 if (metricsOn_ && recs_)
@@ -3502,16 +3491,13 @@ void FiveChainExecutor::fuseLoop() {
         if (fusePending_
             && std::chrono::steady_clock::now() - fusePendingSince >= kFuseFlushWait) {
             const long long tf0 = steadyNs();
-            auto res = h_.voxelFuseOp_->Finish();
+            const auto res = tsdfFinishIfPending_();   // 数据 TSDF 的帧落地（同步 fS_）
             setFusePending_(false);
-            tsdfFinishIfPending_();   // 261221 数据 TSDF：同点落地
             if (steadyNs() - tf0 > 200000000LL)
                 JMW_LOG_WARN("07-FiveChain",
-                    "[FC-FUSEFLUSH] 超时落地 Finish 耗时 {:.0f} ms（success={} input={} voxel={} msg={}）",
+                    "[FC-FUSEFLUSH] 超时落地 Finish 耗时 {:.0f} ms（success={} input={} slots={} msg={}）",
                     static_cast<double>(steadyNs() - tf0) / 1000000.0,
-                    res.success ? 1 : 0, res.inputCount, res.totalVoxelCount, res.message);
-            if (res.success) accountFuseResult_(res);
-            if (res.success) h_.noteFusedFinished();
+                    res.success ? 1 : 0, res.inputCount, res.slotCountInUse, res.message);
             drainPendingERelease_();
         }
     }
@@ -3519,19 +3505,16 @@ void FiveChainExecutor::fuseLoop() {
     // （Σinput==ΣlaserPoints3D 等断言依赖），并强制回收全部在飞 E 槽。
     if (fusePending_) {
         const long long tf0 = steadyNs();   // 261205 停机计时诊断
-        auto last = h_.voxelFuseOp_->Finish();
+        const auto last = tsdfFinishIfPending_();   // 数据 TSDF 的帧落地（同步 fS_）
         setFusePending_(false);
-        tsdfFinishIfPending_();   // 261221 数据 TSDF：同点落地
         const long long tfMs = (steadyNs() - tf0) / 1000000;
         if (tfMs > 200)
             JMW_LOG_WARN("07-FiveChain",
-                "[FC-STOP] 尾帧 Finish 耗时 {} ms（success={} input={} voxel={} new={} "
-                "rehash={} rehashMs={:.1f} opTotalMs={:.1f} msg={}",
+                "[FC-STOP] 尾帧 Finish 耗时 {} ms（success={} input={} slots={} new={} regrid={} "
+                "opMs={:.1f} msg={}）",
                 static_cast<long>(tfMs), last.success ? 1 : 0, last.inputCount,
-                last.totalVoxelCount, last.newVoxelCount, last.rehashHappened ? 1 : 0,
-                last.rehashTimeMs, last.totalTimeMs, last.message);
-        if (last.success) accountFuseResult_(last);
-        if (last.success) h_.noteFusedFinished();   // 261205 视线法线记账（尾帧 Flush 同口径）
+                last.slotCountInUse, last.newSlotCount, last.regridHappened ? 1 : 0,
+                last.totalTimeMs, last.message);
     }
     drainPendingERelease_();
     chF_.close();
@@ -3566,13 +3549,11 @@ bool FiveChainExecutor::fusePointsNow_(const float* xyz, int n, const cv::Matx33
                                        const cv::Vec3d& T) {
     if (xyz == nullptr || n <= 0) return false;
     if (fusePending_) {   // 与常规路径同口径：先落地上一在飞帧，再入队本帧（中转区 d_pts_ 复用）
-        auto prev = h_.voxelFuseOp_->Finish();
+        tsdfFinishIfPending_();
         setFusePending_(false);
-        tsdfFinishIfPending_();   // 261221 数据 TSDF：同点落地
-        if (prev.success) accountFuseResult_(prev);
-        if (prev.success) h_.noteFusedFinished();
         drainPendingERelease_();
     }
+    if (!h_.tsdfOp_) return false;   // 标点模式（无激光算子）：无表可喂
     cv::cuda::GpuMat view = d_pts_(cv::Rect(0, 0, n, 1));
     // 缓存是普通宿主内存：调用返回即已拷走（源缓冲此后可释放）；下一帧入队前必先 Finish 本帧
     if (cudaMemcpyAsync(view.ptr(), xyz, sizeof(float) * 3ull * static_cast<unsigned long long>(n),
@@ -3581,20 +3562,13 @@ bool FiveChainExecutor::fusePointsNow_(const float* xyz, int n, const cv::Matx33
         cudaGetLastError();
         return false;
     }
-    auto res = h_.voxelFuseOp_->ExecuteDeferred(view, R, T, fS_);
+    auto res = h_.tsdfOp_->ExecuteDeferred(view, R, T, fS_);
     if (!res.success) {
         fS_.waitForCompletion();
         return false;
     }
-    // 261221 二期步骤 2：补帧同样进数据 TSDF（插值位姿；与 liveMeshSink_ 抄送同口径）
-    if (h_.tsdfOp_) {
-        auto rt = h_.tsdfOp_->ExecuteDeferred(view, R, T, fS_);
-        h_.tsdfPending_ = rt.success;
-        if (!rt.success)
-            JMW_LOG_WARN("07-FiveChain", "[FC-TSDF] 数据 TSDF ExecuteDeferred 失败（补帧）: {}", rt.message);
-    }
+    h_.tsdfPending_ = true;
     setFusePending_(true);
-    h_.noteFusedEnqueue(T.val);   // 261205 视线法线记账（补帧用插值位姿的光心）
     return true;
 }
 
@@ -3650,34 +3624,16 @@ void FiveChainExecutor::fillGapFrames_(CycleProducts& cur, int curIdx) {
         (okFrames < static_cast<long long>(frames.size())) ? "（部分帧融合入队失败，已停）" : "");
 }
 
-// ============================================================================
-// 【P0-b】融合滞后记账 + E 块滞后回收
-// ============================================================================
-void FiveChainExecutor::accountFuseResult_(
-    const calib::LaserCloudFuseCudaResult& res) {
-    h_.fuseInputTotal_ += static_cast<size_t>(res.inputCount);
-    ++h_.fuseFrameCount_;
-    if (res.rehashHappened) {
-        ++h_.fuseRehashCount_;
-        std::cout << "[fc:fuse] rehash → " << res.hashCapacity
-                  << " 槽 耗时 " << res.rehashTimeMs << "ms" << std::endl;
-    }
-    if (static_cast<double>(res.totalVoxelCount) >
-        h_.cfg_.fivechain.voxelLoadFactor
-            * static_cast<double>(res.hashCapacity))
-        ++h_.fuseOverloadCount_;
-}
-
 // ----------------------------------------------------------------------------
-// 261221 二期步骤 2：数据 TSDF 帧落地（四处首点 Finish 之后同点调用）。首点 Finish 已同步整条 fS_
-//（含本算子排在首点核之后的积分核），这里只读 pinned 计数＋按需降档，不再等待。
-// 降档/表满只在 Finish 内判定（融合线程私有），采集线程的提取与之经算子内互斥隔离。
+// 数据 TSDF 帧落地（261226 三期全切：唯一的融合算子）。Finish() 同步 fS_ 流、读计数、按需降档——
+// 调用方随后才能 drainPendingERelease_()。降档/表满只在 Finish 内判定（融合线程私有），
+// 采集线程的提取与之经算子内互斥隔离。无在飞帧 → 返回 success=false 的空结果
 // ----------------------------------------------------------------------------
-void FiveChainExecutor::tsdfFinishIfPending_() {
-    if (!h_.tsdfOp_ || !h_.tsdfPending_) return;
-    const auto rt = h_.tsdfOp_->Finish();
+calib::LaserCloudTsdfCudaResult FiveChainExecutor::tsdfFinishIfPending_() {
+    if (!h_.tsdfOp_ || !h_.tsdfPending_) return {};
+    auto rt = h_.tsdfOp_->Finish();
     h_.tsdfPending_ = false;
-    if (!rt.success) return;
+    if (!rt.success) return rt;
     if (rt.regridHappened)
         JMW_LOG_WARN("07-FiveChain", "[FC-TSDF] 数据 TSDF 降档 → 格长 {}mm（占用 {} 槽）：扫描中点云此后按较粗格长出快照",
                      rt.voxelSizeAfter, rt.slotCountInUse);
@@ -3690,6 +3646,7 @@ void FiveChainExecutor::tsdfFinishIfPending_() {
     } else {
         tsdfFullWarned_ = false;   // 降档/擦除后退出表满 → 再次满时再记一次
     }
+    return rt;
 }
 
 void FiveChainExecutor::drainPendingERelease_() {

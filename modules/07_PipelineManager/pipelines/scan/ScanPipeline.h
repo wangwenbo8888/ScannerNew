@@ -20,7 +20,6 @@
 
 #include "core/common/calib_result_types.h"       // calib::LaserPlaneMapTempTable
 #include "pipelines/IPipelineObject.h"
-#include "pipelines/pointcloud_final_source.h"   // 261220 终版点云来源（config pointcloud_fusion.finalCloud）
 #include "pipelines/PipelineEventSink.h"
 #include "pipelines/globaloptim/gba_frame_health.h"
 #include "pipelines/globaloptim/laser_edit_exclusion.h"
@@ -88,8 +87,9 @@ public:
     bool zgOrigFusionAutoFitGrid() const { return zgOrigFusionAutoFitGrid_; }
     long long zgOrigFusionGridBudgetSlots() const { return zgOrigFusionGridBudgetSlots_; }
     int zgOrigFusionGridMaxFactor() const { return zgOrigFusionGridMaxFactor_; }
-    /// 261220 终版点云来源（config pointcloud_fusion.finalCloud；02 装配 GlobalOptimObject 时取用）
-    PointcloudFinalMode pointcloudFinalMode() const { return pointcloudFinalMode_; }
+    /// 261226 三期全切：收工重放表与实时表同参——02 装配 GlobalOptimObject 时取用
+    int    tsdfMinHitFrames() const { return tsdfMinHitFrames_; }
+    size_t tsdfMaxSurfacePoints() const { return tsdfMaxSurfacePoints_; }
     /// 261206 会话内续采（config session_resume.keepChainAlive，start() 读入）：true＝M 停采
     /// 为链保活暂停、M 启采原链续跑（pause()/resume()）；缺省 false＝原行为（停采即停链）
     bool resumeKeepAlive() const { return resumeKeepAlive_; }
@@ -166,7 +166,8 @@ private:
     bool      zgOrigFusionAutoFitGrid_ = true;            // 261220 收工定档开关（缺省开）
     long long zgOrigFusionGridBudgetSlots_ = 45000000LL;  // 261220 槽数预算（Z6 有效上限 5,704 万的 79%）
     int       zgOrigFusionGridMaxFactor_ = 8;             // 261220 候选格长最大倍数（1..64）
-    PointcloudFinalMode pointcloudFinalMode_ = PointcloudFinalMode::FirstPoint;  // 261220 config pointcloud_fusion.finalCloud（缺省首点＝零回归）
+    int       tsdfMinHitFrames_ = 1;                  // 261226 三期全切：重放表与实时表同参（config liveMinHitFrames／live_maxSurfacePoints）
+    size_t    tsdfMaxSurfacePoints_ = 16000000;
     bool   resumeKeepAlive_ = false;               // 261206 config session_resume.keepChainAlive（缺省关＝停采即停链）
 
     // —— 运行时观测 ——

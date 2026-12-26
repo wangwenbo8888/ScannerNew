@@ -651,10 +651,9 @@ private:
     }
     std::deque<int> pendingERelease_;         // H2D 在飞待回收槽（下一帧 Finish 时批量释放）
     void drainPendingERelease_();             // 前置条件：fS_ 流已排干（Finish/wait 之后调用）
-    void accountFuseResult_(const calib::LaserCloudFuseCudaResult& res);
-    // 261221 二期步骤 2：数据 TSDF 帧落地——与首点 Finish 同点调用（四处 setFusePending_(false) 之后）；
-    // 首点 Finish 已同步整条 fS_，这里只读计数＋按需降档，不再等待
-    void tsdfFinishIfPending_();
+    // 数据 TSDF 的帧落地（三期全切：唯一的融合算子）——同步 fS_、读计数、按需降档；四处 setFusePending_(false) 之前调用。
+    // 无在飞帧 → 返回 success=false 的空结果。降档/表满的告警在此记（融合线程私有）
+    calib::LaserCloudTsdfCudaResult tsdfFinishIfPending_();
     bool tsdfFullWarned_ = false;            // 表满 WARN 只记一次（融合线程私有；退出表满即复位）
 
     // —— 261206 定位断档补帧／激光重放原料（config tracking_recovery；fuse 线程私有）——

@@ -506,7 +506,8 @@ void ScanWorkflow::runFinalBA() {
             goCfg.zgOrigFusionAutoFitGrid = pipeline_->zgOrigFusionAutoFitGrid();   // 261220 收工定档
             goCfg.zgOrigFusionGridBudgetSlots = pipeline_->zgOrigFusionGridBudgetSlots();
             goCfg.zgOrigFusionGridMaxFactor = pipeline_->zgOrigFusionGridMaxFactor();
-            goCfg.pointcloudFinalMode = pipeline_->pointcloudFinalMode();   // 261220 终版点云来源
+            goCfg.tsdfMinHitFrames = pipeline_->tsdfMinHitFrames();          // 261226 三期全切：重放表与实时表同参
+            goCfg.tsdfMaxSurfacePoints = pipeline_->tsdfMaxSurfacePoints();
         }
         sp::GlobalOptimObject go(goCfg);
         // 261206 激光编辑排除（按来源帧）：被删融合点所在体素格里的原料点不参与重放——
@@ -521,13 +522,10 @@ void ScanWorkflow::runFinalBA() {
         // 出来的点一并剔掉（见下方入仓段）
         sp::LaserEditLedger editLedger =
             pipeline_ ? pipeline_->sealedLaserEditLedger() : sp::LaserEditLedger{};
-        // 账本的格键按其建格时的体素（实时链融合算子的实际体素）算——不覆盖成重放体素
-        //（两侧本应同源；不一致时 GlobalOptimObject 告警并按账本体素判格）。
-        // 账本为空而只有未定案的删除时，按重放体素建格（原口径）
         const size_t sealedGroups = editLedger.groupCount();
-        if (editLedger.empty()) editLedger.voxelSizeMm = static_cast<double>(goCfg.laserVoxelSizeMm);
-        if (!laserEditExclusions_.empty())
-            editLedger.add(laserEditExclusions_, sp::LaserEditLedger::kAllFrames);
+        if (!laserEditExclusions_.empty())                  // 未定案：对全部帧生效；容差取重放体素对角线
+            editLedger.add(laserEditExclusions_, sp::LaserEditLedger::kAllFrames,
+                           sp::laserEditTolMm(0.5f, goCfg.laserVoxelSizeMm));
         if (!editLedger.empty()) {
             go.setLaserEditLedger(editLedger);
             JMW_LOG_INFO("02-ScanWorkflow",
@@ -585,6 +583,10 @@ void ScanWorkflow::runFinalBA() {
                 out.gbaMarkers.size());
         }
         // 终版激光融合云入 06 仓库（260920：优化后顶掉优化前 C 线版）
+        // 261226 三期全切：终版点云三级回退都没成形 → 不替换，仓库里保留停采时的会话层快照
+        if (out.laserReplayed && out.finalCloudSource == sp::FinalCloudSource::None)
+            JMW_LOG_WARN("02-ScanWorkflow",
+                "[终局遍] 激光终版未替换——保留会话层快照（停采全量快照）：{}", out.finalCloudReason);
         if (ctx_ && ctx_->pointCloudBuffer() && !out.laserXyzFinal.empty()) {
             // 261018 激光编辑排除原在此按「删除位置 0.5mm」空间剔除终版云；261206 起改由
             // GlobalOptimObject 按来源帧的「删除账」在重放时排除（见上方装配段）——按位置
@@ -810,7 +812,7 @@ void ScanWorkflow::runFinalBA() {
             ctx_->pointCloudBuffer()->pushSessionCloud(finalLaser);
             JMW_LOG_INFO("02-ScanWorkflow",
                 "[终局遍] 激光终版入仓: {} 点（来源={}；替换 C 线中间版）", finalLaser.size() / 3,
-                out.finalCloudFromTsdf ? "TSDF 构网顶点" : "首点重放");
+                sp::finalCloudSourceName(out.finalCloudSource));
             // 261206 视线法线入仓（仓库会话法线通道）：关闭会话后的显示走扫描中同一条着色
             // 路径。这里只管 finalNrm 与 finalLaser 自身对齐；不齐则不设（显示不带着色，
             // 不崩不错位）。261211：入仓时仓库若按「已删位置记忆」滤了点（全局优化把点挪了
