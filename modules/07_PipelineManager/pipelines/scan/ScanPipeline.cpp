@@ -328,8 +328,9 @@ Scanner::Result ScanPipeline::start() {
                             "[ScanPipeline] global_optim.finalSource=\"{}\" 认不出（只认 mc | legacy）——按 mc", fs);
                     }
                 }
-                // 收工定档槽数估算的带内体系数：带截断带的体素数≈窄带估算数×它（推算值 2.5，真机实测后修正）
-                tsdfBandFactor_ = std::max(1.0, gj.value("tsdfBandFactor", 2.5));
+                // 收工定档槽数估算的带内体系数：带截断带的体素数≈窄带估算数×它（缺省 1.5＝261226 真机两趟实测
+                // 「在用槽／带内估算」0.606、0.614 对原推算值 2.5 的修正；下限 1）
+                tsdfBandFactor_ = std::max(1.0, gj.value("tsdfBandFactor", 1.5));
             }
             if (fcOpsLoaded_ && fcOpsJson_.contains("tsdf_shell_mc")
                 && fcOpsJson_.at("tsdf_shell_mc").is_object()) {

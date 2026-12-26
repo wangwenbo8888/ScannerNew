@@ -2140,7 +2140,7 @@ TEST(GlobalOptimObjectTest, FinalCloudChainTsdfReplayThenZ6ThenSnapshot) {
 // 旧行为的用例（22／24／18／30）显式设 finalSourceLegacy=true，守着回退开关那条路径。
 // ============================================================================
 
-// 缺省值＝人工裁定：mc 模式、minHitFrames 2、带内体系数 2.5、落盘 artifacts/tsdf_mc_mesh.ply；
+// 缺省值＝人工裁定：mc 模式、minHitFrames 2、带内体系数 1.5（261226 真机实测定）、落盘 artifacts/tsdf_mc_mesh.ply；
 // 降档兜底阈值 0.9（不是算子缺省 0.6——见 GlobalOptimObject::Config 注）
 TEST(GlobalOptimObjectTest, ConfigDefaultsForShellMc) {
     GlobalOptimObject::Config cfg;
@@ -2152,7 +2152,7 @@ TEST(GlobalOptimObjectTest, ConfigDefaultsForShellMc) {
     EXPECT_FLOAT_EQ(cfg.shellMcMinWeight, 0.25f);
     EXPECT_DOUBLE_EQ(cfg.shellMcRegridLoad, 0.90);
     EXPECT_FLOAT_EQ(cfg.shellMcCornerRayGateDot, -0.5f);
-    EXPECT_DOUBLE_EQ(cfg.tsdfBandFactor, 2.5);
+    EXPECT_DOUBLE_EQ(cfg.tsdfBandFactor, 1.5) << "261226 真机实测：在用槽／带内估算≈0.61，2.5→1.5";
     EXPECT_EQ(cfg.shellMcOutPath, "artifacts/tsdf_mc_mesh.ply");
 }
 

@@ -150,7 +150,9 @@ public:
         // 表负载天然可到 80%——阈值 0.6 会把装得下的扫描白白降档变粗。0.9＝只在表快满时才降档（人工裁定「容量不够靠降档」）
         double shellMcRegridLoad = 0.90;
         float  shellMcCornerRayGateDot = -0.5f;
-        double tsdfBandFactor = 2.5;             // 收工定档槽数估算的带内体系数（推算值；真机按实测修正）
+        // 收工定档：带内体素数≈窄带估算×此系数。缺省 1.5＝261226 真机实测（0.3 mm／0.1 mm 两趟「在用槽／带内估算」
+        // ＝0.606／0.614，原推算值 2.5 偏大 1.64 倍）；人工「可以」后改。改它之前须先有数格修复（否则表更小更易降档）
+        double tsdfBandFactor = 1.5;
         std::string shellMcOutPath = "artifacts/tsdf_mc_mesh.ply";
     };
 

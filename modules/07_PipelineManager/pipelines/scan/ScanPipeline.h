@@ -189,7 +189,7 @@ private:
     float      shellMcMinWeight_ = 0.25f;
     double     shellMcRegridLoad_ = 0.90;            // 07 收工表的降档兜底阈值（不是算子缺省 0.6，见 GlobalOptimObject::Config 注）
     float      shellMcCornerRayGateDot_ = -0.5f;
-    double     tsdfBandFactor_ = 2.5;                // 收工定档：带内体素数≈窄带估算×此系数（推算值，真机按实测修正）
+    double     tsdfBandFactor_ = 1.5;                // 收工定档：带内体素数≈窄带估算×此系数（261226 真机实测定 1.5；原推算 2.5）
     std::string shellMcOutPath_ = "artifacts/tsdf_mc_mesh.ply";
     bool   resumeKeepAlive_ = false;               // 261206 config session_resume.keepChainAlive（缺省关＝停采即停链）
 
