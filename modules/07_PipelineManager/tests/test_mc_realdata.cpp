@@ -512,7 +512,9 @@ ProdOut runProduction(const std::string& ckpt, double grid, bool legacy, double 
 }
 
 /// 造一份「未定案圈选删除」的删除账：把第 frameIndex 帧的全部原料点（按实时位姿变到世界系）当作已删位置
-/// → 该帧整帧落在删除区（真机第 3 趟：97 帧整帧被删空，触发了数格只数到 1 帧的 bug）。返回空账＝该帧不可用
+/// → 该帧整帧落在删除区（真机第 3 趟：97 帧整帧被删空，触发了数格只数到 1 帧的 bug）。返回空账＝该帧不可用。
+/// 注意：别的帧里落在这条激光线附近的点也会被一并排除——高冗余扫描里可达一半原料点
+///（261226 第 4 趟实测 56%）；用例断言的是 mc／legacy 的比值，两边同受影响，不受此干扰
 Scanner::pipeline::LaserEditLedger makeEmptiedFrameLedger(const std::string& ckpt, size_t frameIndex, float tolMm) {
     using Scanner::pipeline::FrameObs;
     using Scanner::pipeline::LaserEditLedger;
