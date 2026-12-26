@@ -29,6 +29,9 @@ struct GlobalOptimOutput {
     size_t frameCount = 0;           // 参与本轮的观测帧数
     Scanner::QualityFlag quality = Scanner::QualityFlag::Normal;
     // 261212 自 zg_chain 沙盒移植：BA 后逐帧体检隔离数 ＋ 原版融合复刻重放构网产出
+    // 261226 收工「TSDF 接 MC」：字段名沿用 zgOrig*，内容按模式——mc 模式（缺省）＝收工 TSDF＋MC 网格
+    //（顶点即终版点云）；legacy 模式＝Z6 收工构网。zgOrigMeshGenerated/Path 只在 zg_orig_fusion.enabled
+    //（mc 模式下含义＝收工落盘 MC 网格）时填；zgOrigVertsOcv/TrisOcv 在 mc 模式下无论落盘与否都填（供显示）
     size_t healthQuarantinedFrames = 0;
     bool zgOrigMeshGenerated = false;
     std::string zgOrigMeshPath;

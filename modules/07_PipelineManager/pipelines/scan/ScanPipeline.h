@@ -90,6 +90,18 @@ public:
     /// 261226 三期全切：收工重放表与实时表同参——02 装配 GlobalOptimObject 时取用
     int    tsdfMinHitFrames() const { return tsdfMinHitFrames_; }
     size_t tsdfMaxSurfacePoints() const { return tsdfMaxSurfacePoints_; }
+    /// 261226 收工「TSDF 接 MC」（config tsdf_shell_mc.*／global_optim.finalSource；02 装配 GlobalOptimObject 时取用；
+    /// 设计 docs/plans/2026-12-26-收工TSDF接MC出点云-design.md §7）
+    bool   finalSourceLegacy() const { return finalSourceLegacy_; }
+    bool   shellMcEnabled() const { return shellMcEnabled_; }
+    float  shellMcTruncFactor() const { return shellMcTruncFactor_; }
+    float  shellMcLateralFactor() const { return shellMcLateralFactor_; }
+    int    shellMcMinHitFrames() const { return shellMcMinHitFrames_; }
+    float  shellMcMinWeight() const { return shellMcMinWeight_; }
+    double shellMcRegridLoad() const { return shellMcRegridLoad_; }
+    float  shellMcCornerRayGateDot() const { return shellMcCornerRayGateDot_; }
+    double tsdfBandFactor() const { return tsdfBandFactor_; }
+    std::string shellMcOutPath() const { return shellMcOutPath_; }
     /// 261206 会话内续采（config session_resume.keepChainAlive，start() 读入）：true＝M 停采
     /// 为链保活暂停、M 启采原链续跑（pause()/resume()）；缺省 false＝原行为（停采即停链）
     bool resumeKeepAlive() const { return resumeKeepAlive_; }
@@ -168,6 +180,17 @@ private:
     int       zgOrigFusionGridMaxFactor_ = 8;             // 261220 候选格长最大倍数（1..64）
     int       tsdfMinHitFrames_ = 1;                  // 261226 三期全切：重放表与实时表同参（config liveMinHitFrames／live_maxSurfacePoints）
     size_t    tsdfMaxSurfacePoints_ = 16000000;
+    // 261226 收工「TSDF 接 MC」（config tsdf_shell_mc.*／global_optim.finalSource；缺省值＝人工裁定）
+    bool       finalSourceLegacy_ = false;           // global_optim.finalSource = mc（缺省）| legacy（回退开关，保留一个版本期）
+    bool       shellMcEnabled_ = true;
+    float      shellMcTruncFactor_ = 2.0f;
+    float      shellMcLateralFactor_ = 1.5f;
+    int        shellMcMinHitFrames_ = 2;
+    float      shellMcMinWeight_ = 0.25f;
+    double     shellMcRegridLoad_ = 0.90;            // 07 收工表的降档兜底阈值（不是算子缺省 0.6，见 GlobalOptimObject::Config 注）
+    float      shellMcCornerRayGateDot_ = -0.5f;
+    double     tsdfBandFactor_ = 2.5;                // 收工定档：带内体素数≈窄带估算×此系数（推算值，真机按实测修正）
+    std::string shellMcOutPath_ = "artifacts/tsdf_mc_mesh.ply";
     bool   resumeKeepAlive_ = false;               // 261206 config session_resume.keepChainAlive（缺省关＝停采即停链）
 
     // —— 运行时观测 ——

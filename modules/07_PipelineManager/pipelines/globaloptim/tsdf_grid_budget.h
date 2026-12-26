@@ -35,6 +35,10 @@ struct TsdfGridBudgetConfig {
     bool autoFit = true;                 // false＝不数格，按请求格长直接建表（回到旧行为）
     long long budgetSlots = 45000000LL;  // 槽数预算（Z6 有效上限 5,704 万的 79%）
     int maxFactor = 8;                   // 候选格长＝请求格长 × {1,2,3,4,5,6,8} 中 ≤ maxFactor 者
+    // 261226 收工「TSDF 接 MC」（设计 §6.2）：槽数估算的带内体系数。countTsdfSlots 数的是「每点 8 个角」
+    // 的窄带口径；带截断带的积分每个点写两侧各约 τ 个格，带内体素数≈窄带的 bandFactor 倍（平面几何推算
+    // 2.5，真机按「在用槽数／估算数」修正）。估算＝窄带数 × bandFactor 与预算比；≤1 时与原行为相同
+    double bandFactor = 1.0;
 };
 
 struct TsdfGridCandidate {
@@ -153,12 +157,16 @@ inline double chooseTsdfGrid(double reqGridMm, const std::vector<TsdfCountFrame>
     if (!(reqGridMm > 0.0) || frames.empty()) return reqGridMm;
     double chosen = reqGridMm;
     const long long budget = std::max<long long>(1LL, cfg.budgetSlots);
+    const double band = std::max(1.0, cfg.bandFactor);
+    // 带内体素数越过预算即停：窄带计数越过 budget/band 就等价于超预算
+    const long long abortAbove = std::max<long long>(1LL, static_cast<long long>(
+        static_cast<double>(budget) / band));
     for (int f : tsdfGridFactors(cfg.maxFactor)) {
         TsdfGridCandidate c;
         c.factor = f;
         c.gridMm = std::round(reqGridMm * f * 10000.0) / 10000.0;   // 0.3 而非 0.30000000000000004
-        c.slots = countTsdfSlots(frames, c.gridMm, budget);
-        c.overBudget = c.slots > budget;
+        c.slots = countTsdfSlots(frames, c.gridMm, abortAbove);
+        c.overBudget = c.slots > abortAbove;
         chosen = c.gridMm;
         tr.push_back(c);
         if (!c.overBudget) break;

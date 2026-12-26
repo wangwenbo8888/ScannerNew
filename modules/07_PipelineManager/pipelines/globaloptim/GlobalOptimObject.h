@@ -52,13 +52,19 @@
 namespace Scanner::pipeline {
 
 #ifdef JMW_BUILD_CUDA
-// 激光重放窄接口（host xyz + 位姿 R/T；逐帧 fuse）。生产实现：TsdfReplayFuse（数据 TSDF 重放表，
-// 三期全切）；测试注入假实现免 GPU。fuse 返回 false=本帧失败/异常——调用方聚合（>0 帧 → 第 1 级
-// 不可用＋Degraded＋1609 一次）。extract＝重放结束取零交叉表面点（终版法线由框架算，不经此口）
+// 激光重放窄接口（host xyz + 位姿 R/T；逐帧 fuse）。生产实现有两种：
+//   · ShellMcReplayFuse（261226 收工「TSDF 接 MC」，缺省）——带截断带 TSDF＋经典 Marching Cubes：
+//     收工只调 extractMesh（顶点＝终版点云，三角＝显示与落盘）；
+//   · TsdfReplayFuse（261226 三期全切的数据 TSDF 重放表）——legacy 模式使用：extract＝零交叉表面点。
+// 测试注入假实现免 GPU。fuse 返回 false=本帧失败/异常——调用方聚合（>0 帧 → 第 1 级不可用＋Degraded＋
+// 1609 一次）。终版法线由框架算视线法线，不经此口。
 struct ILaserReplayFuse {
     virtual ~ILaserReplayFuse() = default;
     virtual bool fuse(const std::vector<float>& xyz, const double R[9], const double T[3]) = 0;
     virtual bool extract(std::vector<float>& xyzInterleaved) = 0;   // false＝提取失败或为空
+    /// 261226 收工「TSDF 接 MC」：重放结束取网格（mc 模式的终版点云＋显示与落盘都出自它）。
+    /// 缺省不支持——legacy 模式的 TsdfReplayFuse 走缺省（返回 false）
+    virtual bool extractMesh(std::vector<float>& vertsInterleaved, std::vector<uint32_t>& tris) { return false; }
 };
 #endif
 
@@ -128,6 +134,24 @@ public:
         // ── 261226 三期全切：收工重放表（数据 TSDF）与实时表同参——02 自 config pointcloud_fusion.live* 注入 ──
         int    tsdfMinHitFrames = 1;             // 独立命中帧数门（同 liveMinHitFrames）
         size_t tsdfMaxSurfacePoints = 16000000;  // 终版提取缓冲上限（同 live_maxSurfacePoints；再受显存预算约束）
+        // ── 261226 收工「TSDF 接 MC」（设计 docs/plans/2026-12-26-收工TSDF接MC出点云-design.md §6／§7；
+        //    02 自 config tsdf_shell_mc.*／global_optim.* 注入）──
+        //    全局优化后：带截断带的 TSDF 融合优化后位姿的原料点 → 经典 Marching Cubes 出网格 → 终版点云取
+        //    网格顶点送后处理。Z6 的收工重放让位（LiveMeshGpuBuilder／CPU 复刻件在收工不再创建）。
+        //    finalSourceLegacy=true＝回到本设计之前的行为（Z6 收工重放＋数据 TSDF 重放出终版点云）——
+        //    回退开关，保留一个版本期（config global_optim.finalSource = mc | legacy）
+        bool   finalSourceLegacy = false;
+        bool   shellMcEnabled = true;
+        float  shellMcTruncFactor = 2.0f;
+        float  shellMcLateralFactor = 1.5f;
+        int    shellMcMinHitFrames = 2;
+        float  shellMcMinWeight = 0.25f;
+        // 降档兜底阈值。缺省 0.9 而非算子缺省 0.6：收工表的容量是「≥1.25×估算数的最小 2 的幂」，装得下的扫描
+        // 表负载天然可到 80%——阈值 0.6 会把装得下的扫描白白降档变粗。0.9＝只在表快满时才降档（人工裁定「容量不够靠降档」）
+        double shellMcRegridLoad = 0.90;
+        float  shellMcCornerRayGateDot = -0.5f;
+        double tsdfBandFactor = 2.5;             // 收工定档槽数估算的带内体系数（推算值；真机按实测修正）
+        std::string shellMcOutPath = "artifacts/tsdf_mc_mesh.ply";
     };
 
     /// GBA 执行函数（测试注入假 09 适配；空=真 GlobalBundleAdjustmentCPU::Execute）

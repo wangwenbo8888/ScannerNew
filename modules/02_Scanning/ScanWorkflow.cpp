@@ -508,6 +508,18 @@ void ScanWorkflow::runFinalBA() {
             goCfg.zgOrigFusionGridMaxFactor = pipeline_->zgOrigFusionGridMaxFactor();
             goCfg.tsdfMinHitFrames = pipeline_->tsdfMinHitFrames();          // 261226 三期全切：重放表与实时表同参
             goCfg.tsdfMaxSurfacePoints = pipeline_->tsdfMaxSurfacePoints();
+            // 261226 收工「TSDF 接 MC」：全局优化后带截断带 TSDF＋经典 MC 出网格，顶点为终版点云（缺省）；
+            // global_optim.finalSource=legacy 回到之前的「Z6 收工重放＋数据 TSDF 重放出终版点云」
+            goCfg.finalSourceLegacy = pipeline_->finalSourceLegacy();
+            goCfg.shellMcEnabled = pipeline_->shellMcEnabled();
+            goCfg.shellMcTruncFactor = pipeline_->shellMcTruncFactor();
+            goCfg.shellMcLateralFactor = pipeline_->shellMcLateralFactor();
+            goCfg.shellMcMinHitFrames = pipeline_->shellMcMinHitFrames();
+            goCfg.shellMcMinWeight = pipeline_->shellMcMinWeight();
+            goCfg.shellMcRegridLoad = pipeline_->shellMcRegridLoad();
+            goCfg.shellMcCornerRayGateDot = pipeline_->shellMcCornerRayGateDot();
+            goCfg.tsdfBandFactor = pipeline_->tsdfBandFactor();
+            goCfg.shellMcOutPath = pipeline_->shellMcOutPath();
         }
         sp::GlobalOptimObject go(goCfg);
         // 261206 激光编辑排除（按来源帧）：被删融合点所在体素格里的原料点不参与重放——
@@ -833,14 +845,19 @@ void ScanWorkflow::runFinalBA() {
         }
         // 261212 Z6 原版复刻构网成品直接推主界面 3D 视图显示（loadMeshFromMemory 内部一帧原子替换
         // 实时三角面，优化期间不提前清场）；若本次未产出终局网格（如纯标点或 Z6 关闭），优化完再清场
+        // 261226 收工「TSDF 接 MC」：mc 模式（缺省）下这里推的是收工 TSDF＋MC 网格（顶点即终版点云），
+        // legacy 模式才是 Z6 收工构网——通道与字段名不变
         if (ctx_ && ctx_->sceneFeed() && !out.zgOrigVertsOcv.empty() && !out.zgOrigTrisOcv.empty()) {
             ctx_->sceneFeed()->notifyFreeze(false);
             auto vPtr = std::make_shared<std::vector<float>>(out.zgOrigVertsOcv);
             auto tPtr = std::make_shared<std::vector<uint32_t>>(out.zgOrigTrisOcv);
             ctx_->sceneFeed()->pushFinalMesh(std::move(vPtr), std::move(tPtr));
             JMW_LOG_INFO("02-ScanWorkflow",
-                "[终局遍] Z6 原版复刻成品网格推 3D 显示: 顶点={} 三角={}（落盘 {}）",
-                out.zgOrigMeshVerts, out.zgOrigMeshTris, out.zgOrigMeshPath);
+                "[终局遍] 收工成品网格推 3D 显示: 顶点={} 三角={}（{}；{}）",
+                out.zgOrigMeshVerts, out.zgOrigMeshTris,
+                out.finalCloudSource == sp::FinalCloudSource::McVertices ? "收工 TSDF＋MC 网格"
+                                                                          : "Z6 收工构网（legacy）",
+                out.zgOrigMeshPath.empty() ? "未落盘" : "落盘 " + out.zgOrigMeshPath);
         } else if (ctx_ && ctx_->sceneFeed()) {
             ctx_->sceneFeed()->clearLiveMesh();
         }
