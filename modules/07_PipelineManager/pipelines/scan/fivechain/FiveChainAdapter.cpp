@@ -12,6 +12,7 @@
 #include "EnhancedFrame.h"
 #include "fc_executor.h"
 #include "fc_session_resume.h"   // 261206 会话内续采：会话帧号／已删位置索引／配置
+#include "fc_live_tsdf_push.h"   // 261221 二期步骤 2：数据 TSDF 快照 → UI 块（纯逻辑）
 #include "fc_tv_image.h"         // 261207 T/V 管号诊断：激光线主方向角（图像判管号的独立估计）
 #include "fc_tv_img_worker.h"    // 261207 同上：后台算方向角的工作器（不占链线程）
 #include "live_mesh_api.h"       // 261212 自 zg_chain 沙盒移植：实时三角面预览引擎
@@ -25,6 +26,7 @@
 #include <fstream>
 #include <filesystem>
 #include <array>
+#include <algorithm>
 
 #include <spdlog/spdlog.h>
 #include "jmw_logging.h"
@@ -176,6 +178,27 @@ FiveChainAdapter::FiveChainAdapter(const FiveChainConfig& cfg,
         "[FiveChainAdapter] 构造: voxel={}mm reserve={}M grow={}M graySlots={} opJson={}",
         cfg_.voxelSizeMm, effReserve / 1000000, effGrow / 1000000, cfg_.graySlots,
         opJson != nullptr ? "沙盒对拍参" : "产线默认");
+    // 261221 二期步骤 2：数据 TSDF（config pointcloud_fusion.liveCloud=tsdf）。构造期建表＝早于
+    // LiveMesh 会话启动，预览的显存选档会把这张表算进去；构造失败（显存不足等）回退首点并告警。
+    tsdfExtractMinIntervalMs_ = cfg_.tsdfExtractMinIntervalMs;
+    if (cfg_.liveCloudTsdf) {
+        try {
+            calib::LaserCloudTsdfCUDAParams tp;
+            tp.voxelSize = static_cast<float>(cfg_.voxelSizeMm);
+            tp.slotCount = cfg_.tsdfSlots;
+            tp.minHitFrames = cfg_.tsdfMinHitFrames;
+            tp.regridLoad = cfg_.tsdfRegridLoad;
+            tp.maxVoxelSize = std::max(cfg_.tsdfMaxGridMm, static_cast<float>(cfg_.voxelSizeMm));
+            tsdf_ = std::make_unique<calib::LaserCloudTsdfCuda>(tp);
+            JMW_LOG_INFO("07-FiveChain",
+                "[FiveChainAdapter] 数据 TSDF 已启用: grid={}mm slots={} minHitFrames={} regridLoad={} maxGrid={}mm 提取≥{}ms",
+                cfg_.voxelSizeMm, cfg_.tsdfSlots, cfg_.tsdfMinHitFrames, cfg_.tsdfRegridLoad,
+                tp.maxVoxelSize, tsdfExtractMinIntervalMs_);
+        } catch (const std::exception& e) {
+            tsdf_.reset();
+            JMW_LOG_WARN("07-FiveChain", "[FiveChainAdapter] 数据 TSDF 构造失败，回退首点：{}", e.what());
+        }
+    }
 }
 
 FiveChainAdapter::~FiveChainAdapter() {
@@ -3472,6 +3495,7 @@ Scanner::Result FiveChainAdapter::startRealtime(
         harness_->sepLaserL_ = sepL_.get();
         harness_->sepLaserR_ = sepR_.get();
         harness_->voxelFuseOp_ = fuse_.get();
+    harness_->tsdfOp_ = tsdf_.get();          // 261221 数据 TSDF（空＝首点模式）；每次启动重接
         if (hasStereoNominal_) {
             // 261027 名义温档标定（config/camera_calib.json——与产表/离线验证
             // 同源）：harness 构造期标定注入（快照缺失帧的兜底基线）
@@ -4017,8 +4041,9 @@ void FiveChainAdapter::collectorLoop() {
         obs_.push(std::move(fo), std::move(prod.laserXyzHost));
 
         // ② 轻计数上报（UI 统计亚秒刷新）
+        // 261221 二期步骤 2：liveCloud=tsdf 时点数＝数据 TSDF 最近一次快照的表面点数（首点云仍照常融合，供编辑/续采）
         if (sceneFeed_ && (idx % 8) == 0)
-            sceneFeed_->notifyLaserCount(fuse_->GetFusedPointCount());
+            sceneFeed_->notifyLaserCount(tsdf_ ? tsdf_->surfacePointCount() : fuse_->GetFusedPointCount());
 
         // 261205 人工指令「直接 log 里写明每帧检测到了多少标志点」：逐帧一行、不限频。
         // det＝左右目都拟出椭圆且配对成功的标志点数（含镜头反射等假斑）；valid＝其中
@@ -4399,13 +4424,17 @@ void FiveChainAdapter::renderPushIfDue(bool forceFull) {
     const auto prev = lastRenderPush_;   // FC-RSTAT：覆盖前取——实际推送间隔口径
     lastRenderPush_ = now;
 
-    const size_t curPts = fuse_->GetFusedPointCount();
+    // 261221 二期步骤 2：tsdf 模式下「点数」＝数据 TSDF 最近一次快照的表面点数（与 notifyLaserCount 同源）
+    const size_t curPts = tsdf_ ? tsdf_->surfacePointCount() : fuse_->GetFusedPointCount();
     // 261212 提速优化：纯三角面实时预览期（!forceFull && liveMeshSession_ && !liveMeshShowBackdrop_），
     // 激光点云图层处于隐藏态——跳过每 33ms 的 GPU→Host 点云下载、视线法线计算、仓库追加与隐藏点云 UI 推送
     //（此前在 collectorLoop 占 15.7ms/帧把 F 通道顶满反压整条五链在 61fps）。仅轻量推送标志点＋总点数计数
     //（<0.05ms）；暂停/停机时 forceFull=true 照常全量下载同步进仓库与 UI，零数据损失。
 #ifdef JMW_BUILD_CUDA
     if (!forceFull && liveMeshSession_ && !liveMeshShowBackdrop_) {
+        // 261222 二期步骤 2：TSDF 模式下点数读数取的是「最近一次快照的表面点数」——本捷径挡在节流提取
+        // 之前，读数会冻结在首次快照（261222 真机：整趟显示 2,064 点）。按同一提取间隔只回读计数
+        if (tsdf_) tsdfRefreshCountIfDue_(now);
         if (sceneFeed_) {
             CloudViewHandle h;
             h.hostMarker = (markerFuseOp_ && !markerFuseOp_->GetFusedPoints().empty())
@@ -4415,12 +4444,16 @@ void FiveChainAdapter::renderPushIfDue(bool forceFull) {
             h.laserCount = 0;
             h.hostLaserNormal = nullptr;
             h.laserAppend = true;
-            h.laserTotal = curPts;
+            h.laserTotal = tsdf_ ? tsdf_->surfacePointCount() : curPts;
             sceneFeed_->pushCloudSnapshot(h);
         }
         return;
     }
 #endif
+    // 261221 二期步骤 2：数据 TSDF 模式——快照替换推送（节流按提取间隔；仓库整层替换；法线＝−∇w 朝相机＝朝外）。
+    // 首点云的增量/全量游标（lastPushedLaserPts_/pushSeq_）在本模式下不推进：切回首点模式时
+    // shrinkNeedsFull 判定为全量重推，不会错位。
+    if (tsdf_) { renderPushTsdf_(forceFull, now, prev); return; }
     // 261108 v3：收缩限流全量（10s 至多一次）——v2 的"中途禁全量"导致融合
     // 云收缩后增量基线错位→UI 持续 0 增量→积压到终局一次性蹦出（408万→
     // UI 0→全量 136 万实证）。限流方案：收缩时做全量但限 10s 一次。
@@ -4586,6 +4619,86 @@ void FiveChainAdapter::renderPushIfDue(bool forceFull) {
         JMW_LOG_INFO("07-FiveChain",
             "[FiveChainAdapter] 全量推送按已删位置过滤: {} 点未上屏（已删位置索引 {} 个）",
             nFiltered, deleted->size());
+}
+
+// 261222 二期步骤 2：点云层隐藏期的只计数刷新。261212 的提速捷径在 renderPushTsdf_ 之前返回（不下载
+// 点、不推仓库、不推点云）——这对首点模式无碍（读数取融合点数），但 TSDF 模式的读数是「最近一次快照的
+// 表面点数」，没有节流提取就冻结在首次快照。这里与全量快照共用同一提取间隔与游标，只回读计数
+//（扫全表、D2H 仅 4 字节）。失败也推进游标：按间隔重试，不会每帧重试。
+void FiveChainAdapter::tsdfRefreshCountIfDue_(std::chrono::steady_clock::time_point now) {
+    if (!fc::tsdfExtractDue(now, lastTsdfExtract_, tsdfExtractMinIntervalMs_)) return;
+    lastTsdfExtract_ = now;
+    size_t n = 0;
+    if (!tsdf_->extractSurfaceCount(n, dlStream_).success)
+        JMW_LOG_WARN("07-FiveChain", "[FiveChainAdapter] 数据 TSDF 只计数提取失败");
+}
+
+// ---------------------------------------------------------------------------
+// 261221 二期步骤 2：数据 TSDF 快照推送（liveCloud=tsdf）
+//   仓库＝全量真值账：整层替换（pushSessionCloud）＋法线（setSessionCloudNormals）；
+//   UI＝按待定案已删位置过滤（位置哈希索引，不看下标水位——快照无稳定下标）＋抽稀 ≤400 万；
+//   法线＝TSDF 梯度（朝外＝朝相机侧），与首点路径同为三元组。
+//   节流：非强制时距上次提取 ≥ tsdfExtractMinIntervalMs_；暂停/定案/收尾 forceFull=true 立即。
+// ---------------------------------------------------------------------------
+void FiveChainAdapter::renderPushTsdf_(bool forceFull, std::chrono::steady_clock::time_point now,
+                                       std::chrono::steady_clock::time_point prev) {
+    if (!forceFull && !fc::tsdfExtractDue(now, lastTsdfExtract_, tsdfExtractMinIntervalMs_)) {
+        ++g_fcRstat.nGate;
+        return;
+    }
+    lastTsdfExtract_ = now;
+    std::vector<float> snapXyz, snapNrm;
+    if (!tsdf_->extractAndDownload(snapXyz, &snapNrm, dlStream_).success) {
+        JMW_LOG_WARN("07-FiveChain", "[FiveChainAdapter] 数据 TSDF 提取失败");
+        return;
+    }
+    const size_t nAll = snapXyz.size() / 3;
+    if (forceFull) g_fcRstat.fullBytes += snapXyz.size() * sizeof(float);
+    else          g_fcRstat.d2hBytes += snapXyz.size() * sizeof(float);
+    if (nAll == 0) {
+        if (!forceFull) { ++g_fcRstat.nEmpty; return; }   // 空快照：非强制不推（与首点路径同口径）
+        renderKeep_.clear();
+        renderKeepNrm_.clear();
+    }
+    // 仓库＝全量真值账（快照替换＋法线）
+    if (warehouse_) {
+        warehouse_->pushSessionCloud(snapXyz);
+        warehouse_->setSessionCloudNormals(snapNrm);
+    }
+    if (!sceneFeed_) return;
+    const bool hasMarkers = markerFuseOp_ && !markerFuseOp_->GetFusedPoints().empty();
+    // 显示侧过滤：待定案的已删位置（按位置；圈删后到定案前快照里仍有被删面，滤掉不上屏）
+    const std::shared_ptr<const fc::FcDeletedPositions> deleted = ensureLiveDeletedIndex();
+    fc::TsdfPushStats st;
+    if (nAll > 0) {
+        std::vector<float> uiXyz, uiNrm;
+        st = fc::composeTsdfPush(snapXyz, snapNrm, deleted.get(), 4000000, uiXyz, uiNrm);
+        renderKeep_ = std::move(uiXyz);
+        renderKeepNrm_ = std::move(uiNrm);
+    }
+    CloudViewHandle h;
+    h.hostMarker = hasMarkers ? &markerFuseOp_->GetFusedPoints() : nullptr;
+    h.deviceLaser = nullptr;
+    h.hostLaser = renderKeep_.empty() ? nullptr : renderKeep_.data();
+    h.laserCount = renderKeep_.size() / 3;
+    h.hostLaserNormal = (renderKeepNrm_.size() == renderKeep_.size() && !renderKeepNrm_.empty())
+                            ? renderKeepNrm_.data() : nullptr;
+    h.laserAppend = false;            // 快照：整层替换
+    h.laserTotal = nAll;
+    sceneFeed_->pushCloudSnapshot(h);
+    {
+        const int64_t pushMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now() - now).count();
+        g_fcRstat.pushMsSum += static_cast<double>(pushMs);
+        if (pushMs > g_fcRstat.pushMsMax) g_fcRstat.pushMsMax = pushMs;
+        ++g_fcRstat.pushN;
+    }
+    ++g_fcRstat.nDel;
+    g_fcRstat.lastPts = nAll;
+    JMW_LOG_INFO("07-FiveChain",
+        "[FiveChainAdapter] 推送渲染(TSDF): 快照={} 点 UI {} 点（格长 {}mm，{}；已删位置索引 {} 个）",
+        nAll, h.laserCount, tsdf_->GetVoxelSize(), forceFull ? "全量" : "节流",
+        deleted ? deleted->size() : 0);
 }
 
 // ---------------------------------------------------------------------------
@@ -4865,6 +4978,21 @@ bool FiveChainAdapter::sealPendingDeletions() {
             erasedVoxels, liveMeshSession_->lastTriangles());
     }
 #endif
+    // 261221 二期步骤 2：数据 TSDF 同步擦除被删区域（否则快照里被删面会「复活」：首点算子已把点移除，
+    // 但 TSDF 表里的体素还在）。墓碑式擦除，不破探测链；随后的全量推送即按擦除后的表出快照。
+    if (tsdf_ && !positions.empty()) {
+        std::vector<float> tsdfFlat;
+        tsdfFlat.reserve(positions.size() * 3);
+        for (const auto& p : positions) {
+            tsdfFlat.push_back(p.x);
+            tsdfFlat.push_back(p.y);
+            tsdfFlat.push_back(p.z);
+        }
+        const size_t erasedSlots = tsdf_->eraseRegions(tsdfFlat, liveDeletedTolMm_, dlStream_);
+        JMW_LOG_WARN("07-FiveChain",
+            "[FiveChainAdapter] 数据 TSDF 删除定案同步: 擦除体素 {} 槽（已删位置 {} 个，容差 {}mm，格长 {}mm）",
+            erasedSlots, positions.size(), liveDeletedTolMm_, tsdf_->GetVoxelSize());
+    }
     renderPushIfDue(true);       // 全量：UI 与仓库收口到压缩后的融合云
     JMW_LOG_WARN("07-FiveChain",
         "[FiveChainAdapter] 删除定案（续采）: 已删位置 {} 个 → 融合算子移除 {} 点（融合云 {} → {} 点）"
@@ -4998,6 +5126,8 @@ void FiveChainAdapter::stopRealtime() {
         recoveryStats_.laserCachedFrames = c.laserCachedFrames;
     }
     executor_.reset();                            // 此后析构安全（stopAll 幂等）
+    harness_->tsdfOp_ = nullptr;                   // 261221 融合线程已停：断开数据 TSDF 的喂帧口
+    harness_->tsdfPending_ = false;
     // 261212 实时三角面预览安全停机：先锁住显存生命期护栏置 alive=false（确保渲染侧
     // 正在执行的 D2D 拷贝完成且不再新起），再停构网线程释放显存。
     // 不在此处 clearLiveMesh()——渲染侧保留已拷好的 OpenGL VBO 继续显示，等全局优化完成后

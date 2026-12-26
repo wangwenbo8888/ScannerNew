@@ -30,6 +30,7 @@
 
 ## 4. 日志
 
+- 261222｜会话层法线写口升入接口（二期步骤 2，07 数据 TSDF 快照路径经接口调用；人工「批准，自动做完」）：`ICloudWarehouse::setSessionCloudNormals(const std::vector<float>&)`（缺省空实现）＋`PointCloudBuffer` 同名成员加 `override`——行为不变（仍按最近一次推送的滤除下标逐点对齐）。为什么：07 只持仓库接口，而该口原只在具体类上。验证：Release／Debug 全量 ctest 各 142/142（含 `test_cloud_warehouse`）｜人工触发·AI 实施｜规范 §2.3
 - 261213｜5000 万第一期 C/D（二进制流式 PLY＋扁平编辑删除索引）与圈选删除 19× 提速（已提交推送 `78f03c4`、`7ec33bd`）：
   - **① 二进制流式 PLY 导出替代 ASCII**（`file_io.h/.cpp`、`tests/test_file_io.cpp`，`78f03c4`）：**问题描述**——大点数 `scan_laser_final.ply` 按 ASCII 格式化写出慢且体积大；**原因分析**——原 `exportPLY` 逐点文本格式化并需额外 `Point3f` 转换拷贝；**解决方案**——新增零拷贝交错缓冲二进制流式接口 `exportPLYInterleaved`，并将 `exportPLY` 默认格式改为二进制（`importPLY` 原生支持）；**测试结果**——`test_file_io` 9/9 通过，真机 911 万点终版激光落盘实测 **30 ms**。
   - **② 编辑删除索引扁平化＋去排序两遍 O(N) 直建＋增量追加＋并行筛选**（`PointCloudBuffer.h/.cpp`、`tests/test_cloud_warehouse.cpp`，`78f03c4`、`7ec33bd`）：**问题描述**——1,500 万点场景连续圈选 6 次时，累计 1,493 万已删位置导致单次删除仓库落库暴涨至 **4.39 s**（越删越慢）；**原因分析**——先用 `unordered_map<i64,vector>` 占 3.5~5 GB 内存，第一期首版扁平化虽省内存但每点展开 ~3.4 倍邻格（5,040 万条）且每次删除对全部历史位置单线程 `std::sort`（$O(N\log N)$）；**解决方案**——`FlatExclIndex` 每点仅存本格 1 份，两遍开放寻址计数→前缀和→直写 CSR（零 `std::sort`、查询按边界探邻格），8 线程并行筛选仓库/暂存点；新增 `appendEditExclusions` 仅用本次新增批次建小表过滤（历史位置追加进原始表，推流时惰性建全表；容差增大或 Ctrl+Z 撤销自动走全量）；**测试结果**——`test_cloud_warehouse` 21/21 通过（5 万点大批量全量删＋撤 4 ms；新增 `AppendEditExclusionsIncrementalLazyPushAndUndo` 覆盖跨 2 mm 格界增量删/惰性滤波/撤销），真机累计 912 万位置删 102 万点耗时 4.39 s→**0.23 s**（19× 提速）。

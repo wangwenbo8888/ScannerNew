@@ -54,7 +54,8 @@ public:
     // 261121 会话法线通道（后处理定向参考——NE 符号修复口径）：与会话层点云
     // 同长（3N 交错）才有效。导入路径（file_io 六列直读）写；扫描链接法线后
     // 同口复用。begin/push/append 重建会话点集时即清（防错位）。
-    void setSessionCloudNormals(const std::vector<float>& nrmInterleaved);
+    // 261221：升入 ICloudWarehouse 接口（07 数据 TSDF 快照路径经接口调用；02 终版法线仍走本类）
+    void setSessionCloudNormals(const std::vector<float>& nrmInterleaved) override;
     /// 快照会话法线（仅基线为空＝全量即会话层时有效；否则 false）
     bool snapshotSessionNormals(std::vector<float>& out) const;
 

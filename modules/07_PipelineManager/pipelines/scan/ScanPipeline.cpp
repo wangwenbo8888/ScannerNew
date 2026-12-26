@@ -11,6 +11,7 @@
 #include "jmw_op_contract_hash.h"   // 编译期期望指纹（构建期生成）
 
 #include <chrono>
+#include <algorithm>
 #include <cstdlib>
 #include <fstream>
 #include <string_view>
@@ -284,10 +285,15 @@ Scanner::Result ScanPipeline::start() {
                 pointcloudFinalMode_ = parsePointcloudFinalMode(
                     pj.value("finalCloud", std::string("firstpoint")),
                     PointcloudFinalMode::FirstPoint, &unrecognized);
+                // 261221 二期步骤 2：扫描中数据点云来源＝数据 TSDF 快照（并行过渡：首点哈希及其上的
+                // 编辑/续采不动）。缺省 firstpoint＝零行为变化、零显存代价。
                 if (pj.value("liveCloud", std::string("firstpoint")) == "tsdf") {
-                    JMW_LOG_WARN("07-ScanPipeline",
-                        "[ScanPipeline] pointcloud_fusion.liveCloud=tsdf：扫描中全程 TSDF 为二期"
-                        "（设计 §6，未实施）——按 firstpoint 跑");
+                    fcCfg.liveCloudTsdf = true;
+                    fcCfg.tsdfSlots = static_cast<size_t>(pj.value("liveTableSlots", 67108864));
+                    fcCfg.tsdfMinHitFrames = std::max(1, std::min(16, pj.value("liveMinHitFrames", 1)));
+                    fcCfg.tsdfRegridLoad = std::min(0.95, std::max(0.05, pj.value("regridLoad", 0.60)));
+                    fcCfg.tsdfMaxGridMm = static_cast<float>(std::max(0.05, pj.value("liveMaxGridMm", 1.0)));
+                    fcCfg.tsdfExtractMinIntervalMs = std::max(50, pj.value("liveExtractMinIntervalMs", 200));
                 }
             }
             if (!unrecognized.empty()) {
@@ -299,6 +305,12 @@ Scanner::Result ScanPipeline::start() {
                 pointcloudFinalMode_ == PointcloudFinalMode::Tsdf
                     ? "tsdf（Z6 TSDF 重放构网顶点＋视线法线）"
                     : "firstpoint（首点代表重放）");
+            JMW_LOG_INFO("07-ScanPipeline",
+                fcCfg.liveCloudTsdf
+                    ? "[ScanPipeline] 扫描中点云来源：tsdf（数据 TSDF 表快照；{} 槽 minHitFrames={} regridLoad={} maxGrid={}mm 提取≥{}ms）"
+                    : "[ScanPipeline] 扫描中点云来源：firstpoint（首点代表制）",
+                fcCfg.tsdfSlots, fcCfg.tsdfMinHitFrames, fcCfg.tsdfRegridLoad, fcCfg.tsdfMaxGridMm,
+                fcCfg.tsdfExtractMinIntervalMs);
         }
         // 261206 会话内续采（config session_resume.keepChainAlive，缺省关＝原行为「M 停采即
         // 停链」）：开＝M 停采为链保活暂停（地图／发号／融合云／观测保留、在飞帧排空后全量

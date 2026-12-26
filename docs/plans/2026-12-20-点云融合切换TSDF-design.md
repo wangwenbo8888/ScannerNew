@@ -193,7 +193,7 @@ TSDF 模式下**不建首点哈希**（省其显存），即 §C1 的五处依�
 
 ### 6.4 表面点提取核
 
-每槽一线程：跳过 `weight<门限`／`hitFrames<minHitFrames`／carved；查 +x/+y/+z 三个邻格，**符号相反且两端有效 → 该棱上零交叉点**（`t = w_c/(w_c−w_n)`），即 MC 顶点；法线＝三轴中央差分梯度归一。`atomicAdd` 计数压缩进 `d_fusedXyz/d_fusedNormal`。点序＝槽序（表不 rehash 则稳定；快照语义下无需跨次稳定）。
+每槽一线程：跳过 `weight<门限`／`hitFrames<minHitFrames`／carved；查 +x/+y/+z 三个邻格，**符号相反且两端有效 → 该棱上零交叉点**（`t = w_c/(w_c−w_n)`），即 MC 顶点；法线＝三轴中央差分梯度的**负向**归一（相机侧 w<0，朝外＝朝相机＝w 减小方向；261222 二期步骤 2 实现时校正，本节为一期时的提纲，细则以《二期-design》为准）。`atomicAdd` 计数压缩进 `d_fusedXyz/d_fusedNormal`。点序＝槽序（表不 rehash 则稳定；快照语义下无需跨次稳定）。
 
 ### 6.5 推送与仓库
 

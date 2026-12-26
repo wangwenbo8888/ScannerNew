@@ -26,6 +26,7 @@
 #include "pipelines/scan/fivechain/fc_probe.h"   // 【probe v2】FrameProbe（快照式抽检落盘）
 #include "pipelines/scan/fivechain/fc_session_resume.h"   // 261206 会话内续采：已删位置索引
 #include "pipelines/globaloptim/laser_edit_exclusion.h"     // 261206 删除账（定案的删除带帧水位）
+#include "scanning/fusion/laser_cloud_tsdf_cuda/laser_cloud_tsdf_cuda.h"   // 261221 数据 TSDF（liveCloud=tsdf；成员 unique_ptr 需完整类型）
 #include <nlohmann/json.hpp>
 
 namespace jmw::livemesh { class LiveMeshSession; }
@@ -69,6 +70,14 @@ struct FiveChainConfig {
     double voxelLoadFactor = 0.75;
     long long voxelGrowSlots = 20000000;   // 261103 用户定档：扩容增量 2M→20M
     int voxelSatThreshold = 3;             // 261103 用户定档：格内饱和计数门 5→3
+    // 261221 二期步骤 2：扫描中数据点云来源＝TSDF（config pointcloud_fusion.liveCloud）；
+    // 缺省关＝首点代表制（零行为变化、零显存代价）
+    bool   liveCloudTsdf = false;
+    size_t tsdfSlots = 1ull << 26;         // 26 B/槽
+    int    tsdfMinHitFrames = 1;           // 同 live_mesh_preview.minHitFrames
+    double tsdfRegridLoad = 0.60;          // 占用超此比例 → 隔点降档（格长×2）
+    float  tsdfMaxGridMm = 1.0f;           // 降档上限
+    int    tsdfExtractMinIntervalMs = 200; // 扫描中快照提取最小间隔
     std::string pinRoles = "1a,1b,marker,ch2";
     bool priorityBoost = true;
     bool splitChain1 = true;
@@ -231,6 +240,9 @@ private:
     void collectorLoop();
     /// 渲染推送（时间门 ≥3s；forceFull＝终局全量——仓库+UI 收口）
     void renderPushIfDue(bool forceFull);
+    // 261221 二期步骤 2：数据 TSDF 快照推送（仓库＝快照替换；UI＝按已删位置过滤＋抽稀；法线＝TSDF 梯度）
+    void renderPushTsdf_(bool forceFull, std::chrono::steady_clock::time_point now,
+                         std::chrono::steady_clock::time_point prev);
 
     FiveChainConfig cfg_;
     FrameObsAccumulator& obs_;
@@ -248,6 +260,14 @@ private:
     std::shared_ptr<std::mutex> liveMeshDevLock_;
     std::shared_ptr<std::atomic<bool>> liveMeshDevAlive_;
     std::unique_ptr<calib::LaserCloudFuseCuda> fuse_;
+    // 261221 二期步骤 2：数据 TSDF（FiveChainConfig.liveCloudTsdf 时于构造期建表——早于 LiveMesh
+    // 会话启动，让预览的显存选档把它算进去）；空＝首点模式（renderPushIfDue 走原路径）
+    std::unique_ptr<calib::LaserCloudTsdfCuda> tsdf_;
+    int tsdfExtractMinIntervalMs_ = 200;
+    std::chrono::steady_clock::time_point lastTsdfExtract_{};
+    // 261222：点云层隐藏期（纯三角面预览，261212 提速捷径）的只计数节流刷新——不下载点、不推仓库，
+    // 只让「点数读数」（notifyLaserCount／轻量推送的 laserTotal）跟上 TSDF 表面点数
+    void tsdfRefreshCountIfDue_(std::chrono::steady_clock::time_point now);
     std::vector<cv::cuda::GpuMat> grayLanesL_, grayLanesR_;
 
     // —— 实时链组件（startRealtime 建/stopRealtime 拆）——

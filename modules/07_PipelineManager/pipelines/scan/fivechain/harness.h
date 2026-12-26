@@ -34,6 +34,7 @@
 // 沙盒算子（Phase 1 已合入主库——同 namespace calib）
 #include "scanning/preprocess/mask_separation/laser_markingpoint_mask_separation_cuda.h"
 #include "scanning/fusion/laser_cloud_fuse_cuda/laser_cloud_fuse_cuda.h"
+#include "scanning/fusion/laser_cloud_tsdf_cuda/laser_cloud_tsdf_cuda.h"   // 261221 数据 TSDF（二期步骤 2）
 #include "scanning/laser/laser_match_scan_v3_split/laser_match_scan_v3_split.h"
 #include "core/laser/laser_reconstruct/laser_reconstruct_cpu.h"
 #include "core/laser/steger_fast/steger_fast.h"
@@ -215,6 +216,10 @@ public:
     calib::LaserMarkingSeparationCUDA* sepLaserL_ = nullptr;
     calib::LaserMarkingSeparationCUDA* sepLaserR_ = nullptr;
     calib::LaserCloudFuseCuda* voxelFuseOp_ = nullptr;
+    // 261221 二期步骤 2：数据 TSDF（空＝首点模式）。融合线程在首点算子之后同帧、同位姿、同流喂入；
+    // tsdfPending_ 与 fusePending_ 同步起落（首点 Finish 已同步整条 fS_，本算子 Finish 只读计数＋按需降档）
+    calib::LaserCloudTsdfCuda* tsdfOp_ = nullptr;
+    bool tsdfPending_ = false;
 
     // 灰度显存环
     std::vector<cv::cuda::GpuMat> d_grayLanesL_, d_grayLanesR_;

@@ -26,6 +26,10 @@ public:
     /// 261018 会话层尾部追加（增量推送）：调用方保证 tail 语义（融合云追加制
     /// ——与 pushSessionCloud(全量) 等价账面；唯一实现 PointCloudBuffer）
     virtual void appendSessionCloud(const std::vector<float>& xyzTailInterleaved) = 0;
+    /// 261221 会话层法线：与最近一次 pushSessionCloud/appendSessionCloud 推来的**同一批点**逐点对齐
+    ///（07 FiveChainAdapter 推送后调用；唯一实现 PointCloudBuffer——按该次推送的滤除下标同步剔除）。
+    /// 缺省空实现。供「会话内按法线着色」的显示路径取用（snapshotSessionNormals）
+    virtual void setSessionCloudNormals(const std::vector<float>& nrmInterleaved) {}
     /// 会话基线点数（beginCloudSession 折入的既有内容量——UI「基线＋会话实时
     /// 值」拼显示用；261018 轻计数通道配套）
     virtual size_t cloudBaselineCount() const { return 0; }

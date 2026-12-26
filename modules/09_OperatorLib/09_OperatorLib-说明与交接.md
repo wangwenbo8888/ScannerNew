@@ -15,12 +15,12 @@
 - 标志点链：达成｜`core/marker/` 14 算子（image_split→zernike_edge→…→point_reconstruct＋配准 optical_flow_fuse/frame_fuse＋marker_cloud_fuse_cpu）
 - 激光链：达成｜`core/laser/` CUDA Stream& 流亲和（steger→undistort_cuda→epipolar_interp→laser_reconstruct）＋`calibration/laser_calib/` 8 件（PJC 主链）＋扫描匹配 laser_match_scan_v3_split 主用
 - 预处理：达成｜`core/vision/` 三工序 mask_extract/frame_filter/ccl（CUDA）＋`scanning/preprocess/` mask_separation（261201 加自适应阈值选项，261202 起默认开；261206 加分块／两尺度阈值选项，缺省关；共享定义在 core/common/adaptive_threshold.h）
-- 融合：达成｜`scanning/fusion/` 双轨——laser_cloud_fuse(_cuda) 体素哈希＋laser_cloud_normal(_cuda) 法线（07-E 消费）
+- 融合：达成｜`scanning/fusion/` 双轨——laser_cloud_fuse(_cuda) 体素哈希＋laser_cloud_normal(_cuda) 法线（07-E 消费）；261221 起另有 `laser_cloud_tsdf_cuda`（数据 TSDF，GPU；`pointcloud_fusion.liveCloud=tsdf` 时启用，缺省关——见其目录说明）
 - 全局优化：达成｜`scanning/global_optim/` global_ba_cpu＋ba_residuals＋pose_graph_residuals（Ceres GBA＋软先验＋Tukey＋卡方门控）
 - OperatorLib.dll＋契约指纹热更：达成｜`api/jmw_op_contract.h`＋`jmw_op_contract_hash.h`（公共头闭包＋工具链串 SHA-256）
 - 指纹不符即拒绝加载：达成｜指纹机制在库；「启动校验不一致直接拒绝」为本目录 AGENTS 口径〔待核：现状段无运行时证据〕
 - 退役算子进 retired/：未达成｜`retired/` 尚不存在（首次退役算子时建）；闲置/退役候选 9 个去留未裁定（见问题段）
-- 55 个算子目录（在用 46＋闲置/退役候选 9）：达成｜每算子目录带 tests/＋两件套；53×两件套铺设见日志 261102〔261115 +2：v4/v5 自沙盒回迁；待核：计数源自日志/问题段，现状段未点名〕
+- 55 个算子目录（在用 46＋闲置/退役候选 9）：达成｜每算子目录带 tests/＋两件套；53×两件套铺设见日志 261102〔261115 +2：v4/v5 自沙盒回迁；261122 +1：laser_cloud_tsdf_cuda（二期步骤 2 新建，带 tests＋两件套）；待核：计数源自日志/问题段，现状段未点名〕
 - 每目录自带 tests：部分达成｜绝大多数目录带 tests/＋两件套；epipolar_pair_cpu 明言无测试
 - 三元组契约（Params/Result/Operator＋pImpl＋Stream&）：达成｜目录根 README.md＝契约速览（算子规范 v1.9）；Params validate/toJson/fromJson＋Operator 四口＋pImpl 禁拷贝＋QualityFlag 随 Result 不抛业务异常
 - global_optim 不入三元组为独立组件：达成｜global_ba_cpu 为准三元组（无 Warmup）；gba_dataset_runner 独立 exe 不入库（BUILD_GLOBAL_OPTIM 门控）
@@ -43,9 +43,17 @@
 - 〔待定〕问题：自适应阈值初值（暗线帧 k=0.45 偏保守，定值 80 点数更多但可能引弱杂线，须看 PJC 残差）——扫描链 config 开启与亮背景余量已于 261202 解决（见 mask_separation 说明 §3）｜方法：真机暗物/亮物/远距扫描比对后再定 k｜提出 261201｜解决 —
 - 〔待定〕问题：中竖激光器（第 5 管）未装机，标定链与扫描链均只定义 4 管（T/V/C/D）｜方法：装机后扩链——灯序加一态、扫描链管号 4、温表命名、标定相位｜提出 261130｜解决 —
 - 〔待定〕问题：客户端标定计算链每次运行结果不同（既有，261206 做阈值验证时发现）——同一套二进制、同一会话跑两遍，产物文件全部不同；去掉时间戳后日志前 533 行相同、第 535 行相机立体外参标定开始分叉（此前的标志点链路里，连通域稠密编号靠 GPU 原子加、下游椭圆拟合的 RANSAC 按点的先后顺序用固定种子抽样）；表现：离群站剔除与否会变（09005 会话第 1 站）、激光前端点数差几十个点（9530↔9480）、V 管线数 ±2、光心坐标差到毫米级（155104 会话一次 (30.90, −5.60, 7.75)、一次 (36.94, −11.47, 8.66) mm）；门禁始终 23/23｜方法：先由人定重复性要求（光心毫米级抖动、线数 ±2 是否可接受），要解决则查相机链路的确定性（连通域编号与排序、拟合对点序的依赖）｜提出 261206｜解决 —
+- 〔待定〕问题：数据 TSDF（`laser_cloud_tsdf_cuda`）真机只验到「建表＋停采全量快照」——「扫描中实时增长」因本机扫描时隐藏点云层未目视验证；降档／表满／定案擦除三条路径真机未触发；`liveCloud` 缺省仍为 `firstpoint`｜方法：人工显示点云层扫一趟、0.1 mm 档扫 >约 0.12 m² 表面、圈选删除后续采；通过后由人定缺省与「全切」是否立项｜提出 261226｜解决 —
 
 ## 4. 日志
 
+- 261222｜新算子 `scanning/fusion/laser_cloud_tsdf_cuda`（数据 TSDF，GPU；二期步骤 2「并行过渡」，设计 `docs/plans/2026-12-20-点云融合切换TSDF-二期-design.md` §6，计划 `docs/plans/2026-12-21-点云融合切换TSDF-二期步骤2-plan.md`；人工「批准，自动做完」→ 真机首测后「点数读数修掉」）：
+  - **① 积分**：GPU 扁平哈希 26 B/槽（键 8＝20 位×3 角点坐标＋锁位＋墓碑、w／weight／紧凑法向／hits／frame），2^26 槽约 1.74 GB；公式逐行镜像 Z6 `ingestFrame`（每点 8 角三线性权重、同面门、跨帧加权平均、权重上限 48）；`ExecuteDeferred` 只发射核＋异步回读新建数，`Finish` 同步、累加活槽数、按需降档。
+  - **② 表面点提取**：扫全表，过权重与命中帧门，沿三条轴向找符号相反的邻角取棱上零交叉点；法线＝−∇w 归一（相机侧 w<0——并入后用例 5 立即变红，校正符号）。
+  - **③ 区域擦除／自适应降档**：定案擦除置墓碑（不破探测链）；活槽数超 `regridLoad` → 合并式降档（格长×2，近者先占）——原计划「只留偶数角点」对贴格点层的平面会整面消失，写测试时发现后改。
+  - **④ 只计数提取**（261226）：`extractSurfaceCount` 只回读计数、不下载点——07 在点云层隐藏期按同一提取间隔调用，修「扫描中点数读数冻结在首次快照」。
+  - **⑤ 测试**：`test_laser_cloud_tsdf_cuda` 11 条；变异 8 处（Task 2/3 的 5 处＋只计数修复的 3 处）全被对应用例抓住；Release／Debug 全量 ctest 各 142/142。
+  - **⑥ 真机**（261226，两趟 0.3 mm 档静止场景）：建表、停采全量快照（89,700／99,560 点）、收工正常；无提取失败、无降档；「扫描中实时增长」未目视验证（本机扫描时隐藏点云层）。详见该目录说明同日条｜人工触发·AI 实施｜规范 §2.3
 - 261220｜Debug 配置首次构建暴露的既有缺陷修复（人工追加验收口径「Debug 和 Release 都要能编译、运行」；Release 下同一份源码全量 ctest 140/140；产品代码改动逐项经人工批准）：
   - **① `calibration/client/board_numbering.cpp:550` 循环上界写死 5**（人工「1 改」）：**问题描述**——Debug 下 `test_client_capture_session`（`WrapFrameGatesNextStation`）与 `test_integration`（新标准板段）`vector subscript out of range`；**原因分析**——四锚新标准板锚数为 4，遍历锚位的循环用 `i < 5` 越界读 1 格，Debug 的 STL 检查抓到、Release 静默放过；**解决方案**——改 `i < N`（N＝实际锚数）；**测试结果**——Debug 下 `test_client_capture_session` 3/3、`test_integration` 退出码 0；五锚板 N=5，Release 行为不变。
   - **② Debug 导出表超限（`CMakeLists.txt`，仅 09 目录作用域）**：**问题描述**——Debug 首次链接 `LNK1189` 导出项超过 65535；**原因分析**——Debug 的 `/Ob0` 不内联 inline／模板函数，STL／Eigen／cv／nlohmann 的内部实例成外部符号，根 `CMAKE_WINDOWS_EXPORT_ALL_SYMBOLS` 全量导出达 88,433（Release 34,927）；**解决方案**——`add_library(OperatorLib)` 之前把本目录 `CMAKE_CXX_FLAGS_DEBUG` 的 `/Ob0` 换成 `/Ob1`（仍 /Od；Release 不变；代价：Debug 下不能单步进 inline 函数），导出表 45,107 链接通过；已做 `/Ob0` 定向对照实验，Debug 下的越界断言与 `/Ob1` 无关。
