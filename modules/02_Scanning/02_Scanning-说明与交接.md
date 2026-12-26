@@ -17,7 +17,7 @@
 - 门禁失败带因拒绝：达成｜无 ring/无标定时 configure/start 返 fail 不崩、装配失败自清理拒启
 - 无标定/两表全空拒绝启动：部分达成｜无标定拒启已证（configure/start 返 fail）；激光温度表全档无 mapData 时空表走同行配对旁路不拒启——与「两表全空拒绝启动」相悖〔待核·目标待人定稿〕
 - GBA 失败沿初值重融合兜底：部分达成｜有什么：stop() runFinalBA 构造 07 GlobalOptimObject（冻结→GBA＋位姿图→重融合→解冻推修正云）；261206 起终版激光云随带视线法线入仓（关闭会话后的显示带着色）；261220 起终版点云来源可选 TSDF（07 收工选源，config `pointcloud_fusion.finalCloud`，代码缺省首点；见日志同日条），同日起收工构网格长自动定档（07，`zg_orig_fusion.autoFitGrid`，防 0.1 mm 大扫描终版点云被 Z6 表容量静默截断）；缺：失败兜底分支无明证、GBA 迭代=0 降级根因待查（问题段〔待定〕）
-- 扫描中数据点云来源可选 TSDF（261222 二期步骤 2，07 实现）：达成｜`operators.pointcloud_fusion.liveCloud`（源码配置缺省 `firstpoint`；`"tsdf"`＝扫描中的仓库会话层／点云计数／显示取 07 数据 TSDF 快照）；本目录不读该键、链路不变——关闭会话的终版点云仍由 `finalCloud` 决定（261220 一期）。真机目视验证未做（见 07 说明问题段）〔待核·目标待人定稿〕
+- 扫描中数据点云来源可选 TSDF（261222 二期步骤 2，07 实现）：达成｜`operators.pointcloud_fusion.liveCloud`（源码配置缺省 `firstpoint`；`"tsdf"`＝扫描中的仓库会话层／点云计数／显示取 07 数据 TSDF 快照）；本目录不读该键、链路不变——关闭会话的终版点云仍由 `finalCloud` 决定（261220 一期）。真机目视验证已通过（261226 第三趟，见 07 说明问题段）〔待核·目标待人定稿〕
 - 五类 L4 产物全落盘：达成｜artifacts/ 五类：poses_optimized／markers_gba／session_meta／scan_laser_final.ply／scan_obs_checkpoint.dat（兼崩溃恢复链）
 - 采集启停只认硬件按键（M 键电报）：达成｜app 侧 armScanSession 备会话不启采、开扫归设备 M 键
 - 自身不算帧：达成｜帧处理移交 07 ScanPipeline（旧 scanLoop 五 Stage 退役）；记账只记数值不碰帧
@@ -30,7 +30,7 @@
 
 ## 4. 日志
 
-- 261222｜扫描中数据点云来源透传说明（07 实现；二期步骤 2「并行过渡」，设计 `docs/plans/2026-12-20-点云融合切换TSDF-二期-design.md` §6）：`operators.pointcloud_fusion.liveCloud`（`"tsdf"`＝扫描中的仓库会话层／点云计数／显示取 07 数据 TSDF 快照；`"firstpoint"`＝现役首点代表制，源码配置缺省）；关闭会话的终版点云仍由 `finalCloud` 决定（261220 一期），本目录链路不变。261226 真机两趟（`liveCloud=tsdf`）：停采全量快照入仓 89,700／99,560 点，收工终版走 TSDF 构网顶点 55,882／61,531 点；「扫描中实时增长」未目视验证（本机扫描时隐藏点云层，见 07 说明问题段）｜人工触发·AI 实施｜规范 §2.3
+- 261222｜扫描中数据点云来源透传说明（07 实现；二期步骤 2「并行过渡」，设计 `docs/plans/2026-12-20-点云融合切换TSDF-二期-design.md` §6）：`operators.pointcloud_fusion.liveCloud`（`"tsdf"`＝扫描中的仓库会话层／点云计数／显示取 07 数据 TSDF 快照；`"firstpoint"`＝现役首点代表制，源码配置缺省）；关闭会话的终版点云仍由 `finalCloud` 决定（261220 一期），本目录链路不变。261226 真机两趟（`liveCloud=tsdf`）：停采全量快照入仓 89,700／99,560 点，收工终版走 TSDF 构网顶点 55,882／61,531 点；「扫描中实时增长」261226 第三趟目视验证通过（83 次节流推送、间隔中位 228 ms、快照 14.3 万→96.4 万点单调增长；见 07 说明问题段）｜人工触发·AI 实施｜规范 §2.3
 - 261220｜收工定档三键透传（07 实现；二期步骤 1，设计 `docs/plans/2026-12-20-点云融合切换TSDF-二期-design.md` §5）：`runFinalBA` 装配 `GlobalOptimObject::Config` 时多取 `pipeline_->zgOrigFusionAutoFitGrid()`／`zgOrigFusionGridBudgetSlots()`／`zgOrigFusionGridMaxFactor()`（07 `ScanPipeline::start` 读 `zg_orig_fusion.autoFitGrid/gridBudgetSlots/gridMaxFactor`，代码缺省 开／4,500 万／8）；本目录其余链路不变。效果：0.1 mm 档扫大物体时收工构网自动降到装得下的格长，终版点云不再被 Z6 表容量静默截断（点距可能变粗，日志有「终局构网格长定档」行）｜验证：02 编入 exe；全量 ctest 见 07 说明同日条；真机待人工（只跑 Release）｜人工触发·AI 实施｜规范 §2.3
 - 261220｜终版点云来源透传＋入仓日志带来源（07 实现终版选源；人工指令「不是就切换成 TSDF 融合」→ 法线口径改定 B「用真表面法线」；未提交）：`runFinalBA` 装配 `GlobalOptimObject::Config` 时取 `pipeline_->pointcloudFinalMode()`（07 `ScanPipeline::start` 读 `config/fivechain_operators.json` 的 `pointcloud_fusion.finalCloud`，代码缺省 `firstpoint`；源码配置 `"tsdf"`，运行副本未动）；`out.laserXyzFinal/laserNrmFinal` 此后可能是 TSDF 构网顶点＋真表面法线（`out.finalCloudFromTsdf` 为真时），本目录「编辑排除→飞点过滤→`pushSessionCloud`→`setSessionCloudNormals`」链路不变；入仓日志改为 `[终局遍] 激光终版入仓: N 点（来源=TSDF 构网顶点／首点重放；替换 C 线中间版）`｜行为差异：终版点数≈Z6 顶点数（12-19 08:45 趟 0.3 mm：首点 ≈289,143 → Z6 顶点 136,662）；关闭会话后的显示变真实明暗；后处理输入与定向参考变为真表面法线（逐点翻成朝最近采集光心）｜验证：02 编入 exe、无自动化测试；全量 ctest 140/140（Release）；真机待人工（只跑 Release；运行副本须先加 `pointcloud_fusion` 节，否则仍走首点）｜人工触发·AI 实施｜规范 §2.3
 - 261213｜二进制流式终局落盘、增量编辑排除转发与终局飞点过滤 1000× 提速（已提交推送 `78f03c4`、`7ec33bd`）：
