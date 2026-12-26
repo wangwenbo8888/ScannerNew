@@ -118,7 +118,9 @@
       "_c_maxLongAxis": "形状闸：长轴上限 px（0=不启用）",
       "maxLongAxis": 40.0,
       "_c_minRoundness": "形状闸：椭圆度下限（0=不启用）",
-      "minRoundness": 0.7
+      "minRoundness": 0.7,
+      "_c_retryRoundOnShapeFail": "【261205 真机测试打开；261226 人工裁定同步为生产口径——运行副本自 261205 起一直开着，历经多轮真机】形状闸（长轴上下限/圆度）拒后用形状受限候选补做第二遍；打开后从严门①生效（有效标志点两目内点率须 ≥0.65）。代码缺省关（配置缺键＝关）",
+      "retryRoundOnShapeFail": true
     },
     "marker_match": {
       "_": "标记点链⑥·双目中心匹配（CPU，⚠ snake_case 键！y 窗唯一性制）",
@@ -174,7 +176,9 @@
       "_c_ringPointsForViz": "可视化合成圆环点数",
       "ringPointsForViz": 36,
       "_c_collectStatistics": "统计开关（拒因直方图）",
-      "collectStatistics": true
+      "collectStatistics": true,
+      "_c_geomFallback": "【261205 真机测试打开；261226 人工裁定同步为生产口径——运行副本自 261205 起一直开着，历经多轮真机】几何一致校验兜底（conic 被拒的左右椭圆按行差≤1.5px 唯一配对＋视差反推半径与标称一致才补收），叠加从严门控（人工裁决「宁可错杀，不能放一个错误进来」）：两目内点率≥0.65／左右目椭圆一对一／须有锚（同帧圆性有效点）且深度在锚深度 0.6~1.5 倍内，无锚不补收。补收的标志点与原检验认的一视同仁进地图（地图身份只看位置，见 map_identity）。⚠ 长轴下限保持 15 不得再降（261205 15:28/15:46 两趟本开关叠加长轴下限 15→10 曾把激光亮斑认成标志点）。代码缺省关（配置缺键＝关）",
+      "geomFallback": true
     },
     "optical_flow_fuse": {
       "_": "配准①·光流配准主路径（CPU）；失败→重锁（relockEnabled）→frame_fuse 兜底→hold",
@@ -259,9 +263,9 @@
       "keepChainAlive": true
     },
     "tracking_recovery": {
-      "_": "261206 定位断档的恢复与补帧（21:11 真机趟：定位成功 42%、断档占 58% 的时间、62% 激光点被丢）。四项各自独立，缺省全关＝行为不变。每次启动日志 [FC-RECOVERY] 打印生效值。改后重启软件生效",
+      "_": "261206 定位断档的恢复与补帧（21:11 真机趟：定位成功 42%、断档占 58% 的时间、62% 激光点被丢）。各项独立。261226 人工裁定：源码配置同步真机验证态——relockEveryFrame／laserReplay／weakMapReanchor 开（此前只有运行副本开着，按源码部署会缺少这些稳定性开关；laserReplay 关着时关闭会话没有激光终版）；gapFill 仍关。每次启动日志 [FC-RECOVERY] 打印生效值。改后重启软件生效",
       "_c_relockEveryFrame": "断档急切重定位。false＝原有行为：连续丢失超过 15 帧后，对地图重新定位的快路径停手、慢路径每 3 帧才试一次；true＝只要当前帧有效标志点 ≥4 个就每帧都试。只改「试不试」，不改「收不收」——验收门不变（匹配 ≥4 点、误差 <2mm、跳变门）。21:11 趟诊断帧里 66 帧是想试却被节流的。代价：断档中每帧多重定位一次（毫秒级）",
-      "relockEveryFrame": false,
+      "relockEveryFrame": true,
       "_c_gapFill": "断档补帧。true＝定位断档期间有激光点的帧先缓存，跟踪恢复时按「上一次成功位姿 → 本次成功位姿」的插值位姿把这一段补融合进点云（假设这段时间近似匀速）；false＝原有行为：断档帧的激光点直接丢弃。断档超过 gapFillMaxFrames 帧则整段不补。日志 [FC-GAPFILL] 每次补帧一条（帧范围、点数），停机有一条会话合计",
       "gapFill": false,
       "_c_gapFillMaxFrames": "补帧的断档帧数上限。22 帧/秒时 45 帧≈2 秒。调大：更长的断档也补，但那段时间运动可能变向，插值位姿不准＝补出来的点错位；调小：更保守",
@@ -271,9 +275,17 @@
       "_c_gapFillMaxTransMm": "补帧运动门——断档两端位姿的相对平移上限（mm），与 gapFillMaxRotDeg 同时判、任一超限即不补。定档依据同上：平移 <3mm 的断档孤立点 1.1%、3~10mm 6.3%、10~30mm 13.8%、≥30mm 58%。0＝平移不限。改后重启软件生效",
       "gapFillMaxTransMm": 5.0,
       "_c_laserReplay": "激光重放原料。true＝每帧激光点在缓存里留一份，关闭会话做全局优化时用优化后的位姿把全部激光点重新融合一遍，替换扫描中实时融合的点云（终版里的漂移和断口被校正）；false＝原有行为：终版激光云就是扫描中实时融合的那份。代价：内存约每帧 36KB（140 秒一趟约 110MB，上限 10GB）；关闭会话多等一段重放时间；观测检查点文件随之变大。日志 [GlobalOptim] 激光重放…",
-      "laserReplay": false,
+      "laserReplay": true,
       "_c_fuseFailDump": "重定位失败现场落盘份数。>0＝有效标志点 ≥4 个却对地图重定位失败时，把算子的输入输出写到 diagnostics/fc_fuse_fail/（每份几 KB），用于离线精确复现失败原因；0＝不落盘",
-      "fuseFailDump": 0
+      "fuseFailDump": 0,
+      "_c_weakMapReanchor": "弱地图重锚（261211；261226 人工裁定同步进源码配置）。true＝首帧只锁进很少标志点（不超过 weakMapMaxSize 个）后，连续 weakMapHoldSeconds 秒没有一次配准成功、融合云里还没有任何激光点、且当前帧有效标志点不少于 weakMapMinValidPts 个时，丢掉这份弱地图，以当前帧重新建图（新世界系）；false＝原有行为：一直试着对旧地图重定位。背景：17:39 趟首帧锁入 4 个点后 755 帧只成功 1 帧——地图只有 4 个点、重定位要配上 4 个，少一个就永远接不上。代价：重锚那一刻换了世界系，之前几帧的观测作废（前提是融合云为空，所以没有点云损失）。日志 [FC-REANCHOR] 每次重锚一条。改后重启软件生效",
+      "weakMapReanchor": true,
+      "_c_weakMapHoldSeconds": "距上一次成功配准多少秒才允许重锚（秒，0.5~60）。给正常的重定位留足时间",
+      "weakMapHoldSeconds": 3.0,
+      "_c_weakMapMaxSize": "地图点数不超过多少才算「弱地图」（4~64）",
+      "weakMapMaxSize": 5,
+      "_c_weakMapMinValidPts": "当前帧有效标志点不少于多少个才值得拿它重建地图（4~64）——比首帧门槛高，避免再次建成弱地图",
+      "weakMapMinValidPts": 6
     },
     "laser_extractor": {
       "_": "【261212 移植】激光中心提取器总开关（重启软件生效）。选择用哪一种激光提取算子；也可用环境变量 JMW_EXTRACTOR 临时覆盖。",
@@ -505,9 +517,10 @@
       "maxDepth": 550,
       "_c_deviceId": "GPU 卡号",
       "deviceId": 0,
-      "linePlaneGateMm": 15,
-      "_c_lineContinuityGate": "261213 沿单条激光线 3D 深度连续性切段门（源码默认 false＝零回归）：按 lineId 分桶沿线检测 3D 跳变，切段并剔除孤立短碎段，专杀台阶单目遮挡错配与反光碎段且不误杀 30~50mm 高立体工件；开启时建议将 linePlaneGateMm 设 0",
-      "lineContinuityGate": false,
+      "_c_linePlaneGateMm": "261030 飞线门：剔除离整帧主平面超过该距离的已重建点（mm；0＝关）。261226 人工裁定同步为 0——沿线连续性门（lineContinuityGate）的文档要求开启时把它设 0；15 mm 时会剔掉 29%~42% 的已重建点（261213 记录，误杀多），运行副本／真机验证态一直是 0",
+      "linePlaneGateMm": 0,
+      "_c_lineContinuityGate": "261213 沿单条激光线 3D 深度连续性切段门：按 lineId 分桶沿线检测 3D 跳变，切段并剔除孤立短碎段，专杀台阶单目遮挡错配与反光碎段且不误杀 30~50mm 高立体工件；开启时 linePlaneGateMm 须为 0。261226 人工裁定同步为生产口径 true（与运行副本／真机验证态一致；代码缺省 false＝零回归）",
+      "lineContinuityGate": true,
       "_c_lineJumpMm": "沿线相邻点 3D 欧氏跳变切段阈值（mm，默认 3.5）",
       "lineJumpMm": 3.5,
       "_c_lineMinRunPts": "沿线连续子段最少保留点数（少于此值的孤立短碎段剔除，默认 8）",
