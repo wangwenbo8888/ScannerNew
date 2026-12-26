@@ -22,7 +22,10 @@
 
 using Scanner::device::TvPulseClock;
 
-static constexpr uint64_t kT = 7693700;   // 真机实测触发周期（ns，130 fps）
+static constexpr uint64_t kT = 8000000;    // 触发周期（ns）：261226 人工把帧率 130→125（原因：130 fps 的帧间隔时间
+                                           // 不是固定值——1000/130≈7.69 ms；125 fps 固定 8 ms）后取标称 8 ms。125 fps 的
+                                           // 真机实测值待复测后校正（130 fps 时实测 7,693,700）——算法按传入周期算，
+                                           // 用例不依赖具体值
 
 TEST(TvPulseClock, FirstFrameAnchorsAtZero) {
     TvPulseClock c;
@@ -168,7 +171,7 @@ TEST(TvPulseClock, StepReportsWhyAndDelta) {
 // 最多 16 帧后自估窗口填满才纠正；改帧率通常伴随触发重配（长间隔→重锚→重新预热），不落在此列。
 // ---------------------------------------------------------------------------
 TEST(TvPulseClock, BurstyLossPatternOfTheRealMachineNeverMisleadsTheClock) {
-    const uint64_t kN = 200000ull;          // 每个种子的脉冲数（130 fps 下约 25 分钟）
+    const uint64_t kN = 200000ull;          // 每个种子的脉冲数（125 fps 下约 26.7 分钟）
     const uint64_t kPre = 64;               // 时钟锚定前，相机回调已在跑的脉冲数
     int extPolluted = 0, slips = 0, wrongParity = 0;
     for (const uint64_t seed : {20261207ull, 1ull, 2ull, 3ull, 5ull, 11ull}) {

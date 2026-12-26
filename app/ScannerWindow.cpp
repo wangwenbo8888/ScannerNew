@@ -346,9 +346,10 @@ void ScannerWindow::onStartScanner()
     // 经 setParam 记账，采集中变更即全参重发）
     const int expose = ui.horizontalSlider_ExposeTime->value();
     dm->setParam("exposure", expose, Scanner::device::ParamEntry::Source::Ui);
-    // 261110 定版：帧率 160→130——相机问题现最大采集帧率 130（账本默认/上限同值，
-    // 08 makeParamSpecs 同源）；此处重申防旧持久化账本残留 160 回落
-    dm->setParam("freqHz", 130.0, Scanner::device::ParamEntry::Source::Ui);
+    // 261226 人工定版：帧率 130→125。原因：130 fps 的帧间隔时间不是固定值（1000/130≈7.69 ms，不是整数
+    // 毫秒）；125 fps 的间隔固定为 8 ms。账本默认/上限同值（08 makeParamSpecs 同源）；此处重申防旧持久化
+    // 账本残留 130/160 回落（前史：261110 定版 130＝相机问题现最大采集帧率；更早 160）
+    dm->setParam("freqHz", 125.0, Scanner::device::ParamEntry::Source::Ui);
 
     // 帧出口接线 + 采集启动（门面 startCapture 内含 N10 启采与相机开流；
     // 帧回调双投递——预览 FrameBuffer ＋ 扫描会话环（02 pushSessionFrame：
