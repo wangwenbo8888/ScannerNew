@@ -10,6 +10,7 @@
 #include "pipelines/globaloptim/marker_live_summary.h"
 #include "pipelines/globaloptim/zg_mesh_ply.h"
 #include "pipelines/globaloptim/tsdf_grid_budget.h"   // 261220 收工定档
+#include "pipelines/globaloptim/replay_count_frames.h"   // 261226：重放投喂判定结果＋数格枚举（纯逻辑）
 #include "zg/zg_types.h"
 #include "zfo/zfo_inputs.h"   // 261212 P17：Z6 喂帧前按扫描线串点（否则 98% 点被阶段 2 判无邻点丢弃）   // 被拒绝的优化位姿下标志点按 id 汇总
 #include <cuda_runtime.h>   // cudaMemcpy（终版激光 host 下载）
@@ -1181,17 +1182,8 @@ Scanner::Result GlobalOptimObject::runLocked(FrameObsAccumulator& obsAcc,
             }
             // 261220 收工定档：数格 pass 与重放 pass 共用同一套「本帧投不投、投哪些点」判定——
             // 只判定、不过账（数格 pass 不能污染重放 pass 的统计量）。改投喂规则只改这一处。
-            struct ReplayFramePrep {
-                const std::vector<float>* xyz = nullptr;   // 将投喂的点（可能指向 keptXyz）
-                const double* R = nullptr;
-                double t[3] = {0.0, 0.0, 0.0};
-                bool dzApplied = false;                     // 本帧做了 dz 对齐
-                bool dzNoData = false;                      // 开了 dz 对齐但本帧无可用 dz
-                bool editDropped = false;                   // 有原料点被删除账本过滤掉
-                size_t editDroppedCount = 0;
-                bool editEmpty = false;                     // 整帧原料都在被删格里
-            };
-            enum class ReplayFrameSkip : uint8_t { None, Quarantined, NoSlot, Gated, DzDropped };
+            // 判定结果与跳过原因的类型在 replay_count_frames.h（261226：数格枚举也挪了过去——
+            // 有未定案删除时只数到 1 帧的那个 bug 出在这里，见该头文件说明）
             auto prepReplayFrame = [&](size_t i, ReplayFramePrep& p) -> ReplayFrameSkip {
                 if (i < healthRes.quarantined.size() && healthRes.quarantined[i]) {
                     return ReplayFrameSkip::Quarantined;     // 261212 BA 后逐帧体检隔离帧
@@ -1279,10 +1271,7 @@ Scanner::Result GlobalOptimObject::runLocked(FrameObsAccumulator& obsAcc,
                         std::vector<std::vector<float>> keptStore;
                         countFrames.reserve(snap.obs.size());
                         size_t countPts = 0;
-                        ReplayFramePrep prep;
-                        for (size_t i = 0; i < snap.obs.size(); ++i) {
-                            if (prepReplayFrame(i, prep) != ReplayFrameSkip::None) continue;
-                            if (prep.xyz->empty() || prep.editEmpty) continue;
+                        forEachCountedFrame(snap.obs.size(), prepReplayFrame, [&](const ReplayFramePrep& prep) {
                             TsdfCountFrame cf;
                             if (prep.xyz == &keptXyz) {
                                 keptStore.push_back(*prep.xyz);
@@ -1295,7 +1284,7 @@ Scanner::Result GlobalOptimObject::runLocked(FrameObsAccumulator& obsAcc,
                             std::copy(prep.t, prep.t + 3, cf.t);
                             countPts += static_cast<size_t>(cf.n);
                             countFrames.push_back(cf);
-                        }
+                        });
                         TsdfGridBudgetConfig bc;
                         bc.budgetSlots = std::max<long long>(1LL, cfg_.zgOrigFusionGridBudgetSlots);
                         bc.maxFactor = cfg_.zgOrigFusionGridMaxFactor;

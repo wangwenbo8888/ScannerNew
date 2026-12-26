@@ -25,6 +25,7 @@
 #include "pipelines/pointcloud_final_source.h"   // 261220 终版点云来源（纯逻辑）
 #include "pipelines/globaloptim/gba_pose_gate.h"
 #include "pipelines/globaloptim/tsdf_grid_budget.h"   // 261220 收工定档（纯逻辑）
+#include "pipelines/globaloptim/replay_count_frames.h"   // 261226 重放投喂判定结果＋数格枚举（纯逻辑）
 #include "pipelines/globaloptim/laser_edit_exclusion.h"   // 激光编辑排除（按来源帧）
 #include "pipelines/globaloptim/laser_pose_consistency.h"   // 激光重放位姿一致性门（体素膨胀）
 #include "pipelines/globaloptim/marker_live_summary.h"      // 实时位姿下按 id 汇总标志点
@@ -261,6 +262,39 @@ TEST(TsdfGridBudgetTest, BandFactorScalesNarrowCountAgainstBudget) {
         EXPECT_DOUBLE_EQ(chooseTsdfGrid(0.5, makeGridFrames(0.0, 10.0, 0.0, 10.0, 0.5), cfg, &trace), 0.5)
             << "bandFactor=" << bad << " 视同 1";
     }
+}
+
+// 261226 真机第 3 趟：有未定案圈选删除时，数格只数到 1 帧（实放 959 帧）——数格循环把 prep 写在循环外，
+// 「整帧被删空」的标志从第一帧起一直带着，后面全被当成空帧。本用例锁住「标志不跨帧残留」：
+// 序列＝未删／整帧被删空／未删／跳过／部分被删／跳过／未删 → 必须数到 4 帧（0、2、4、6）
+TEST(ReplayCountFramesTest, FlagsDoNotLeakAcrossFrames) {
+    using Scanner::pipeline::ReplayFramePrep;
+    using Scanner::pipeline::ReplayFrameSkip;
+    using Scanner::pipeline::forEachCountedFrame;
+    const std::vector<float> raw = {1, 2, 3, 4, 5, 6};     // 未删帧：2 个点
+    const std::vector<float> kept = {7, 8, 9};             // 过滤后的帧：1 个点
+    size_t cur = 0;
+    auto prepFn = [&](size_t i, ReplayFramePrep& p) -> ReplayFrameSkip {
+        cur = i;
+        p.R = nullptr;
+        switch (i) {
+            case 1: p.xyz = &kept; p.editDropped = true; p.editDroppedCount = 9; p.editEmpty = true; break;
+            case 3:
+            case 5: return ReplayFrameSkip::Gated;
+            case 4: p.xyz = &kept; p.editDropped = true; p.editDroppedCount = 3; break;
+            default: p.xyz = &raw; break;
+        }
+        return ReplayFrameSkip::None;
+    };
+    std::vector<size_t> frames;
+    size_t pts = 0;
+    forEachCountedFrame(7, prepFn, [&](const ReplayFramePrep& p) {
+        frames.push_back(cur);
+        EXPECT_FALSE(p.editEmpty) << "被删空的帧不该交给 store";
+        pts += p.xyz->size() / 3;
+    });
+    EXPECT_EQ(frames, (std::vector<size_t>{0, 2, 4, 6}));
+    EXPECT_EQ(pts, 7u) << "2＋2＋1＋2 个点";
 }
 
 // —— 假场景推送：记录冻结序列与修正点云句柄 ——
