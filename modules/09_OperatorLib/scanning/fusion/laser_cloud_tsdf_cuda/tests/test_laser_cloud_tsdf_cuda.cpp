@@ -176,12 +176,29 @@ TEST(LaserCloudTsdfCuda, FrameOrderIndependent) {
 // Task 3：区域擦除＋自适应降档
 // ============================================================
 
-// 8) 区域擦除：擦掉 x≈-3 的一条带后，提取结果里没有 x∈(-5.5,-0.5) 的点；再喂同位置可重起
+// 8) 区域擦除：擦掉 x∈[-5.5,-0.5] 的一条带后，提取结果里带内没有点；再喂同位置可重起——且重起后
+//    必须重新提取得出带内的点（261226 补强：只数槽数不够——重扫把同键活槽重建在墓碑之后，
+//    提取查找必须能越过墓碑，否则擦除过的区域在本会话里永远出不了表面点）
 TEST(LaserCloudTsdfCuda, EraseRegionsThenRescan) {
     LaserCloudTsdfCuda op(smallParams(1.0f));
     feed(op, planePts(0.5));
-    std::vector<float> region;                       // x=-3 的一列位置
-    for (double y = -6.0; y <= 6.0; y += 0.5) region.insert(region.end(), {-3.f, static_cast<float>(y), kPlaneZ});
+    auto inBandOf = [](const std::vector<float>& xyz) {
+        size_t n = 0;
+        for (size_t i = 0; i < xyz.size(); i += 3)
+            if (xyz[i] > -5.5f && xyz[i] < -0.5f) ++n;
+        return n;
+    };
+    std::vector<float> xyz0;
+    ASSERT_TRUE(op.extractAndDownload(xyz0, nullptr, cv::cuda::Stream()).success);
+    const size_t band0 = inBandOf(xyz0);
+    ASSERT_GT(band0, 0u) << "前提：擦除前带内有表面点";
+    // 区域＝带内整片位置（与产线「圈选删除一片表面」同形）：带上每个角点的 ±z 邻层也在擦除范围内——
+    // 重扫后新活槽的各个邻角都排在墓碑之后，提取查找必须能越过墓碑才找得到
+    //（只擦一列时邻层未擦、零交叉仍可成——261226 首版补强就是这样漏掉变异的）
+    std::vector<float> region;
+    for (double y = -6.0; y <= 6.0; y += 0.5)
+        for (double x = -5.5; x <= -0.5; x += 0.5)
+            region.insert(region.end(), {static_cast<float>(x), static_cast<float>(y), kPlaneZ});
     const size_t removed = op.eraseRegions(region, 4.0f, cv::cuda::Stream());
     EXPECT_GT(removed, 0u);
     std::vector<float> xyz;
@@ -192,6 +209,11 @@ TEST(LaserCloudTsdfCuda, EraseRegionsThenRescan) {
     const size_t before = op.GetSlotCountInUse();
     feed(op, planePts(0.5));
     EXPECT_GT(op.GetSlotCountInUse(), before) << "擦掉的格被重扫后重起";
+    // 07 门控用例 PauseResumeKeepsChainAlive 的离线对应：「删除定案→重扫，被删区域长不出来」
+    std::vector<float> xyz2;
+    ASSERT_TRUE(op.extractAndDownload(xyz2, nullptr, cv::cuda::Stream()).success);
+    EXPECT_GE(inBandOf(xyz2), band0 / 2) << "重扫后被擦带内应重新出表面点（擦除前 " << band0 << " 个）";
+    EXPECT_GE(xyz2.size(), xyz.size()) << "重扫后表面点不少于擦除后";
 }
 
 // 9) 自适应降档：小表＋高负载 → Finish 触发格长×2、占用回落、降档后仍能提取同一平面

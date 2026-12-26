@@ -129,15 +129,17 @@ __global__ void integrateKernel(TsdfParamsDev p) {
 }
 
 // ---------------- 提取 ----------------
-/// 查角点 (x,y,z) 的 w：存在且非墓碑 → true（读者不取锁：积分线程持锁写入的 w 可能略旧，预览可接受）
+/// 查角点 (x,y,z) 的 w：存在且非墓碑 → true（读者不取锁：积分线程持锁写入的 w 可能略旧，预览可接受）。
+/// 墓碑视同「不是本键」、继续探测——擦除后重扫会在更靠后的空槽重建同键活槽；遇到墓碑就判「找不到」
+/// 会让擦除过的区域在本会话里永远出不了表面点（261226 三期全切实施中发现：07 门控用例
+/// PauseResumeKeepsChainAlive「删除定案→重扫，球内只剩 4 点」；人工「可以改」后修）
 __device__ __forceinline__ bool lookupW(const TsdfParamsDev& p, int x, int y, int z, float& w) {
     const unsigned long long key = packKey(x, y, z);
     size_t pos = static_cast<size_t>(hashKey(key)) & (p.capacity - 1);
     for (int probe = 0; probe < kMaxProbe; ++probe) {
         const unsigned long long cur = readKey(p.keys, pos);
         if (cur == 0ull) return false;
-        if ((cur & kKeyMask) == key) {
-            if (cur & kDead) return false;
+        if ((cur & kKeyMask) == key && !(cur & kDead)) {
             w = p.w[pos];
             return true;
         }
