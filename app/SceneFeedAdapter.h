@@ -63,7 +63,7 @@ public:
     void pushLiveMesh(Scanner::pipeline::LiveMeshHandle mesh) override;
     void clearLiveMesh() override;
     void setLiveMeshVisible(bool visible) override;
-    /// 261212 收工成品三角网格推送（Z6 原版复刻构网直接上屏）
+    /// 261212 收工成品三角网格推送（原 Z6 原版复刻构网直接上屏；261226 起为收工 TSDF＋MC 网格）
     void pushFinalMesh(std::shared_ptr<const std::vector<float>> verts,
                        std::shared_ptr<const std::vector<uint32_t>> tris) override;
 

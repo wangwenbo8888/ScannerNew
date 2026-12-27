@@ -8,11 +8,9 @@
 // ============================================================================
 #include "pipelines/globaloptim/GlobalOptimObject.h"
 #include "pipelines/globaloptim/marker_live_summary.h"
-#include "pipelines/globaloptim/zg_mesh_ply.h"
+#include "pipelines/globaloptim/final_mesh_ply.h"
 #include "pipelines/globaloptim/tsdf_grid_budget.h"   // 261220 收工定档
 #include "pipelines/globaloptim/replay_count_frames.h"   // 261226：重放投喂判定结果＋数格枚举（纯逻辑）
-#include "zg/zg_types.h"
-#include "zfo/zfo_inputs.h"   // 261212 P17：Z6 喂帧前按扫描线串点（否则 98% 点被阶段 2 判无邻点丢弃）   // 被拒绝的优化位姿下标志点按 id 汇总
 #include <cuda_runtime.h>   // cudaMemcpy（终版激光 host 下载）
 
 #include <algorithm>
@@ -42,7 +40,6 @@
 #include "scanning/fusion/tsdf_shell_mc_cuda/tsdf_shell_mc_cuda.h"       // 261226 收工「TSDF 接 MC」：带截断带 TSDF＋经典 MC
 #endif
 #ifdef JMW_BUILD_CUDA
-#include "live_mesh_api.h"
 #endif
 
 namespace Scanner::pipeline {
@@ -76,82 +73,11 @@ const char* qualityName(Scanner::QualityFlag q) {
 }
 
 #ifdef JMW_BUILD_CUDA
-/// 生产激光重放适配器：host xyz → GpuMat 上传 → 新 LaserCloudFuseCuda 融合
-/// （每次 run 新实例=重放语义；法线不随重放重估计——沿 C 线法线语义，如实注明）。
-/// 返回 false=本帧失败/异常（空/畸形输入、上传异常、融合失败——调用方聚合降级）
-/// 261226 三期全切：数据 TSDF 重放消费者（同日稍后收工「TSDF 接 MC」上线：本类只在 legacy 模式使用，
-/// 即 config global_optim.finalSource=legacy；mc 模式见下方 ShellMcReplayFuse）。持一张 LaserCloudTsdfCuda 重放表（与 Z6 同格长、关闭降档）；
-/// fuse：host→GpuMat 上传＋ExecuteDeferred＋Finish（同步流）；extract：零交叉表面点 host 下载。
-/// 降档关闭＝maxVoxelSize 设成等于格长（算子 validate 要求 maxVoxelSize ≥ voxelSize）。
-/// 算子附带的梯度法线不下载——终版法线由框架的 computeViewNormals 算（设计 §6.2）
-class TsdfReplayFuse final : public ILaserReplayFuse {
-public:
-    TsdfReplayFuse(float voxelSizeMm, size_t slotCount, size_t maxSurfacePoints, int minHitFrames)
-        : table_([voxelSizeMm, slotCount, maxSurfacePoints, minHitFrames] {
-              calib::LaserCloudTsdfCUDAParams p;
-              p.voxelSize = voxelSizeMm;
-              p.slotCount = slotCount;
-              p.minHitFrames = minHitFrames;
-              // 关闭降档：降档上限＝格长（finish 里「格长 < 上限」不成立即不降）。regridLoad 保持算子缺省
-              //——validate 要求它在 (0,1) 开区间，不能设 1.0
-              p.maxVoxelSize = voxelSizeMm;
-              p.maxSurfacePoints = maxSurfacePoints;
-              return p;
-          }()) {}
-
-    bool fuse(const std::vector<float>& xyz, const double R[9], const double T[3]) override {
-        if (xyz.empty() || xyz.size() % 3 != 0) return false;
-        try {
-            cv::Mat host(1, static_cast<int>(xyz.size() / 3), CV_32FC3,
-                         const_cast<float*>(xyz.data()));   // 视图（upload 只读）
-            cv::cuda::GpuMat dev;
-            dev.upload(host);                               // host→device（默认流同步）
-            auto r = table_.ExecuteDeferred(dev, matxFromArr9(R), vec3FromArr3(T), cv::cuda::Stream::Null());
-            if (r.success) r = table_.Finish();             // 同步流、读计数（表满标志在此）
-            if (!r.success) {
-                JMW_LOG_WARN("07-GlobalOptim", "[GlobalOptim] 数据 TSDF 重放融合失败: {}", r.message);
-                return false;
-            }
-            if (r.tableFull && !fullWarned_) {
-                fullWarned_ = true;
-                JMW_LOG_WARN("07-GlobalOptim",
-                    "[GlobalOptim] 数据 TSDF 重放表已满（格长 {}mm，占用 {} 槽）——终版可能截断",
-                    r.voxelSizeAfter, r.slotCountInUse);
-            }
-            return true;
-        } catch (const std::exception& e) {
-            JMW_LOG_WARN("07-GlobalOptim", "[GlobalOptim] 数据 TSDF 重放上传/融合异常: {}", e.what());
-            return false;
-        } catch (...) {
-            JMW_LOG_WARN("07-GlobalOptim", "[GlobalOptim] 数据 TSDF 重放上传/融合未知异常");
-            return false;
-        }
-    }
-
-    bool extract(std::vector<float>& xyzInterleaved) override {
-        xyzInterleaved.clear();
-        try {
-            return table_.extractAndDownload(xyzInterleaved, nullptr, cv::cuda::Stream::Null()).success
-                   && !xyzInterleaved.empty();
-        } catch (...) {
-            xyzInterleaved.clear();
-            return false;
-        }
-    }
-
-    size_t slotsInUse() const noexcept { return table_.GetSlotCountInUse(); }
-
-private:
-    calib::LaserCloudTsdfCuda table_;
-    bool fullWarned_ = false;
-};
-
-// 261226 收工「TSDF 接 MC」（设计 docs/plans/2026-12-26-收工TSDF接MC出点云-design.md §6.1）：
-// 带截断带 TSDF＋经典 Marching Cubes 的重放适配器（同一个逐帧接口）——mc 模式（缺省）的重放消费者。
+// 收工「TSDF 接 MC」重放适配器（设计 docs/plans/2026-12-26-收工TSDF接MC出点云-design.md §6.1）：
+// 带截断带 TSDF＋经典 Marching Cubes——261227 融合构网退役至两条线后收工唯一的重放消费者。
 //   extractMesh ＝ 网格（收工只抽这一次：顶点即终版点云，法线由框架的 computeViewNormals 算；三角推
-//                 3D 视图显示，zg_orig_fusion.enabled 时另落盘）
-//   extract     ＝ 同一张网格的顶点（编排不再调用；接口要求保留）
-// fuse 与 TsdfReplayFuse::fuse 同构：host 视图 → GpuMat 上传 → ExecuteDeferred → Finish（同步流）。
+//                 3D 视图显示，tsdf_shell_mc.exportMesh 时另落盘）
+// fuse：host 视图 → GpuMat 上传 → ExecuteDeferred → Finish（同步流）。
 // 降档兜底开着（见 shellMcParamsFor）：估算偏小时表将满 → 格长×2，网格完整但变粗。
 class ShellMcReplayFuse final : public ILaserReplayFuse {
 public:
@@ -186,13 +112,6 @@ public:
         }
     }
 
-    bool extract(std::vector<float>& xyzInterleaved) override {
-        std::vector<float> v;
-        std::vector<uint32_t> t;
-        if (!extractMesh(v, t)) return false;
-        xyzInterleaved = std::move(v);
-        return true;
-    }
 
     bool extractMesh(std::vector<float>& verts, std::vector<uint32_t>& tris) override {
         verts.clear();
@@ -203,7 +122,7 @@ public:
                 if (table_.truncated())
                     JMW_LOG_WARN("07-GlobalOptim",
                         "[GlobalOptim] 收工 TSDF＋MC 输出缓冲溢出（顶点上限 {} 三角上限 {}）——超出部分已丢弃，"
-                        "网格有空洞；可调小 zg_orig_fusion.gridBudgetSlots 或调大显存", table_.GetParams().maxVertices,
+                        "网格有空洞；可调小 tsdf_shell_mc.gridBudgetSlots 或调大显存", table_.GetParams().maxVertices,
                         table_.GetParams().maxTriangles);
                 return true;
             }
@@ -232,7 +151,7 @@ calib::TsdfShellMcCudaParams shellMcParamsFor(const GlobalOptimObject::Config& c
     calib::TsdfShellMcCudaParams p;
     p.voxelSize = static_cast<float>(gridMm);
     p.slotCount = fit.slotCount;
-    const double coarsest = cfg.zgOrigFusionCfg.grid * static_cast<double>(std::max(1, cfg.zgOrigFusionGridMaxFactor));
+    const double coarsest = cfg.shellMcRequestGridMm * static_cast<double>(std::max(1, cfg.shellMcGridMaxFactor));
     p.maxVoxelSize = static_cast<float>(std::max(gridMm, coarsest));
     p.truncFactor = cfg.shellMcTruncFactor;
     p.lateralFactor = cfg.shellMcLateralFactor;
@@ -245,10 +164,6 @@ calib::TsdfShellMcCudaParams shellMcParamsFor(const GlobalOptimObject::Config& c
     return p;
 }
 
-// 三级回退的第 2 级（Z6 构网顶点）在 mc 模式下入参给空——收工不构 Z6，恒不命中（人工裁定 3）
-const std::vector<float> kNoFloats;
-const std::vector<uint32_t> kNoUInt32s;
-const std::vector<double> kNoDoubles;
 #endif
 
 } // namespace
@@ -1233,38 +1148,18 @@ Scanner::Result GlobalOptimObject::runLocked(FrameObsAccumulator& obsAcc,
                 }
                 return ReplayFrameSkip::None;
             };
-            // 261212 Z6 原版融合复刻重放构网（operators.zg_orig_fusion.enabled，默认关）
-            std::unique_ptr<zfo::ZGOrigFusion> zgOrigEng;
-#ifdef JMW_BUILD_CUDA
-            std::unique_ptr<jmw::livemesh::LiveMeshGpuBuilder> gpuFinalMesh;
-#endif
-            std::vector<zfo::Pnf> zgOrigPnfBuf;
-            size_t zgOrigFedFrames = 0;
-            size_t zgOrigEligibleSeen = 0;
-            size_t zgOrigStride = 1;
-            // 261226 三期全切：Z6 GPU 构网器的顶点留作终版点云的回退（第 2 级，见下方 chooseFinalCloud）
-            std::vector<float> tsdfFinalVerts;
-            std::vector<uint32_t> tsdfFinalTris;
-            std::vector<double> tsdfCamCenters;   // 3*K：各已灌 Z6 帧实际使用的光心（回退顶点的视线法线用）
-            double gridUse = cfg_.zgOrigFusionCfg.grid;     // 重放表与 Z6 的格长：收工定档的结果；定档关／Z6 走 CPU＝请求格长
+            double gridUse = cfg_.shellMcRequestGridMm;         // 收工定档的结果；定档关＝请求格长
             std::vector<TsdfGridCandidate> trace;            // 定档候选（取该格长的估算槽数定重放表容量）
             std::vector<double> tsdfReplayCamCenters;       // 3*K：实际喂给重放表的各帧光心（终版视线法线用）
             size_t replayFedFrames = 0;                     // 重放消费者成功吃进的帧数（mc 模式日志用）
             double mcEstSlots = 0.0;                        // mc 模式：该格长的带内估算槽数（窄带估算×bandFactor；日志用）
-            // 261226 收工「TSDF 接 MC」（设计 §6）：缺省（mc）＝带截断带 TSDF＋经典 MC、Z6 收工重放让位；
-            // global_optim.finalSource=legacy 回到本设计之前的行为。mc 模式下即使 zg_orig_fusion.enabled=false
-            // 也要定档与建表（终版点云必须出自 MC）；enabled 只管落盘
-            const bool mcMode = !cfg_.finalSourceLegacy;
-            if (cfg_.zgOrigFusionEnabled || mcMode) {
+            // 261226 收工「TSDF 接 MC」（设计 §6）：带截断带 TSDF＋经典 MC。261227 融合构网退役至两条线：
+            // legacy 回退开关与 Z6 收工重放已删，收工恒走这一条线——即使 exportMesh=false 也要定档与建表
+            //（终版点云必须出自 MC）；exportMesh 只管落盘
 #ifdef JMW_BUILD_CUDA
-                // Z6 走 GPU 后端，或 Z6 关但终版点云要 TSDF（Z6 开且 cpu 后端时不抢它的后端→终版走回退）；
-                // mc 模式进这里只为定档——Z6 构网器在下方不建
-                if (cfg_.zgOrigFusionUseGpu || mcMode) {
-                    // 261220 收工定档（设计 docs/plans/2026-12-20-点云融合切换TSDF-二期-design.md §5）：
-                    // 按将投喂的同一批帧数各候选格长的 TSDF 槽数，取装得下预算的最细格长。Z6 表到 85%
-                    // 容量会静默停建——0.1 mm 档扫大物体时终版点云会静默丢掉后扫的区域。
-                    // 只对 GPU 构网器生效（CPU 复刻件走自己的抽帧上限）。
-                    if (cfg_.zgOrigFusionAutoFitGrid) {
+            // 261220 收工定档（设计 docs/plans/2026-12-20-点云融合切换TSDF-二期-design.md §5）：
+            // 按将投喂的同一批帧数各候选格长的 TSDF 槽数，取装得下预算的最细格长（请求格长为上限）。
+                    if (cfg_.shellMcAutoFitGrid) {
                         // 枚举将投喂的帧（与重放同门）。被删除账本过滤过的帧，其点在共用缓冲
                         // keptXyz 里会被下一帧覆盖 → 拷一份稳定存储再记指针。
                         std::vector<TsdfCountFrame> countFrames;
@@ -1286,10 +1181,9 @@ Scanner::Result GlobalOptimObject::runLocked(FrameObsAccumulator& obsAcc,
                             countFrames.push_back(cf);
                         });
                         TsdfGridBudgetConfig bc;
-                        bc.budgetSlots = std::max<long long>(1LL, cfg_.zgOrigFusionGridBudgetSlots);
-                        bc.maxFactor = cfg_.zgOrigFusionGridMaxFactor;
-                        if (mcMode) bc.bandFactor = cfg_.tsdfBandFactor;   // 261226：带内体素数≈窄带的 bandFactor 倍
-                        if (mcMode) {
+                        bc.budgetSlots = std::max<long long>(1LL, cfg_.shellMcGridBudgetSlots);
+                        bc.maxFactor = cfg_.shellMcGridMaxFactor;
+                        bc.bandFactor = cfg_.tsdfBandFactor;   // 带内体素数≈窄带的 bandFactor 倍
                             // mc 模式每槽的显存口径是数据 TSDF 的好几倍（表＋MC 输出缓冲，见 vram_budget.h）：
                             // 槽数预算取「配置预算」与「显存预算换算值」的小者，定档一次到位
                             size_t vFreeB = 0, vTotalB = 0;
@@ -1305,9 +1199,8 @@ Scanner::Result GlobalOptimObject::runLocked(FrameObsAccumulator& obsAcc,
                             } else {
                                 cudaGetLastError();                  // 取不到显存：按配置预算定档，建表时再按预算拦
                             }
-                        }
                         const auto tc0 = std::chrono::steady_clock::now();
-                        gridUse = chooseTsdfGrid(cfg_.zgOrigFusionCfg.grid, countFrames, bc, &trace);
+                        gridUse = chooseTsdfGrid(cfg_.shellMcRequestGridMm, countFrames, bc, &trace);
                         out_.finalTsdfGridMm = gridUse;
                         const double countMs = std::chrono::duration<double, std::milli>(
                                                    std::chrono::steady_clock::now() - tc0).count();
@@ -1328,75 +1221,17 @@ Scanner::Result GlobalOptimObject::runLocked(FrameObsAccumulator& obsAcc,
                         JMW_LOG_INFO("07-GlobalOptim",
                             "[GlobalOptim] 终局构网格长定档: 请求 {:.2f}mm → 采用 {:.2f}mm｜候选{}｜"
                             "点={} 帧={} 数格耗时 {:.0f}ms",
-                            cfg_.zgOrigFusionCfg.grid, gridUse, cand, countPts, countFrames.size(),
+                            cfg_.shellMcRequestGridMm, gridUse, cand, countPts, countFrames.size(),
                             countMs);
                         if (!trace.empty() && trace.back().overBudget) {
                             JMW_LOG_WARN("07-GlobalOptim",
                                 "[GlobalOptim] 终局构网格长定档：最粗候选 {:.2f}mm 仍超预算（{} 万槽）——"
                                 "{}",
                                 gridUse, trace.back().slots / 10000,
-                                mcMode ? "收工 TSDF＋MC 表可能重放中表满（可调大 zg_orig_fusion.gridMaxFactor／gridBudgetSlots）"
-                                       : "Z6 表可能在重放中静默截断；可调大 zg_orig_fusion.gridMaxFactor／gridBudgetSlots");
+                                "收工 TSDF＋MC 表可能重放中表满（可调大 tsdf_shell_mc.gridMaxFactor／gridBudgetSlots）");
                         }
                     }
-                    if (!mcMode) {   // 261226 收工「TSDF 接 MC」：Z6 收工重放让位——mc 模式下不建 GPU 构网器
-                    try {
-                        auto gb = std::make_unique<jmw::livemesh::LiveMeshGpuBuilder>(
-                            static_cast<float>(gridUse),
-                            cfg_.zgOrigFusionMinHitFrames,
-                            cfg_.zgOrigFusionCarveSteps);
-                        if (gb->healthy()) {
-                            gpuFinalMesh = std::move(gb);
-                            JMW_LOG_INFO("07-GlobalOptim",
-                                "[GlobalOptim] Z6 GPU 全量帧终局构网已启用: grid={}mm minHitFrames={} carveSteps={} (stride=1 零抽帧) out={}",
-                                gridUse, cfg_.zgOrigFusionMinHitFrames,
-                                cfg_.zgOrigFusionCarveSteps, cfg_.zgOrigFusionOutPath);
-                        } else {
-                            JMW_LOG_WARN("07-GlobalOptim",
-                                "[GlobalOptim] GPU 终局构网初始化失败（回退 CPU Z6）: {}",
-                                gb->lastError());
-                        }
-                    } catch (const std::exception& e) {
-                        JMW_LOG_WARN("07-GlobalOptim",
-                            "[GlobalOptim] GPU 终局构网构造异常（回退 CPU Z6）: {}", e.what());
-                    }
-                    }
-                }
 #endif
-                // 未走 GPU 后端时，走原 CPU ZGOrigFusion（超 maxFrames 时均匀抽帧防耗时数十分钟）
-                bool useCpuZ6 = true;
-#ifdef JMW_BUILD_CUDA
-                if (gpuFinalMesh || mcMode) useCpuZ6 = false;   // mc 模式：Z6 收工重放让位（GPU／CPU 后端都不建）
-#endif
-                // 261220：Z6 关（只为终版点云构网）时不建 CPU 复刻件
-                if (useCpuZ6 && cfg_.zgOrigFusionEnabled && !mcMode) {
-                    if (cfg_.zgOrigFusionMaxFrames > 0) {
-                        size_t elig = 0;
-                        for (size_t i = 0; i < snap.obs.size(); ++i) {
-                            if (i < healthRes.quarantined.size() && healthRes.quarantined[i]) continue;
-                            const size_t sl = snap.obs[i].laserCacheSlot;
-                            if (sl == FrameObs::kNoLaserSlot || sl >= snap.laserFrames.size()) continue;
-                            if (snap.obs[i].laserFuse == 0) continue;
-                            ++elig;
-                        }
-                        const size_t cap = static_cast<size_t>(cfg_.zgOrigFusionMaxFrames);
-                        if (elig > cap) zgOrigStride = (elig + cap - 1) / cap;
-                    }
-                    try {
-                        zgOrigEng = std::make_unique<zfo::ZGOrigFusion>(cfg_.zgOrigFusionCfg);
-                        JMW_LOG_INFO("07-GlobalOptim",
-                            "[GlobalOptim] Z6 原版融合复刻（ZGOrigFusion）已启用: grid={}mm windowScale={} "
-                            "threads={} stride={} (maxFrames={}) out={}",
-                            cfg_.zgOrigFusionCfg.grid, cfg_.zgOrigFusionCfg.windowScale,
-                            cfg_.zgOrigFusionCfg.threads, zgOrigStride, cfg_.zgOrigFusionMaxFrames,
-                            cfg_.zgOrigFusionOutPath);
-                    } catch (const std::exception& e) {
-                        JMW_LOG_WARN("07-GlobalOptim",
-                            "[GlobalOptim] ZGOrigFusion 构造失败（跳过）: {}", e.what());
-                        zgOrigEng.reset();
-                    }
-                }
-            }
             out_.finalTsdfGridMm = gridUse;
             std::string replayTableDesc;                  // 已建重放表的描述（日志用；空＝测试注入或未建成）
             std::string replayTableWhy;                   // 重放表没建成的原因（显存不足／开关关闭／构造失败；带给 02 的回退原因）
@@ -1404,66 +1239,46 @@ Scanner::Result GlobalOptimObject::runLocked(FrameObsAccumulator& obsAcc,
                 double estSlots = 0.0;                    // 该格长的估算槽数（定档 trace；未定档＝未知）
                 for (const auto& c : trace)
                     if (std::fabs(c.gridMm - gridUse) < 1e-9) estSlots = static_cast<double>(c.slots);
-                if (mcMode && estSlots > 0.0)
-                    estSlots *= std::max(1.0, cfg_.tsdfBandFactor);   // 261226：带截断带的体素数≈窄带的 bandFactor 倍
+                estSlots *= std::max(1.0, cfg_.tsdfBandFactor);       // 带截断带的体素数≈窄带的 bandFactor 倍
                 mcEstSlots = estSlots;
                 if (estSlots > 0.95 * static_cast<double>(kMaxTsdfSlots))
                     JMW_LOG_WARN("07-GlobalOptim",
-                        mcMode ? "[GlobalOptim] 收工 TSDF＋MC 表将满：格长 {:.2f}mm 带内估算 {} 槽 > 2^26 的 95%——网格可能不完整"
-                               : "[GlobalOptim] 数据 TSDF 重放表将满：格长 {:.2f}mm 估算 {} 槽 > 2^26 的 95%——终版可能截断",
+                        "[GlobalOptim] 收工 TSDF＋MC 表将满：格长 {:.2f}mm 带内估算 {} 槽 > 2^26 的 95%——网格可能不完整",
                         gridUse, estSlots);
                 size_t freeB = 0, totalB = 0;
-                TsdfVramFit fit;
                 McVramFit mcFit;                          // 261226 收工「TSDF 接 MC」：表容量＋MC 输出缓冲
                 auto budgetWhy = [&]() {
-                    return std::string(mcMode ? "显存预算内建不起收工 TSDF＋MC 表（空闲 "
-                                              : "显存预算内建不起重放表（空闲 ")
+                    return std::string("显存预算内建不起收工 TSDF＋MC 表（空闲 ")
                            + std::to_string(freeB >> 20) + "/" + std::to_string(totalB >> 20) + " MB）";
                 };
                 std::string why;                          // 第 1 级不可用的原因
                 bool withinBudget = false;
-                if (mcMode && !cfg_.shellMcEnabled) {
+                if (!cfg_.shellMcEnabled) {
                     why = "收工 TSDF＋MC 已关闭（config tsdf_shell_mc.enabled=false）";
                 } else if (cudaMemGetInfo(&freeB, &totalB) != cudaSuccess) {
                     cudaGetLastError();
                     why = budgetWhy();
                 } else {
-                    withinBudget = mcMode
-                        ? chooseMcCapacityWithinBudget(estSlots, freeB, totalB, mcFit)
-                        : chooseTsdfCapacityWithinBudget(tsdfSlotsForEstimated(estSlots),
-                                                         cfg_.tsdfMaxSurfacePoints, freeB, totalB, fit);
+                    withinBudget = chooseMcCapacityWithinBudget(estSlots, freeB, totalB, mcFit);
                     if (!withinBudget) why = budgetWhy();
                 }
                 if (withinBudget) {
                     try {
-                        if (mcMode) {
-                            // 261226 收工「TSDF 接 MC」：带截断带 TSDF＋经典 MC 的重放表
-                            replayLaser_ = std::make_unique<ShellMcReplayFuse>(shellMcParamsFor(cfg_, gridUse, mcFit));
-                            replayTableDesc = std::to_string(mcFit.slotCount) + " 槽（带内估算 "
-                                              + std::to_string(static_cast<long long>(estSlots)) + "，顶点上限 "
-                                              + std::to_string(mcFit.maxVertices) + "，三角上限 "
-                                              + std::to_string(mcFit.maxTriangles) + "）";
-                        } else {
-                            replayLaser_ = std::make_unique<TsdfReplayFuse>(
-                                gridUse, fit.slotCount, fit.maxSurfacePoints, cfg_.tsdfMinHitFrames);
-                            replayTableDesc = std::to_string(fit.slotCount) + " 槽（估算 "
-                                              + std::to_string(static_cast<long long>(estSlots)) + "，提取缓冲 "
-                                              + std::to_string(fit.maxSurfacePoints) + "）";
-                        }
+                        // 带截断带 TSDF＋经典 MC 的收工表（261226 收工「TSDF 接 MC」）
+                        replayLaser_ = std::make_unique<ShellMcReplayFuse>(shellMcParamsFor(cfg_, gridUse, mcFit));
+                        replayTableDesc = std::to_string(mcFit.slotCount) + " 槽（带内估算 "
+                                          + std::to_string(static_cast<long long>(estSlots)) + "，顶点上限 "
+                                          + std::to_string(mcFit.maxVertices) + "，三角上限 "
+                                          + std::to_string(mcFit.maxTriangles) + "）";
                     } catch (const std::exception& e) {
-                        why = std::string(mcMode ? "收工 TSDF＋MC 表构造失败：" : "重放表构造失败：") + e.what();
+                        why = std::string("收工 TSDF＋MC 表构造失败：") + e.what();
                     }
                 }
-                if (replayLaser_ && mcMode)
+                if (replayLaser_)
                     JMW_LOG_INFO("07-GlobalOptim", "[GlobalOptim] 收工 TSDF＋MC 表已建: 格长 {:.2f}mm 容量 {}",
                                  gridUse, replayTableDesc);
-                else if (replayLaser_)
-                    JMW_LOG_INFO("07-GlobalOptim", "[GlobalOptim] 数据 TSDF 重放表已建: 格长 {:.2f}mm 容量 {}",
-                                 gridUse, replayTableDesc);
-                else if (mcMode)
-                    JMW_LOG_WARN("07-GlobalOptim", "[GlobalOptim] {}——终版走回退链（保留会话层快照）", why);
                 else
-                    JMW_LOG_WARN("07-GlobalOptim", "[GlobalOptim] {}——终版走回退链（Z6 构网顶点／保留会话层快照）", why);
+                    JMW_LOG_WARN("07-GlobalOptim", "[GlobalOptim] {}——终版走回退链（保留会话层快照）", why);
                 replayTableWhy = why;                     // 空表＝建成；否则随终版回退原因带给 02
             }
 
@@ -1523,122 +1338,6 @@ Scanner::Result GlobalOptimObject::runLocked(FrameObsAccumulator& obsAcc,
                     JMW_LOG_WARN("07-GlobalOptim",
                         "[GlobalOptim] 激光重放融合未知异常（slot={}，计失败续跑）", slot);
                 }
-#ifdef JMW_BUILD_CUDA
-                // 261212 GPU 全量帧终局构网：100% 喂入优化后位姿＋已排除删除点的帧（不抽 1/46）
-                if (gpuFinalMesh && !xyzIn->empty()) {
-                    const int np = static_cast<int>(xyzIn->size() / 3);
-                    if (gpuFinalMesh->feedFrame(xyzIn->data(), np, R, tUse)) {
-                        ++zgOrigFedFrames;
-                        tsdfCamCenters.push_back(tUse[0]);
-                        tsdfCamCenters.push_back(tUse[1]);
-                        tsdfCamCenters.push_back(tUse[2]);
-                    }
-                }
-#endif
-                // 261212 Z6 原版融合复刻同步灌帧（OpenCV → ZG 坐标共轭，z 取反；
-                // P17 根修：按扫描线串点 OrderAlongScanLines 后再灌入，满足阶段 2 ≤2mm 相邻点契约）
-                if (zgOrigEng && !xyzIn->empty() && ((zgOrigEligibleSeen++ % zgOrigStride) == 0)) {
-                    const size_t np = xyzIn->size() / 3;
-                    const float* src = xyzIn->data();
-                    std::vector<float> xyzZg(np * 3);
-                    for (size_t qi = 0; qi < np; ++qi) {
-                        xyzZg[3 * qi + 0] = src[3 * qi + 0];
-                        xyzZg[3 * qi + 1] = src[3 * qi + 1];
-                        xyzZg[3 * qi + 2] = -src[3 * qi + 2];
-                    }
-                    std::vector<int> scanOrder;
-                    zfo::OrderAlongScanLines(xyzZg.data(), static_cast<int>(np), scanOrder, 1.5f);
-                    zgOrigPnfBuf.resize(np);
-                    for (size_t qi = 0; qi < np; ++qi) {
-                        const size_t oi = static_cast<size_t>(scanOrder[qi]);
-                        auto& pf = zgOrigPnfBuf[qi];
-                        pf.x = xyzZg[3 * oi + 0];
-                        pf.y = xyzZg[3 * oi + 1];
-                        pf.z = xyzZg[3 * oi + 2];
-                        pf.nx = 0.0f; pf.ny = 0.0f; pf.nz = 0.0f;
-                        pf.status = 0x0101u;
-                    }
-                    double Rz[9], tz[3];
-                    zg::conjugatePoseToZg(out_.poses[i].R, tUse, Rz, tz);
-                    const double pose16[16] = {
-                        Rz[0], Rz[1], Rz[2], tz[0],
-                        Rz[3], Rz[4], Rz[5], tz[1],
-                        Rz[6], Rz[7], Rz[8], tz[2],
-                        0.0,   0.0,   0.0,   1.0
-                    };
-                    if (zgOrigEng->InsertFrames(zgOrigPnfBuf.data(), static_cast<int>(np), pose16)) {
-                        ++zgOrigFedFrames;
-                    }
-                }
-            }
-#ifdef JMW_BUILD_CUDA
-            // 261212 GPU 全量帧终局网格提取与导出（OpenCV 世界系直出，零抽帧）
-            if (gpuFinalMesh && !cancel.cancelled() && zgOrigFedFrames > 0) {
-                if (cb) cb(88, "GPU 全量终局构网");
-                std::vector<float> gv;
-                std::vector<uint32_t> gt;
-                if (gpuFinalMesh->finish(gv, gt) && !gv.empty() && !gt.empty()) {
-                    const size_t nv = gv.size() / 3;
-                    const size_t nt = gt.size() / 3;
-                    // 261220 顶点/三角留给终版点云选源（与 Z6 开关无关）
-                    tsdfFinalVerts = gv;
-                    tsdfFinalTris = gt;
-                    if (cfg_.zgOrigFusionEnabled) {
-                        const bool wrOk = writeZgMeshBinaryPly(
-                            cfg_.zgOrigFusionOutPath, gv.data(), nv, gt.data(), nt, false);
-                        out_.zgOrigMeshGenerated = wrOk;
-                        out_.zgOrigMeshPath = cfg_.zgOrigFusionOutPath;
-                        out_.zgOrigMeshVerts = nv;
-                        out_.zgOrigMeshTris = nt;
-                        out_.zgOrigVertsOcv = std::move(gv);
-                        out_.zgOrigTrisOcv = std::move(gt);
-                        JMW_LOG_INFO("07-GlobalOptim",
-                            "[GlobalOptim] Z6 GPU 全量帧终局构网完成: 帧={} (stride=1) 顶点={} 三角={} 导出{}({})",
-                            zgOrigFedFrames, nv, nt, wrOk ? "成功" : "失败", cfg_.zgOrigFusionOutPath);
-                    }
-                } else {
-                    JMW_LOG_WARN("07-GlobalOptim",
-                        "[GlobalOptim] Z6 GPU 全量帧终局构网未产网格: 帧={} err={}",
-                        zgOrigFedFrames, gpuFinalMesh->lastError());
-                }
-            }
-#endif
-            // 261212 Z6 原版融合复刻构网与 PLY 导出
-            if (zgOrigEng && !cancel.cancelled() && zgOrigFedFrames > 0) {
-                if (cb) cb(88, "Z6 原版复刻构网");
-                zfo::MeshOut zmesh;
-                std::string zerr;
-                if (zgOrigEng->Reconstruct(zmesh, &zerr) && !zmesh.v.empty() && !zmesh.tri.empty()) {
-                    const size_t nv = zmesh.v.size() / 3;
-                    const size_t nt = zmesh.tri.size() / 3;
-                    const bool wrOk = writeZgMeshBinaryPly(
-                        cfg_.zgOrigFusionOutPath, zmesh.v.data(), nv,
-                        zmesh.tri.data(), nt, true);
-                    out_.zgOrigMeshGenerated = wrOk;
-                    out_.zgOrigMeshPath = cfg_.zgOrigFusionOutPath;
-                    out_.zgOrigMeshVerts = nv;
-                    out_.zgOrigMeshTris = nt;
-                    // 同步保留 OpenCV 世界系网格副本供关闭会话后直接推送 3D 视图显示
-                    out_.zgOrigVertsOcv.resize(nv * 3);
-                    for (size_t vi = 0; vi < nv; ++vi) {
-                        out_.zgOrigVertsOcv[vi * 3 + 0] = zmesh.v[vi * 3 + 0];
-                        out_.zgOrigVertsOcv[vi * 3 + 1] = zmesh.v[vi * 3 + 1];
-                        out_.zgOrigVertsOcv[vi * 3 + 2] = -zmesh.v[vi * 3 + 2];
-                    }
-                    out_.zgOrigTrisOcv.resize(nt * 3);
-                    for (size_t ti = 0; ti < nt; ++ti) {
-                        out_.zgOrigTrisOcv[ti * 3 + 0] = zmesh.tri[ti * 3 + 0];
-                        out_.zgOrigTrisOcv[ti * 3 + 1] = zmesh.tri[ti * 3 + 2];
-                        out_.zgOrigTrisOcv[ti * 3 + 2] = zmesh.tri[ti * 3 + 1];
-                    }
-                    JMW_LOG_INFO("07-GlobalOptim",
-                        "[GlobalOptim] Z6 原版融合复刻构网完成: 帧={} 顶点={} 三角={} 导出{}({})",
-                        zgOrigFedFrames, nv, nt, wrOk ? "成功" : "失败", cfg_.zgOrigFusionOutPath);
-                } else {
-                    JMW_LOG_WARN("07-GlobalOptim",
-                        "[GlobalOptim] Z6 原版融合复刻构网未产网格: 帧={} err={}",
-                        zgOrigFedFrames, zerr);
-                }
             }
             if (hasEditExcl)
                 JMW_LOG_WARN("07-GlobalOptim",
@@ -1661,96 +1360,67 @@ Scanner::Result GlobalOptimObject::runLocked(FrameObsAccumulator& obsAcc,
                     "（与 live 融合同门——261031 八轮散点根治）", laserGatedBySource);
             if (!cancel.cancelled()) {
                 out_.laserReplayed = true;
-                std::vector<float> tsdfReplayXyz;
-                // 261226 收工「TSDF 接 MC」（设计 §6.3／§6.4）：mc 模式只抽壳一次——网格给显示通道（字段名沿用
-                // zgOrig*，只改注释与日志）与落盘（zg_orig_fusion.enabled 的含义＝收工落盘 MC 网格）；
-                // 顶点即终版点云（与显示的是同一张网格，不为取点再跑一遍 MC）
-                if (mcMode && replayLaser_ && laserFuseFails == 0) {
+                std::vector<float> mcVerts;
+                // 收工只抽壳一次（设计 §6.3／§6.4）：网格给显示通道与落盘（tsdf_shell_mc.exportMesh）；顶点即终版点云
+                //（与显示的是同一张网格，不为取点再跑一遍 MC）。表未建成时不进这里，由两级回退交代。
+                if (replayLaser_ && laserFuseFails == 0) {
                     if (cb) cb(88, "TSDF＋MC 抽壳");
-                    if (replayLaser_->extractMesh(out_.zgOrigVertsOcv, out_.zgOrigTrisOcv)) {
-                        const size_t nv = out_.zgOrigVertsOcv.size() / 3, nt = out_.zgOrigTrisOcv.size() / 3;
-                        out_.zgOrigMeshVerts = nv;
-                        out_.zgOrigMeshTris = nt;
-                        tsdfReplayXyz = out_.zgOrigVertsOcv;       // 终版点云＝这张网格的顶点
-                        if (cfg_.zgOrigFusionEnabled) {
-                            const bool wrOk = writeZgMeshBinaryPly(
-                                cfg_.shellMcOutPath, out_.zgOrigVertsOcv.data(), nv,
-                                out_.zgOrigTrisOcv.data(), nt, false);
-                            out_.zgOrigMeshGenerated = wrOk;
-                            out_.zgOrigMeshPath = cfg_.shellMcOutPath;
+                    if (replayLaser_->extractMesh(out_.finalMeshVertsOcv, out_.finalMeshTrisOcv)) {
+                        const size_t nv = out_.finalMeshVertsOcv.size() / 3, nt = out_.finalMeshTrisOcv.size() / 3;
+                        out_.finalMeshVerts = nv;
+                        out_.finalMeshTris = nt;
+                        mcVerts = out_.finalMeshVertsOcv;          // 终版点云＝这张网格的顶点
+                        if (cfg_.shellMcExportMesh) {
+                            const bool wrOk = writeFinalMeshBinaryPly(
+                                cfg_.shellMcOutPath, out_.finalMeshVertsOcv.data(), nv,
+                                out_.finalMeshTrisOcv.data(), nt);
+                            out_.finalMeshGenerated = wrOk;
+                            out_.finalMeshPath = cfg_.shellMcOutPath;
                             JMW_LOG_INFO("07-GlobalOptim", "[GlobalOptim] 收工 TSDF＋MC 网格落盘{}({})",
                                          wrOk ? "成功" : "失败", cfg_.shellMcOutPath);
                         }
-                        const auto* mcFuse = dynamic_cast<const ShellMcReplayFuse*>(replayLaser_.get());
+                        auto* mcFuse = dynamic_cast<ShellMcReplayFuse*>(replayLaser_.get());
                         JMW_LOG_INFO("07-GlobalOptim",
                             "[GlobalOptim] 收工 TSDF＋MC: 定档 {:.2f}mm → 成网 {:.2f}mm｜顶点={} 三角={}｜重放帧={}｜"
                             "在用槽={}（带内估算 {}）",
-                            gridUse, mcFuse ? mcFuse->voxelSize() : static_cast<float>(gridUse), nv, nt, replayFedFrames,
-                            mcFuse ? mcFuse->slotsInUse() : 0, static_cast<long long>(mcEstSlots));
+                            gridUse, mcFuse ? mcFuse->voxelSize() : static_cast<float>(gridUse), nv, nt,
+                            replayFedFrames, mcFuse ? mcFuse->slotsInUse() : 0,
+                            static_cast<long long>(mcEstSlots));
                     } else {
-                        out_.zgOrigVertsOcv.clear();
-                        out_.zgOrigTrisOcv.clear();
-                        out_.zgOrigMeshVerts = 0;
-                        out_.zgOrigMeshTris = 0;
+                        out_.finalMeshVertsOcv.clear();
+                        out_.finalMeshTrisOcv.clear();
+                        out_.finalMeshVerts = 0;
+                        out_.finalMeshTris = 0;
                         JMW_LOG_WARN("07-GlobalOptim", "[GlobalOptim] 收工 TSDF＋MC 抽壳失败或为空");
                     }
                 }
-                if (!mcMode && replayLaser_) {
-                    if (cb) cb(85, "终版激光提取");
-                    if (!replayLaser_->extract(tsdfReplayXyz)) {
-                        JMW_LOG_WARN("07-GlobalOptim", "[GlobalOptim] 数据 TSDF 重放提取失败或为空");
-                        tsdfReplayXyz.clear();
-                    }
-                }
-                // 三级回退（设计 §6.3；纯判定 chooseFinalCloud）：① mc 模式＝MC 顶点／legacy＝数据 TSDF 重放
-                // → ② Z6 构网顶点（mc 模式下收工不构 Z6——入参给空，恒不命中）→ ③ 未替换
-                const bool z6Fallback = !mcMode;
-                FinalCloudChoice pick = chooseFinalCloud(
-                    replayLaser_ && laserFuseFails == 0, std::move(tsdfReplayXyz), tsdfReplayCamCenters,
-                    mcMode ? FinalCloudSource::McVertices : FinalCloudSource::TsdfReplay,
-                    z6Fallback ? tsdfFinalVerts : kNoFloats,
-                    z6Fallback ? tsdfFinalTris : kNoUInt32s,
-                    z6Fallback ? tsdfCamCenters : kNoDoubles);
+                // 两级回退（纯判定 chooseFinalCloud）：① MC 顶点 → ② 未替换（保留会话层快照）。
+                // 宁要完整的次优，不要残缺的主选：有一帧失败即整体让位
+                const FinalCloudChoice pick = chooseFinalCloud(
+                    replayLaser_ && laserFuseFails == 0, std::move(mcVerts), tsdfReplayCamCenters);
                 out_.finalCloudSource = pick.source;
                 out_.finalCloudReason = pick.reason;
-                // 261226：重放表没建成时（显存不足／开关关闭／构造失败），把具体原因并进回退原因——
-                // 02 的「激光终版未替换」日志与 1609 事件据此说清是哪一种，而不只是「表未建成」
+                // 收工表没建成时（显存不足／开关关闭／构造失败），把具体原因并进回退原因——
+                // 02 的「激光终版未替换」日志与 1609 事件据此说清是哪一种
                 if (pick.source == FinalCloudSource::None && !replayLaser_ && !replayTableWhy.empty())
                     out_.finalCloudReason = replayTableWhy + "；" + pick.reason;
-                out_.laserXyzFinal = std::move(pick.xyz);
-                out_.laserNrmFinal = std::move(pick.nrm);
-                switch (pick.source) {
-                    case FinalCloudSource::McVertices: {
-                        const auto* mcFuse = dynamic_cast<const ShellMcReplayFuse*>(replayLaser_.get());
-                        JMW_LOG_INFO("07-GlobalOptim",
-                            "[GlobalOptim] 终版点云来源=MC 顶点: 点={} 法线={}｜定档 {:.2f}mm → 成网 {:.2f}mm｜在用 {} 槽"
-                            "（带内估算 {}——实测量／估算量供修正 tsdfBandFactor）",
-                            out_.laserXyzFinal.size() / 3, out_.laserNrmFinal.size() / 3, gridUse,
-                            mcFuse ? mcFuse->voxelSize() : static_cast<float>(gridUse),
-                            mcFuse ? mcFuse->slotsInUse() : 0, static_cast<long long>(mcEstSlots));
-                        break;
-                    }
-                    case FinalCloudSource::TsdfReplay: {
-                        const auto* t = dynamic_cast<const TsdfReplayFuse*>(replayLaser_.get());
-                        JMW_LOG_INFO("07-GlobalOptim",
-                            "[GlobalOptim] 终版点云来源=数据 TSDF 重放: 点={} 法线={} 格长={:.2f}mm｜重放表={}｜在用 {} 槽",
-                            out_.laserXyzFinal.size() / 3, out_.laserNrmFinal.size() / 3, gridUse,
-                            replayTableDesc.empty() ? "测试注入" : replayTableDesc,
-                            t ? t->slotsInUse() : 0);
-                        break;
-                    }
-                    case FinalCloudSource::Z6Vertices:
-                        JMW_LOG_WARN("07-GlobalOptim",
-                            "[GlobalOptim] 终版点云来源=Z6 构网顶点（回退；{}）: 点={}",
-                            pick.reason, out_.laserXyzFinal.size() / 3);
-                        break;
-                    default:
-                        quality = Scanner::QualityFlag::Degraded;
-                        JMW_LOG_WARN("07-GlobalOptim",
-                            "[GlobalOptim] 终版点云三级回退均未成形（{}）——保留会话层快照，质量降级", pick.reason);
-                        if (sink_ && laserFuseFails == 0)
-                            sink_->report(Scanner::QualityFlag::Degraded, kEvtLaserReplayFail,
-                                          "终版点云未替换（保留会话层快照）：" + out_.finalCloudReason);
+                out_.laserXyzFinal = pick.xyz;
+                out_.laserNrmFinal = pick.nrm;
+                if (pick.source == FinalCloudSource::McVertices) {
+                    auto* mcFuse = dynamic_cast<ShellMcReplayFuse*>(replayLaser_.get());
+                    JMW_LOG_INFO("07-GlobalOptim",
+                        "[GlobalOptim] 终版点云来源=MC 顶点: 点={} 法线={}｜定档 {:.2f}mm → 成网 {:.2f}mm｜在用 {} 槽"
+                        "（带内估算 {}——实测量／估算量供修正 tsdfBandFactor）",
+                        out_.laserXyzFinal.size() / 3, out_.laserNrmFinal.size() / 3, gridUse,
+                        mcFuse ? mcFuse->voxelSize() : static_cast<float>(gridUse),
+                        mcFuse ? mcFuse->slotsInUse() : 0, static_cast<long long>(mcEstSlots));
+                } else {
+                    quality = Scanner::QualityFlag::Degraded;
+                    JMW_LOG_WARN("07-GlobalOptim",
+                        "[GlobalOptim] 终版点云两级回退均未成形（{}）——保留会话层快照，质量降级", pick.reason);
+                    if (sink_ && laserFuseFails == 0)
+                        sink_->report(Scanner::QualityFlag::Degraded, kEvtLaserReplayFail,
+                                      "终版点云未替换（保留会话层快照）：" + out_.finalCloudReason);
                 }
             }
             if (laserFuseFails > 0) {

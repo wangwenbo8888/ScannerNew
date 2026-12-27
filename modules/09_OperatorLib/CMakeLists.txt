@@ -77,8 +77,6 @@ target_include_directories(OperatorLib PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR}/api      # #include "jmw_op_contract.h"（发布契约面）
     ${CMAKE_CURRENT_SOURCE_DIR}/core     # #include "common/calib_types.h"（3DSCANNER 风格）
     ${CMAKE_CURRENT_SOURCE_DIR}/scanning # #include "zg/zg_types.h" 等（261212 自 zg_chain 迁入）
-    ${CMAKE_CURRENT_SOURCE_DIR}/scanning/zg/fusion/include       # #include "vf/vf_api.h"
-    ${CMAKE_CURRENT_SOURCE_DIR}/scanning/zg/fusion_orig/include  # #include "zfo/zfo_api.h"
     ${CMAKE_SOURCE_DIR}                  # 工程根
     ${OP_INC_DIRS}                       # 各算子自目录（跨算子 include）
     ${CMAKE_CURRENT_SOURCE_DIR}/PostProcessing/mesh_hole_fill/mhf/include   # hole_filler_pro/* 移植库（261121 M2）
@@ -115,12 +113,10 @@ set_source_files_properties(
 
 if(BUILD_CUDA)
     target_compile_definitions(OperatorLib PUBLIC BUILD_CUDA=1)
-    # 261212 ZG GPU 融合/三维化（vfg_engine.cpp 纯 C++ TU 引 cuda_runtime.h；-fmad=false 仅限 zg GPU 单元）
+    # 261212 ZG 三维化（-fmad=false 仅限 zg 三维化的 GPU 单元；原 ZG GPU 在线融合 261227 退役删除）
     find_package(CUDAToolkit REQUIRED)
     target_include_directories(OperatorLib PUBLIC ${CUDAToolkit_INCLUDE_DIRS})
-    file(GLOB ZG_FMAD_CU
-        "${CMAKE_CURRENT_SOURCE_DIR}/scanning/zg/fusion/gpu/*.cu"
-        "${CMAKE_CURRENT_SOURCE_DIR}/scanning/zg/triangulate/*.cu")
+    file(GLOB ZG_FMAD_CU "${CMAKE_CURRENT_SOURCE_DIR}/scanning/zg/triangulate/*.cu")
     if(ZG_FMAD_CU)
         set_source_files_properties(${ZG_FMAD_CU} PROPERTIES COMPILE_OPTIONS "-fmad=false")
     endif()

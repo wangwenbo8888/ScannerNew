@@ -491,35 +491,30 @@ void ScanWorkflow::runFinalBA() {
         if (pipeline_) {
             goCfg.laserPoseVoxelGate = pipeline_->laserPoseVoxelGate();
             goCfg.laserPoseVoxelInflateMax = pipeline_->laserPoseVoxelInflateMax();
-            // 261212 自 zg_chain 沙盒移植：BA 后逐帧体检 ＋ Z6 终局构网（GPU 全量帧 / CPU 复刻）
+            // 261212 自 zg_chain 沙盒移植：BA 后逐帧体检。
+            // 261227 融合构网退役至两条线：收工 TSDF＋MC 的设置经 ScanPipeline::shellMc() 装配（纯函数
+            // shell_mc_config.h 读取 config tsdf_shell_mc.*／global_optim.tsdfBandFactor）。Z4 在线融合、Z6 收工重放、
+            // legacy 回退开关已删，不再有对应的装配项。
             goCfg.frameHealth = pipeline_->gbaFrameHealthConfig();
-            goCfg.zgOrigFusionEnabled = pipeline_->zgOrigFusionEnabled();
-            goCfg.zgOrigFusionUseGpu = pipeline_->zgOrigFusionUseGpu();
-            goCfg.zgOrigFusionCfg = pipeline_->zgOrigFusionConfig();
-            if (pipeline_->zgOrigFusionFollowUiRes() && goCfg.laserVoxelSizeMm >= 0.01f) {
-                goCfg.zgOrigFusionCfg.grid = static_cast<double>(goCfg.laserVoxelSizeMm);
+            const auto& smc = pipeline_->shellMc();
+            goCfg.shellMcExportMesh = smc.exportMesh;
+            goCfg.shellMcRequestGridMm = smc.requestGridMm;
+            goCfg.shellMcFollowUiResolution = smc.followUiResolution;
+            if (smc.followUiResolution && goCfg.laserVoxelSizeMm >= 0.01f) {
+                goCfg.shellMcRequestGridMm = static_cast<double>(goCfg.laserVoxelSizeMm);
             }
-            goCfg.zgOrigFusionOutPath = pipeline_->zgOrigFusionOutPath();
-            goCfg.zgOrigFusionMaxFrames = pipeline_->zgOrigFusionMaxFrames();
-            goCfg.zgOrigFusionMinHitFrames = pipeline_->liveMeshMinHitFrames();
-            goCfg.zgOrigFusionCarveSteps = pipeline_->liveMeshCarveSteps();
-            goCfg.zgOrigFusionAutoFitGrid = pipeline_->zgOrigFusionAutoFitGrid();   // 261220 收工定档
-            goCfg.zgOrigFusionGridBudgetSlots = pipeline_->zgOrigFusionGridBudgetSlots();
-            goCfg.zgOrigFusionGridMaxFactor = pipeline_->zgOrigFusionGridMaxFactor();
-            goCfg.tsdfMinHitFrames = pipeline_->tsdfMinHitFrames();          // 261226 三期全切：重放表与实时表同参
-            goCfg.tsdfMaxSurfacePoints = pipeline_->tsdfMaxSurfacePoints();
-            // 261226 收工「TSDF 接 MC」：全局优化后带截断带 TSDF＋经典 MC 出网格，顶点为终版点云（缺省）；
-            // global_optim.finalSource=legacy 回到之前的「Z6 收工重放＋数据 TSDF 重放出终版点云」
-            goCfg.finalSourceLegacy = pipeline_->finalSourceLegacy();
-            goCfg.shellMcEnabled = pipeline_->shellMcEnabled();
-            goCfg.shellMcTruncFactor = pipeline_->shellMcTruncFactor();
-            goCfg.shellMcLateralFactor = pipeline_->shellMcLateralFactor();
-            goCfg.shellMcMinHitFrames = pipeline_->shellMcMinHitFrames();
-            goCfg.shellMcMinWeight = pipeline_->shellMcMinWeight();
-            goCfg.shellMcRegridLoad = pipeline_->shellMcRegridLoad();
-            goCfg.shellMcCornerRayGateDot = pipeline_->shellMcCornerRayGateDot();
-            goCfg.tsdfBandFactor = pipeline_->tsdfBandFactor();
-            goCfg.shellMcOutPath = pipeline_->shellMcOutPath();
+            goCfg.shellMcAutoFitGrid = smc.autoFitGrid;
+            goCfg.shellMcGridBudgetSlots = smc.gridBudgetSlots;
+            goCfg.shellMcGridMaxFactor = smc.gridMaxFactor;
+            goCfg.shellMcEnabled = smc.enabled;
+            goCfg.shellMcTruncFactor = smc.truncFactor;
+            goCfg.shellMcLateralFactor = smc.lateralFactor;
+            goCfg.shellMcMinHitFrames = smc.minHitFrames;
+            goCfg.shellMcMinWeight = smc.minWeight;
+            goCfg.shellMcRegridLoad = smc.regridLoad;
+            goCfg.shellMcCornerRayGateDot = smc.cornerRayGateDot;
+            goCfg.tsdfBandFactor = smc.bandFactor;
+            goCfg.shellMcOutPath = smc.outPath;
         }
         sp::GlobalOptimObject go(goCfg);
         // 261206 激光编辑排除（按来源帧）：被删融合点所在体素格里的原料点不参与重放——
@@ -843,21 +838,19 @@ void ScanWorkflow::runFinalBA() {
                     finalNrm.size(), finalLaser.size());
             }
         }
-        // 261212 Z6 原版复刻构网成品直接推主界面 3D 视图显示（loadMeshFromMemory 内部一帧原子替换
-        // 实时三角面，优化期间不提前清场）；若本次未产出终局网格（如纯标点或 Z6 关闭），优化完再清场
-        // 261226 收工「TSDF 接 MC」：mc 模式（缺省）下这里推的是收工 TSDF＋MC 网格（顶点即终版点云），
-        // legacy 模式才是 Z6 收工构网——通道与字段名不变
-        if (ctx_ && ctx_->sceneFeed() && !out.zgOrigVertsOcv.empty() && !out.zgOrigTrisOcv.empty()) {
+        // 261226 收工「TSDF 接 MC」：收工 TSDF＋MC 网格（顶点即终版点云）直接推主界面 3D 视图显示
+        //（loadMeshFromMemory 内部一帧原子替换实时三角面，优化期间不提前清场）；
+        // 若本次未产出终局网格（如纯标点或抽壳无产出），优化完再清场。261227 退役后 Z6 收工构网已删
+        if (ctx_ && ctx_->sceneFeed() && !out.finalMeshVertsOcv.empty() && !out.finalMeshTrisOcv.empty()) {
             ctx_->sceneFeed()->notifyFreeze(false);
-            auto vPtr = std::make_shared<std::vector<float>>(out.zgOrigVertsOcv);
-            auto tPtr = std::make_shared<std::vector<uint32_t>>(out.zgOrigTrisOcv);
+            auto vPtr = std::make_shared<std::vector<float>>(out.finalMeshVertsOcv);
+            auto tPtr = std::make_shared<std::vector<uint32_t>>(out.finalMeshTrisOcv);
             ctx_->sceneFeed()->pushFinalMesh(std::move(vPtr), std::move(tPtr));
             JMW_LOG_INFO("02-ScanWorkflow",
                 "[终局遍] 收工成品网格推 3D 显示: 顶点={} 三角={}（{}；{}）",
-                out.zgOrigMeshVerts, out.zgOrigMeshTris,
-                out.finalCloudSource == sp::FinalCloudSource::McVertices ? "收工 TSDF＋MC 网格"
-                                                                          : "Z6 收工构网（legacy）",
-                out.zgOrigMeshPath.empty() ? "未落盘" : "落盘 " + out.zgOrigMeshPath);
+                out.finalMeshVerts, out.finalMeshTris,
+                "收工 TSDF＋MC 网格",
+                out.finalMeshPath.empty() ? "未落盘" : "落盘 " + out.finalMeshPath);
         } else if (ctx_ && ctx_->sceneFeed()) {
             ctx_->sceneFeed()->clearLiveMesh();
         }

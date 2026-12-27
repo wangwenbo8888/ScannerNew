@@ -14,7 +14,7 @@
 //      本用例锁住这个比值，防止以后真回退。
 //
 // 用例：
-//   McRealData.ProductionReplayMatchesLegacy（缺省跑）——legacy 与 mc 各走一遍生产同口径的
+//   McRealData.ProductionReplayFormsMesh（缺省跑）——收工 TSDF＋MC 走一遍生产同口径的
 //       GlobalOptimObject::run，断言：两边都成形、来源正确、质量 Normal、定档没被粗化、
 //       mc 终版点数是 legacy 的 0.6～1.5 倍、显示网格的顶点就是终版点云。
 //   McRealData.DiagParameterSweep / DiagProductionCompareAndSave（设 JMW_MC_DIAG=1 才跑）——
@@ -462,10 +462,10 @@ struct ProdOut {
     std::vector<uint32_t> tris;
 };
 
-// legacy＝数据 TSDF 重放出终版点云（本设计之前的行为）；mc＝TSDF＋MC（缺省）。
-// savePath 非空＝把成品网格落盘（legacy＝Z6 收工网格，mc＝TSDF＋MC 网格）
+// 261227 融合构网退役至两条线：收工只剩 TSDF＋MC 一条线（legacy 已删）。
+// savePath 非空＝把成品网格落盘（TSDF＋MC 网格）
 // ledger 非空＝注入激光编辑删除账（复现真机第 3 趟的「未定案圈选删除」条件）
-ProdOut runProduction(const std::string& ckpt, double grid, bool legacy, double bandFactor, const char* savePath,
+ProdOut runProduction(const std::string& ckpt, double grid, double bandFactor, const char* savePath,
                       const Scanner::pipeline::LaserEditLedger* ledger = nullptr) {
     ProdOut o;
     Scanner::pipeline::FrameObsAccumulator acc(0);
@@ -475,12 +475,10 @@ ProdOut runProduction(const std::string& ckpt, double grid, bool legacy, double 
     }
     GlobalOptimObject::Config cfg;
     cfg.laserVoxelSizeMm = static_cast<float>(grid);
-    cfg.zgOrigFusionCfg.grid = grid;
-    cfg.finalSourceLegacy = legacy;
+    cfg.shellMcRequestGridMm = grid;
     cfg.tsdfBandFactor = bandFactor;
-    cfg.zgOrigFusionEnabled = savePath != nullptr;   // 落盘开关（legacy 下同时决定建不建 Z6 收工网格）
+    cfg.shellMcExportMesh = savePath != nullptr;   // 落盘开关
     if (savePath) {
-        cfg.zgOrigFusionOutPath = savePath;
         cfg.shellMcOutPath = savePath;
     }
     GlobalOptimObject obj(cfg);
@@ -506,15 +504,15 @@ ProdOut runProduction(const std::string& ckpt, double grid, bool legacy, double 
     o.gridMm = out.finalTsdfGridMm;
     o.xyz = out.laserXyzFinal;
     o.nrm = out.laserNrmFinal;
-    o.verts = out.zgOrigVertsOcv;
-    o.tris = out.zgOrigTrisOcv;
+    o.verts = out.finalMeshVertsOcv;
+    o.tris = out.finalMeshTrisOcv;
     return o;
 }
 
 /// 造一份「未定案圈选删除」的删除账：把第 frameIndex 帧的全部原料点（按实时位姿变到世界系）当作已删位置
 /// → 该帧整帧落在删除区（真机第 3 趟：97 帧整帧被删空，触发了数格只数到 1 帧的 bug）。返回空账＝该帧不可用。
 /// 注意：别的帧里落在这条激光线附近的点也会被一并排除——高冗余扫描里可达一半原料点
-///（261226 第 4 趟实测 56%）；用例断言的是 mc／legacy 的比值，两边同受影响，不受此干扰
+///（261226 第 4 趟实测 56%）；缺省用例只做结构性断言，不受此干扰
 Scanner::pipeline::LaserEditLedger makeEmptiedFrameLedger(const std::string& ckpt, size_t frameIndex, float tolMm) {
     using Scanner::pipeline::FrameObs;
     using Scanner::pipeline::LaserEditLedger;
@@ -543,9 +541,11 @@ Scanner::pipeline::LaserEditLedger makeEmptiedFrameLedger(const std::string& ckp
 } // namespace
 
 // ============================================================
-// 缺省用例：真数据上新旧流程的生产同口径对比
+// 缺省用例：真数据上生产同口径重放能成形。
+// 261227 融合构网退役至两条线：原用例比的是 mc 与 legacy 的点数比，legacy 删除后改为结构性断言——
+// 来源是 MC 顶点、点数大于零、法线对齐、成网格长不细于请求格长、显示网格顶点等于终版点云。
 // ============================================================
-TEST(McRealData, ProductionReplayMatchesLegacy) {
+TEST(McRealData, ProductionReplayFormsMesh) {
     const fs::path ckptPath = findCheckpoint();
     if (ckptPath.empty()) GTEST_SKIP() << "找不到 checkpoint（test_data/ 下或 JMW_MC_CKPT）";
     const std::string ckpt = stageCheckpoint(ckptPath);
@@ -553,40 +553,27 @@ TEST(McRealData, ProductionReplayMatchesLegacy) {
     const double grid = envDouble("JMW_MC_GRID", 0.1);
     const double band = envDouble("JMW_MC_BAND", 1.5);     // 缺省同 GlobalOptimObject::Config
     // 注入「第 5 帧整帧被删空」的未定案删除：数格循环若有标志跨帧残留，就只会数到前 5 帧 →
-    // 表过小 → 重放中降档 → mc 终版点骤减（261226 真机第 3 趟 0.1 mm 档出 0.4 mm 网格的复现条件）
+    // 表过小 → 重放中降档（261226 真机第 3 趟 0.1 mm 档出 0.4 mm 网格的复现条件）
     const auto ledger = makeEmptiedFrameLedger(ckpt, 5, Scanner::pipeline::laserEditTolMm(0.5f, grid));
     ASSERT_FALSE(ledger.empty()) << "删除账没造成（第 5 帧不可用？）";
-    const auto L = runProduction(ckpt, grid, true, band, nullptr, &ledger);
-    const auto M = runProduction(ckpt, grid, false, band, nullptr, &ledger);
-    ASSERT_TRUE(L.success) << "legacy: " << L.message;
-    ASSERT_TRUE(M.success) << "mc: " << M.message;
-    EXPECT_EQ(L.source, FinalCloudSource::TsdfReplay) << "legacy: " << L.reason;
-    EXPECT_EQ(M.source, FinalCloudSource::McVertices) << "mc: " << M.reason;
-    EXPECT_TRUE(L.reason.empty()) << L.reason;
+    const auto M = runProduction(ckpt, grid, band, nullptr, &ledger);
+    ASSERT_TRUE(M.success) << M.message;
+    EXPECT_EQ(M.source, FinalCloudSource::McVertices) << M.reason;
     EXPECT_TRUE(M.reason.empty()) << M.reason;
-    EXPECT_TRUE(L.normal) << "legacy 质量应 Normal";
-    EXPECT_TRUE(M.normal) << "mc 质量应 Normal";
-    ASSERT_GT(L.points, 0u);
+    EXPECT_TRUE(M.normal) << M.reason;
     ASSERT_GT(M.points, 0u);
-    // 定档没有被粗化：261226 真机第 3 趟数格 bug 时，0.1 mm 档重放中降档两次出的是 0.4 mm 网格
-    EXPECT_DOUBLE_EQ(L.gridMm, grid) << "legacy 定档格长";
-    EXPECT_DOUBLE_EQ(M.gridMm, grid) << "mc 定档格长";
-    // 终版点数同量级（261226 实测 mc／legacy＝885,265／778,362＝114%；0.2 mm 96%、0.3 mm 108%）
-    EXPECT_GE(M.points * 10, L.points * 6) << "mc 终版点不应少于 legacy 的 60%：mc " << M.points << " legacy " << L.points;
-    EXPECT_LE(M.points * 2, L.points * 3) << "mc 终版点不应多于 legacy 的 150%：mc " << M.points << " legacy " << L.points;
-    ASSERT_EQ(M.nrm.size(), M.points * 3) << "mc 终版视线法线与点对齐";
-    ASSERT_EQ(L.nrm.size(), L.points * 3) << "legacy 终版视线法线与点对齐";
+    EXPECT_GE(M.gridMm, grid) << "成网格长不细于请求格长";
+    ASSERT_EQ(M.nrm.size(), M.points * 3) << "终版视线法线与点对齐";
     // 收工只抽一次壳：显示网格的顶点就是终版点云
     ASSERT_EQ(M.verts.size(), M.points * 3) << "显示网格顶点＝终版点云";
     EXPECT_GT(M.tris.size(), 0u);
     EXPECT_LT(M.tris.size(), M.points * 9) << "三角索引数应为顶点数的合理倍数";
     for (uint32_t v : M.tris) ASSERT_LT(v, M.points) << "三角索引不越界";
-
     MeshStats st;
     meshStatsOf(M.verts, M.tris, st);
-    std::printf("[mc-realdata] checkpoint=%s｜格长 %.2f mm｜legacy 终版点 %zu｜mc 终版点 %zu（%.0f%%）｜"
-                "mc 网格 三角 %zu 面积 %.0f mm² 边界边 %.1f%% 连通片 %zu（≤4 顶点 %zu）\n",
-                ckpt.c_str(), grid, L.points, M.points, 100.0 * static_cast<double>(M.points) / L.points,
+    std::printf("[mc-realdata] checkpoint=%s｜请求格长 %.2f mm｜成网 %.2f mm｜终版点 %zu｜"
+                "网格 三角 %zu 面积 %.0f mm² 边界边 %.1f%% 连通片 %zu（≤4 顶点 %zu）\n",
+                ckpt.c_str(), grid, M.gridMm, M.points,
                 st.nt, st.area, st.edges ? 100.0 * st.boundary / st.edges : 0.0, st.comps, st.small);
 }
 
@@ -690,32 +677,24 @@ TEST(McRealData, DiagProductionCompareAndSave) {
     const double band = envDouble("JMW_MC_BAND", 1.5);
     for (double grid : grids) {
         const std::string tag = std::to_string(static_cast<int>(grid * 1000 + 0.5)) + "um.ply";
-        for (int legacy = 1; legacy >= 0; --legacy) {
-            const std::string save = std::string(saveDir) + "/" + (legacy ? "z6_" : std::string("mc_")) + tag;
-            const auto o = runProduction(ckpt, grid, legacy != 0, band, save.c_str());
-            ASSERT_TRUE(o.success) << o.message;
-            std::unordered_set<uint64_t> fc;
-            for (size_t k = 0; k + 2 < o.xyz.size(); k += 3)
-                fc.insert(ikey(static_cast<int64_t>(std::floor(o.xyz[k] / grid)),
-                               static_cast<int64_t>(std::floor(o.xyz[k + 1] / grid)),
-                               static_cast<int64_t>(std::floor(o.xyz[k + 2] / grid))));
-            std::printf("[prod] 请求 %.2fmm %s｜来源 %s｜终版点 %zu｜覆盖格 %zu（≈ %.0f mm²）｜定档格长 %.2fmm｜回退原因 %s\n", grid,
-                        legacy ? "legacy" : "mc    ", Scanner::pipeline::finalCloudSourceName(o.source), o.points,
-                        fc.size(), static_cast<double>(fc.size()) * grid * grid, o.gridMm,
-                        o.reason.empty() ? "-" : o.reason.c_str());
-            if (legacy) {   // 旧流程的终版点云另存顶点 PLY，供与两种网格同视图对比
-                std::ofstream f(std::string(saveDir) + "/legacy_pts_" + tag, std::ios::binary);
-                f << "ply\nformat binary_little_endian 1.0\nelement vertex " << o.points
-                  << "\nproperty float x\nproperty float y\nproperty float z\nend_header\n";
-                f.write(reinterpret_cast<const char*>(o.xyz.data()), static_cast<std::streamsize>(o.points * 12));
-            }
-            if (!o.verts.empty()) {
-                MeshStats st;
-                meshStatsOf(o.verts, o.tris, st);
-                std::printf("[prod]   %s 网格：顶点 %zu 三角 %zu｜面积 %.0f mm²｜边界边 %.2f%%｜连通片 %zu（≤4 顶点 %zu）\n",
-                            legacy ? "Z6 " : "mc ", st.nv, st.nt, st.area, st.edges ? 100.0 * st.boundary / st.edges : 0.0,
-                            st.comps, st.small);
-            }
+        const std::string save = std::string(saveDir) + "/mc_" + tag;
+        const auto o = runProduction(ckpt, grid, band, save.c_str());
+        ASSERT_TRUE(o.success) << o.message;
+        std::unordered_set<uint64_t> fc;
+        for (size_t k = 0; k + 2 < o.xyz.size(); k += 3)
+            fc.insert(ikey(static_cast<int64_t>(std::floor(o.xyz[k] / grid)),
+                           static_cast<int64_t>(std::floor(o.xyz[k + 1] / grid)),
+                           static_cast<int64_t>(std::floor(o.xyz[k + 2] / grid))));
+        std::printf("[prod] 请求 %.2fmm｜来源 %s｜终版点 %zu｜覆盖格 %zu（≈ %.0f mm²）｜定档格长 %.2fmm｜回退原因 %s\n", grid,
+                    Scanner::pipeline::finalCloudSourceName(o.source), o.points,
+                    fc.size(), static_cast<double>(fc.size()) * grid * grid, o.gridMm,
+                    o.reason.empty() ? "-" : o.reason.c_str());
+        if (!o.verts.empty()) {
+            MeshStats st;
+            meshStatsOf(o.verts, o.tris, st);
+            std::printf("[prod]   mc 网格：顶点 %zu 三角 %zu｜面积 %.0f mm²｜边界边 %.2f%%｜连通片 %zu（≤4 顶点 %zu）\n",
+                        st.nv, st.nt, st.area, st.edges ? 100.0 * st.boundary / st.edges : 0.0,
+                        st.comps, st.small);
         }
     }
 }

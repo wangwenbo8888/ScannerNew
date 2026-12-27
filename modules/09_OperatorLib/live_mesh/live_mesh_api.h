@@ -183,8 +183,9 @@ LIVE_MESH_API LiveMeshSyncResult runLiveMeshSyncCheck(
     const std::vector<std::vector<float>>& framesCamXyz,
     const std::vector<std::array<double, 12>>& posesRt);
 
-/// 261212 终局流式 GPU 构网器（供全局优化重放 100% 全量优化位姿帧用，不抽 1/46，
-/// ~1ms/帧，1.3 万帧 ~10 秒出与实时同等致密的终局三角网格；直接输出 OpenCV 世界系）
+/// 261212 同步 GPU 构网助手（逐帧喂入、一次 finish 出索引网格，直接输出 OpenCV 世界系；~1ms/帧）。
+/// 原供全局优化重放做终局构网；261227 融合构网退役至两条线后收工改走 TSDF＋MC，产品代码不再调用，
+/// 只作单测夹具（含实时会话也在用的抗噪开关 minHitFrames／carveSteps 的用例）。
 class LIVE_MESH_API LiveMeshGpuBuilder {
 public:
     explicit LiveMeshGpuBuilder(float gridMm, int minHitFrames = 1, int carveSteps = 0);

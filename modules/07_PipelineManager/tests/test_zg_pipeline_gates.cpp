@@ -6,7 +6,7 @@
 #include <vector>
 
 #include "pipelines/globaloptim/gba_frame_health.h"
-#include "pipelines/globaloptim/zg_mesh_ply.h"
+#include "pipelines/globaloptim/final_mesh_ply.h"
 #include "pipelines/scan/fivechain/fc_line_continuity.h"
 
 using namespace Scanner::pipeline;
@@ -96,16 +96,15 @@ TEST(ZgPipelineGatesTest, BaFrameHealthQuarantinesHighResidAndLowObs) {
     EXPECT_EQ(rZeroMin.quarantined[2], 0u);
 }
 
-TEST(ZgPipelineGatesTest, WriteZgMeshBinaryPlyMirrorsZAndReversesWinding) {
-    const auto tmp = std::filesystem::temp_directory_path() / "test_zg_mesh_ply_out.ply";
+// 261227 融合构网退役至两条线：落盘助手只剩「OpenCV 世界系直出」一种（原给 Z6 用的镜像 z、翻绕序分支已删）
+TEST(ZgPipelineGatesTest, WriteFinalMeshBinaryPlyKeepsOpenCvCoordinatesAndWinding) {
+    const auto tmp = std::filesystem::temp_directory_path() / "test_final_mesh_ply_out.ply";
     std::error_code ec;
     std::filesystem::remove(tmp, ec);
-
-    const float verts[9] = {0.0f, 0.0f, -300.0f,  10.0f, 0.0f, -300.0f,  0.0f, 10.0f, -300.0f};
+    const float verts[9] = {0.0f, 0.0f, 300.0f,  10.0f, 0.0f, 300.0f,  0.0f, 10.0f, 300.0f};
     const uint32_t tris[3] = {0, 1, 2};
-    ASSERT_TRUE(writeZgMeshBinaryPly(tmp.string(), verts, 3, tris, 1, true));
+    ASSERT_TRUE(writeFinalMeshBinaryPly(tmp.string(), verts, 3, tris, 1));
     ASSERT_TRUE(std::filesystem::exists(tmp));
-
     std::ifstream f(tmp, std::ios::binary);
     std::string line;
     while (std::getline(f, line)) {
@@ -113,18 +112,15 @@ TEST(ZgPipelineGatesTest, WriteZgMeshBinaryPlyMirrorsZAndReversesWinding) {
     }
     float rv[9]{};
     f.read(reinterpret_cast<char*>(rv), sizeof(rv));
-    EXPECT_FLOAT_EQ(rv[2], 300.0f);
-    EXPECT_FLOAT_EQ(rv[5], 300.0f);
-    EXPECT_FLOAT_EQ(rv[8], 300.0f);
+    for (int i = 0; i < 9; ++i) EXPECT_FLOAT_EQ(rv[i], verts[i]) << "坐标原样落盘（第 " << i << " 个数）";
     uint8_t n = 0;
     int32_t idx[3]{};
     f.read(reinterpret_cast<char*>(&n), 1);
     f.read(reinterpret_cast<char*>(idx), sizeof(idx));
     EXPECT_EQ(n, 3u);
     EXPECT_EQ(idx[0], 0);
-    EXPECT_EQ(idx[1], 2);
-    EXPECT_EQ(idx[2], 1);
-
+    EXPECT_EQ(idx[1], 1);
+    EXPECT_EQ(idx[2], 2);
     std::filesystem::remove(tmp, ec);
 }
 

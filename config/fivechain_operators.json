@@ -564,39 +564,6 @@
       "_c_rmsMultiplier": "RMS 门倍率（1/2/5；沙盒默认 2，即 4.0mm）",
       "rmsMultiplier": 2
     },
-    "zg_online_fusion": {
-      "_": "【261212 自 zg_chain 沙盒移植】Z4 在线 TSDF 融合（ZGAPI_PointFusion GPU/CPU 引擎，与现役点云融合并行跑旁路，不破坏现有编辑/删除，停机可选导出 TSDF 三角网格 PLY）。",
-      "_c_enabled": "总开关：false＝关闭（默认零回归）；true＝扫描期同步运行 Z4 在线 TSDF 融合（重启软件生效）",
-      "enabled": false,
-      "_c_engine": "融合引擎后端：\"gpu\"＝CUDA 显卡哈希 TSDF 融合（推荐）｜\"cpu\"＝处理器版兜底",
-      "engine": "gpu",
-      "_c_gridMm": "TSDF 体素栅格边长（mm，越小越精细但显存与耗时越大；沙盒定值 0.5）",
-      "gridMm": 0.5,
-      "_c_avgFuse": "跨帧融合方式：true＝加权运行平均（抑制单面抖动）｜false＝min|sdf| 原味",
-      "avgFuse": true,
-      "_c_perFrameVote": "帧内同格聚合：true＝每帧每格一票（消除激光线密集区密度偏置）",
-      "perFrameVote": true,
-      "_c_exportPlyOnStop": "停止扫描/结束会话时是否自动执行 Marching Cubes 构网并导出 PLY",
-      "exportPlyOnStop": true,
-      "_c_outPath": "停机导出的 TSDF 网格文件路径（相对程序工作目录或绝对路径）",
-      "outPath": "artifacts/zg_online_tsdf.ply"
-    },
-    "zg_orig_fusion": {
-      "_": "【261212 自 zg_chain 沙盒移植；261226 收工 TSDF 接 MC 修订】收工（关闭会话、全局优化）构网的本节设置。261226 起 Z6 收工重放让位：缺省由 tsdf_shell_mc（带截断带 TSDF＋经典 Marching Cubes）出网格，本节只管「收工定档」（autoFitGrid/gridBudgetSlots/gridMaxFactor，请求格长）与「收工落盘 MC 网格」（enabled）；global_optim.finalSource=legacy 时才回到 Z6 收工重放（仅 GPU 后端）。",
-      "_c_retired": "【261226 随 Z6 收工重放让位退役、出现即告警并被忽略的键】backend、maxFrames、outPath，以及仅 CPU 后端读取的 threads/neighborDistMm/radiusFactor/keyframeDivisor/keyframeAngleDeg/windowScale/allocAllBlocks/simdMode/recRegularize/recAvgRadius/recSmoothIters。落盘路径改由 tsdf_shell_mc.outPath 给。",
-      "_c_enabled": "收工落盘 MC 网格：true＝关闭会话后把收工 TSDF＋MC 网格落盘到 tsdf_shell_mc.outPath（缺省）；false＝不落盘（网格照常推 3D 显示、顶点照常作终版点云）。legacy 模式下＝是否运行 Z6 收工重放",
-      "enabled": true,
-      "_c_followUiResolution": "请求格长是否跟随界面点云分辨率档（true＝界面选 0.1/0.3/0.5mm 时同档起步；false＝使用下方固定 gridMm）",
-      "followUiResolution": true,
-      "_c_gridMm": "体素栅格边长（mm，下限 0.05；仅 followUiResolution=false 时生效）——收工定档的请求格长",
-      "gridMm": 0.5,
-      "_c_autoFitGrid": "【261220】收工定档：建终局表前，按将投喂的同一批帧数各候选格长（上方格长×1/2/3/4/5/6/8）下的 TSDF 槽数，取装得下预算的最细格长（上方格长是上限）。false＝按上方格长直接建表（0.1 mm 档扫大物体会表满、网格不完整）",
-      "autoFitGrid": true,
-      "_c_gridBudgetSlots": "收工定档的槽数预算（缺省 4,500 万）。mc 模式按「窄带估算数×global_optim.tsdfBandFactor」折成带内体素数与预算比，并受显存预算约束（表＋Marching Cubes 输出缓冲一起算，16 GB 机器约 6 GB）",
-      "gridBudgetSlots": 45000000,
-      "_c_gridMaxFactor": "收工定档候选格长的最大倍数（1..64）：全部候选都超预算时取最粗候选并记 WARN；也是收工表降档兜底的最粗格长",
-      "gridMaxFactor": 8
-    },
     "live_mesh_preview": {
       "_": "【261212 自 zg_chain 沙盒移植】扫描期实时三角面预览（独立异步线程 + GPU 实时构网 InstantMesh 净室重写 + CUDA-GL 显卡直连渲染，三角留显存不搬回内存，单次画屏 <0.1ms；出错自动退回内存渲染，满丢不反压扫描链）。",
       "_c_enabled": "总开关：false＝关闭，保持现役纯点云扫描显示（默认零回归）；true＝扫描期实时生长并显示三角面网格（重启软件生效）",
@@ -623,7 +590,7 @@
       "carveSteps": 16
     },
     "pointcloud_fusion": {
-      "_": "【261226 三期全切·设计 docs/plans/2026-12-26-点云融合切换TSDF-三期全切-design.md】底层点云数据（入仓/scan_laser_final.ply/导出/后处理输入）的融合来源＝数据 TSDF（唯一的激光融合）：扫描中每帧喂入数据 TSDF、出零交叉表面点快照。收工重放自 261226「收工 TSDF 接 MC」起改由 tsdf_shell_mc（带截断带 TSDF＋经典 Marching Cubes）出网格、顶点为终版点云（见该节与 global_optim.finalSource；legacy 模式下仍由数据 TSDF 重放出终版点云），法线＝视线法线；不成形时保留会话层快照。原 liveCloud／finalCloud 两个键已退役（出现即告警、被忽略）。",
+      "_": "【261226 三期全切·设计 docs/plans/2026-12-26-点云融合切换TSDF-三期全切-design.md】底层点云数据（入仓/scan_laser_final.ply/导出/后处理输入）的融合来源＝数据 TSDF（唯一的激光融合）：扫描中每帧喂入数据 TSDF、出零交叉表面点快照。收工重放自 261226「收工 TSDF 接 MC」起改由 tsdf_shell_mc（带截断带 TSDF＋经典 Marching Cubes）出网格、顶点为终版点云（见该节；261227 融合构网退役至两条线后 Z6 收工重放与 legacy 回退开关已删），法线＝视线法线；不成形时保留会话层快照。原 liveCloud／finalCloud 两个键已退役（出现即告警、被忽略）。",
       "_c_liveTableSlots": "数据 TSDF 表容量（2 的幂；26 B/槽，2^26＝约 1.74 GB 显存，五链构造期分配——早于实时三角面选档；配置值取不大于它的最大 2 的幂，下限 2^20。261226 起分配前过显存预算：分配后空闲不足总显存 20% 时表逐次减半、表已最小再把提取缓冲减半，最小尺寸仍放不下则拒绝开会话）",
       "liveTableSlots": 67108864,
       "_c_liveMinHitFrames": "表面点导出的独立命中帧数门（1..16；与 live_mesh_preview.minHitFrames 同门，拦单帧噪点）",
@@ -636,9 +603,21 @@
       "liveExtractMinIntervalMs": 200
     },
     "tsdf_shell_mc": {
-      "_": "【261226 收工 TSDF 接 MC·设计 docs/plans/2026-12-26-收工TSDF接MC出点云-design.md】关闭会话（全局优化）之后的收工流程：带截断带的 TSDF 融合优化后位姿的激光原料点 → 经典 Marching Cubes 出网格 → 终版点云取网格顶点送后处理（后处理链不变）；网格同时推 3D 显示、按 zg_orig_fusion.enabled 落盘。扫描中的显示仍用 LiveMesh（live_mesh_preview），不受本节影响。",
+      "_": "【261226 收工 TSDF 接 MC·设计 docs/plans/2026-12-26-收工TSDF接MC出点云-design.md】关闭会话（全局优化）之后的收工流程：带截断带的 TSDF 融合优化后位姿的激光原料点 → 经典 Marching Cubes 出网格 → 终版点云取网格顶点送后处理（后处理链不变）；网格同时推 3D 显示、按本节 exportMesh 落盘。扫描中的显示仍用 LiveMesh（live_mesh_preview），不受本节影响。【261227 融合构网退役至两条线】原 zg_orig_fusion 节的定档与落盘键迁入本节（exportMesh／followUiResolution／gridMm／autoFitGrid／gridBudgetSlots／gridMaxFactor），Z6 收工重放与 legacy 回退开关（global_optim.finalSource）已删。",
       "_c_enabled": "总开关：true＝正常（缺省）；false＝收工不建 TSDF＋MC 表，终版走回退链（保留会话层快照并标降级）——只供排障",
       "enabled": true,
+      "_c_exportMesh": "收工落盘 MC 网格：true＝关闭会话后把成品网格落盘到 tsdf_shell_mc.outPath；false＝不落盘（网格照常推 3D 显示、顶点照常作终版点云）。原 zg_orig_fusion.enabled（261227 退役改名）",
+      "exportMesh": true,
+      "_c_followUiResolution": "请求格长是否跟随界面点云分辨率档（true＝界面选 0.1/0.3/0.5mm 时同档起步；false＝使用下方固定 gridMm）。原 zg_orig_fusion.followUiResolution",
+      "followUiResolution": true,
+      "_c_gridMm": "固定请求格长（mm，下限 0.05；仅 followUiResolution=false 时生效）。原 zg_orig_fusion.gridMm",
+      "gridMm": 0.5,
+      "_c_autoFitGrid": "收工定档：建收工表前，按将投喂的同一批帧数各候选格长（请求格长×1/2/3/4/5/6/8）下的槽数，取装得下预算的最细格长（请求格长是上限）；false＝按请求格长直接建表。原 zg_orig_fusion.autoFitGrid",
+      "autoFitGrid": true,
+      "_c_gridBudgetSlots": "收工定档的槽数预算（缺省 4,500 万）。按「窄带估算数×global_optim.tsdfBandFactor」折成带内体素数与预算比，并受显存预算约束。原 zg_orig_fusion.gridBudgetSlots",
+      "gridBudgetSlots": 45000000,
+      "_c_gridMaxFactor": "收工定档候选格长的最大倍数（1..64）：全部候选都超预算时取最粗候选并记 WARN；也是收工表降档兜底的最粗格长。原 zg_orig_fusion.gridMaxFactor",
+      "gridMaxFactor": 8,
       "_c_truncFactor": "截断距离 τ＝本系数×格长（大于 1、至多 4）：每个激光点沿视线在 ±τ 范围内的格点上写带符号距离（相机侧为负）。经典 Marching Cubes 要求立方体八角都有值，所以带必须比表面厚；越大带越厚、槽数越多",
       "truncFactor": 2.0,
       "_c_lateralFactor": "横向半窗＝本系数×格长（0.1..4）：每个点只刷新视线两旁这么多格。快扫（激光线间距大）时网格在激光线之间出空洞，就调大它",
@@ -651,13 +630,11 @@
       "regridLoad": 0.9,
       "_c_cornerRayGateDot": "Marching Cubes 角间观察方向门：立方体各角记录的观测方向与锚角方向的点积须大于本值才切这个立方体（−0.5≈120° 容限）——防薄壁两侧的观测混在一起切出假面",
       "cornerRayGateDot": -0.5,
-      "_c_outPath": "收工落盘的 MC 网格 PLY 路径（zg_orig_fusion.enabled=true 时落盘）",
+      "_c_outPath": "收工落盘的 MC 网格 PLY 路径（exportMesh=true 时落盘）",
       "outPath": "artifacts/tsdf_mc_mesh.ply"
     },
     "global_optim": {
       "_": "【261226 收工 TSDF 接 MC】全局优化（关闭会话）后的收工流程设置。",
-      "_c_finalSource": "终版点云来源：\"mc\"（缺省）＝带截断带 TSDF＋经典 Marching Cubes 出网格、顶点为终版点云；\"legacy\"＝回到本设计之前的行为（Z6 收工重放＋数据 TSDF 重放出终版点云）。回退开关，只保留一个版本期",
-      "finalSource": "mc",
       "_c_tsdfBandFactor": "收工定档的带内体系数：带截断带的体素数≈窄带估算数×本系数（用于选格长与表容量；下限 1）。缺省 1.5——261226 真机两趟实测「在用槽数／带内估算数」为 0.61（0.3 mm、0.1 mm 各一趟），据此把原推算值 2.5 修正为 1.5。换扫描方式或工件类型后，若日志『收工 TSDF＋MC』行里在用槽数与带内估算数相差明显，按实测比再调",
       "tsdfBandFactor": 1.5
     },

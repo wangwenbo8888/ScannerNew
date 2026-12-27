@@ -229,62 +229,30 @@ Scanner::Result ScanPipeline::start() {
                 gbaFrameHealth_.replayResidMm, gbaFrameHealth_.replayMinObs,
                 100.0 * gbaFrameHealth_.maxQuarantineFrac);
         }
-        // 261212 自 zg_chain 沙盒移植：Z6 原版融合复刻重放构网（config zg_orig_fusion.*）
-        // 261226 收工「TSDF 接 MC」：Z6 收工重放让位——本节还读的键只剩：enabled（含义改为「收工落盘 MC 网格」）、
-        // followUiResolution/gridMm（请求格长）、autoFitGrid/gridBudgetSlots/gridMaxFactor（收工定档，mc 模式也用）。
-        // backend/maxFrames/outPath 与仅 CPU 后端读取的键退役：出现即告警、被忽略（同 pointcloud_fusion 的
-        // liveCloud/finalCloud）。legacy 模式的 Z6 收工构网只有 GPU 后端（GPU 不可用时代码内自动回退 CPU 复刻件）
+        // 261227 融合构网退役至两条线：收工 TSDF＋MC 的设置由纯函数读取（pipelines/scan/shell_mc_config.h）。
+        // 旧节 zg_online_fusion／zg_orig_fusion 与旧键 global_optim.finalSource（Z4 在线融合、Z6 收工重放、
+        // legacy 回退开关）出现即告警、被忽略；定档与落盘改由 tsdf_shell_mc 的同名新键给出。
         {
-            zgOrigFusionEnabled_ = false;
-            zgOrigFusionUseGpu_ = true;
-            zgOrigFusionFollowUiRes_ = true;
-            zgOrigFusionCfg_ = zfo::OrigFusionConfig{};
-            zgOrigFusionOutPath_ = "artifacts/zg_orig_fusion_mesh.ply";
-            zgOrigFusionMaxFrames_ = 300;
-            liveMeshMinHitFrames_ = 1;
-            liveMeshCarveSteps_ = 0;
-            zgOrigFusionAutoFitGrid_ = true;             // 261220 收工定档（缺省开）
-            zgOrigFusionGridBudgetSlots_ = 45000000LL;
-            zgOrigFusionGridMaxFactor_ = 8;
-            if (fcOpsLoaded_ && fcOpsJson_.contains("zg_orig_fusion")
-                && fcOpsJson_.at("zg_orig_fusion").is_object()) {
-                const auto& zj = fcOpsJson_.at("zg_orig_fusion");
-                for (const char* retired : {"backend", "maxFrames", "outPath", "threads", "neighborDistMm",
-                                            "radiusFactor", "keyframeDivisor", "keyframeAngleDeg", "windowScale",
-                                            "allocAllBlocks", "simdMode", "recRegularize", "recAvgRadius",
-                                            "recSmoothIters"})
-                    if (zj.contains(retired))
-                        JMW_LOG_WARN("07-ScanPipeline",
-                            "[ScanPipeline] zg_orig_fusion.{} 已退役（261226 收工 TSDF 接 MC：Z6 收工重放让位）——"
-                            "该键被忽略", retired);
-                zgOrigFusionEnabled_ = zj.value("enabled", false);
-                zgOrigFusionFollowUiRes_ = zj.value("followUiResolution", true);
-                zgOrigFusionCfg_.grid = std::max(0.05, zj.value("gridMm", 0.5));
-                // 261220 收工定档（设计 docs/plans/2026-12-20-点云融合切换TSDF-二期-design.md §5）
-                zgOrigFusionAutoFitGrid_ = zj.value("autoFitGrid", true);
-                zgOrigFusionGridBudgetSlots_ =
-                    std::max<long long>(1LL, zj.value("gridBudgetSlots", 45000000LL));
-                zgOrigFusionGridMaxFactor_ =
-                    std::max(1, std::min(64, zj.value("gridMaxFactor", 8)));
-            }
-            if (fcOpsLoaded_ && fcOpsJson_.contains("live_mesh_preview")
-                && fcOpsJson_.at("live_mesh_preview").is_object()) {
-                const auto& lj = fcOpsJson_.at("live_mesh_preview");
-                liveMeshMinHitFrames_ = std::max(1, std::min(16, lj.value("minHitFrames", 1)));
-                liveMeshCarveSteps_ = std::max(0, std::min(16, lj.value("carveSteps", 0)));
+            shellMc_ = shellMcSettingsOf(fcOpsLoaded_ ? &fcOpsJson_ : nullptr);
+            if (fcOpsLoaded_) {
+                for (const auto& rk : retiredFusionKeys(&fcOpsJson_))
+                    JMW_LOG_WARN("07-ScanPipeline",
+                        "[ScanPipeline] {} 已退役（261227 融合构网退役至两条线：Z4 在线融合、Z6 收工重放、legacy 重放已删除）"
+                        "——该键被忽略；收工定档与落盘请改用 tsdf_shell_mc 的 exportMesh／followUiResolution／gridMm／"
+                        "autoFitGrid／gridBudgetSlots／gridMaxFactor", rk);
             }
             JMW_LOG_INFO("07-ScanPipeline",
-                "[ScanPipeline] zg_orig_fusion：enabled={}（mc 模式＝收工落盘 MC 网格；legacy＝Z6 收工重放，仅 GPU 后端）"
-                "｜请求格长={}mm 跟随界面={}｜收工定档 autoFitGrid={} budget={}万 maxFactor={}",
-                zgOrigFusionEnabled_ ? "开" : "关",
-                zgOrigFusionCfg_.grid, zgOrigFusionFollowUiRes_ ? "是" : "否",
-                zgOrigFusionAutoFitGrid_ ? "开" : "关",
-                zgOrigFusionGridBudgetSlots_ / 10000, zgOrigFusionGridMaxFactor_);
+                "[ScanPipeline] 收工终版来源：mc——带截断带 TSDF＋经典 Marching Cubes 出网格，顶点为终版点云｜"
+                "收工 TSDF＋MC：{}（tsdf_shell_mc：trunc={} lateral={} minHitFrames={} minWeight={} regridLoad={} "
+                "cornerRayGateDot={} bandFactor={} out={}｜落盘={} 请求格长={}mm 跟随界面={}｜收工定档 autoFitGrid={} "
+                "budget={}万 maxFactor={}）",
+                shellMc_.enabled ? "开" : "关", shellMc_.truncFactor, shellMc_.lateralFactor, shellMc_.minHitFrames,
+                shellMc_.minWeight, shellMc_.regridLoad, shellMc_.cornerRayGateDot, shellMc_.bandFactor, shellMc_.outPath,
+                shellMc_.exportMesh ? "开" : "关", shellMc_.requestGridMm, shellMc_.followUiResolution ? "是" : "否",
+                shellMc_.autoFitGrid ? "开" : "关", shellMc_.gridBudgetSlots / 10000, shellMc_.gridMaxFactor);
         }
         // 261226 三期全切：数据 TSDF 是唯一的激光融合——live* 五键恒读；liveCloud／finalCloud 两键已退役
         {
-            tsdfMinHitFrames_ = fcCfg.tsdfMinHitFrames;
-            tsdfMaxSurfacePoints_ = fcCfg.tsdfMaxSurfacePoints;
             if (fcOpsLoaded_ && fcOpsJson_.contains("pointcloud_fusion")
                 && fcOpsJson_.at("pointcloud_fusion").is_object()) {
                 const auto& pj = fcOpsJson_.at("pointcloud_fusion");
@@ -304,54 +272,12 @@ Scanner::Result ScanPipeline::start() {
                 fcCfg.tsdfExtractMinIntervalMs = std::max(50, pj.value("liveExtractMinIntervalMs", 200));
                 fcCfg.tsdfMaxSurfacePoints = static_cast<size_t>(std::clamp<long long>(
                     pj.value("live_maxSurfacePoints", 16000000LL), 1000000LL, 64000000LL));
-                tsdfMinHitFrames_ = fcCfg.tsdfMinHitFrames;
-                tsdfMaxSurfacePoints_ = fcCfg.tsdfMaxSurfacePoints;
             }
             JMW_LOG_INFO("07-ScanPipeline",
                 "[ScanPipeline] 扫描中点云来源：tsdf（数据 TSDF＝唯一激光融合；{} 槽 minHitFrames={} "
                 "regridLoad={} maxGrid={}mm 提取≥{}ms 提取缓冲≤{}）",
                 fcCfg.tsdfSlots, fcCfg.tsdfMinHitFrames, fcCfg.tsdfRegridLoad, fcCfg.tsdfMaxGridMm,
                 fcCfg.tsdfExtractMinIntervalMs, fcCfg.tsdfMaxSurfacePoints);
-        }
-        // 261226 收工「TSDF 接 MC」（设计 docs/plans/2026-12-26-收工TSDF接MC出点云-design.md §7）：
-        // 全局优化后带截断带 TSDF＋经典 MC 出网格，终版点云取顶点——config tsdf_shell_mc.*；
-        // 回退开关 global_optim.finalSource = mc（缺省）| legacy（保留一个版本期，legacy＝回到本设计之前的行为）
-        {
-            if (fcOpsLoaded_ && fcOpsJson_.contains("global_optim")
-                && fcOpsJson_.at("global_optim").is_object()) {
-                const auto& gj = fcOpsJson_.at("global_optim");
-                if (gj.contains("finalSource")) {
-                    const std::string fs = gj.value("finalSource", std::string("mc"));
-                    if (fs == "legacy") finalSourceLegacy_ = true;
-                    else if (fs != "mc") {
-                        JMW_LOG_WARN("07-ScanPipeline",
-                            "[ScanPipeline] global_optim.finalSource=\"{}\" 认不出（只认 mc | legacy）——按 mc", fs);
-                    }
-                }
-                // 收工定档槽数估算的带内体系数：带截断带的体素数≈窄带估算数×它（缺省 1.5＝261226 真机两趟实测
-                // 「在用槽／带内估算」0.606、0.614 对原推算值 2.5 的修正；下限 1）
-                tsdfBandFactor_ = std::max(1.0, gj.value("tsdfBandFactor", 1.5));
-            }
-            if (fcOpsLoaded_ && fcOpsJson_.contains("tsdf_shell_mc")
-                && fcOpsJson_.at("tsdf_shell_mc").is_object()) {
-                const auto& mj = fcOpsJson_.at("tsdf_shell_mc");
-                shellMcEnabled_ = mj.value("enabled", true);
-                shellMcTruncFactor_ = std::clamp(mj.value("truncFactor", 2.0f), 1.01f, 4.0f);
-                shellMcLateralFactor_ = std::clamp(mj.value("lateralFactor", 1.5f), 0.1f, 4.0f);
-                shellMcMinHitFrames_ = std::clamp(mj.value("minHitFrames", 2), 1, 16);
-                shellMcMinWeight_ = std::max(0.01f, mj.value("minWeight", 0.25f));
-                shellMcRegridLoad_ = std::clamp(mj.value("regridLoad", 0.90), 0.05, 0.95);
-                shellMcCornerRayGateDot_ = std::clamp(mj.value("cornerRayGateDot", -0.5f), -0.99f, 0.99f);
-                shellMcOutPath_ = mj.value("outPath", shellMcOutPath_);
-            }
-            JMW_LOG_INFO("07-ScanPipeline",
-                "[ScanPipeline] 收工终版来源：{}（config global_optim.finalSource）｜收工 TSDF＋MC：{}"
-                "（tsdf_shell_mc：trunc={} lateral={} minHitFrames={} minWeight={} regridLoad={} cornerRayGateDot={} "
-                "bandFactor={} out={}）",
-                finalSourceLegacy_ ? "legacy——Z6 收工重放＋数据 TSDF 重放出终版点云（回退开关，保留一个版本期）"
-                                   : "mc——带截断带 TSDF＋经典 Marching Cubes 出网格，顶点为终版点云",
-                shellMcEnabled_ ? "开" : "关", shellMcTruncFactor_, shellMcLateralFactor_, shellMcMinHitFrames_,
-                shellMcMinWeight_, shellMcRegridLoad_, shellMcCornerRayGateDot_, tsdfBandFactor_, shellMcOutPath_);
         }
         // 261206 会话内续采（config session_resume.keepChainAlive，缺省关＝原行为「M 停采即
         // 停链」）：开＝M 停采为链保活暂停（地图／发号／融合云／观测保留、在飞帧排空后全量

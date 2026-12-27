@@ -5035,12 +5035,12 @@ TEST(FcReplay, ReplayVoxelMatchesLiveChain) {
               << " 点 重放 " << same.replayPts << " 点（比 " << ratioOf(same) << "）｜旧口径 0.25mm：实时 "
               << legacy.live.size() << " 点 重放 " << legacy.replayPts << " 点（比 " << ratioOf(legacy) << "）"
               << std::endl;
-    // 三期全切（数据 TSDF）：终版＝收工重放里数据 TSDF 的零交叉表面点，格长＝重放表格长（与 Z6 同源），
+    // 261227 融合构网退役至两条线后：终版＝收工 TSDF＋MC 网格的顶点，格长＝收工定档的格长，
     // 不再随 laserVoxelSizeMm 变——首点制下「旧口径 0.25mm 重放点数明显偏多」的分叉不复存在。新判据：
-    //   ① 两次运行终版都来自数据 TSDF 重放；② 实时表格长不影响终版（同一批原料、同一重放格长 →
+    //   ① 两次运行终版都来自 MC；② 实时表格长不影响终版（同一批原料、同一收工格长 →
     //   两次运行的终版点数一致）；比值与「按格长量化的去重格数」只进日志
-    EXPECT_EQ(same.src, Scanner::pipeline::FinalCloudSource::TsdfReplay) << same.runMsg;
-    EXPECT_EQ(legacy.src, Scanner::pipeline::FinalCloudSource::TsdfReplay) << legacy.runMsg;
+    EXPECT_EQ(same.src, Scanner::pipeline::FinalCloudSource::McVertices) << same.runMsg;
+    EXPECT_EQ(legacy.src, Scanner::pipeline::FinalCloudSource::McVertices) << legacy.runMsg;
     ASSERT_GT(same.replayGridMm, 0.0);
     ASSERT_GT(same.replayPts, 0u);
     EXPECT_EQ(same.replayPts, legacy.replayPts) << "终版不应随实时表格长变化";

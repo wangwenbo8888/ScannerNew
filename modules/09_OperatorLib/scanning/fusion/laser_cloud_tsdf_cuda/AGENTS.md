@@ -4,7 +4,7 @@
 
 ## 一行速记
 
-`LaserCloudTsdfCuda`：扫描中的数据 TSDF——与首点融合同帧喂入的另一张 GPU 表，出零交叉表面点快照（`pointcloud_fusion.liveCloud=tsdf` 时启用，缺省关）。
+`LaserCloudTsdfCuda`：扫描中的数据 TSDF——扫描中唯一的激光融合（261226 三期全切起），出零交叉表面点快照。
 
 ## 本目录禁令
 

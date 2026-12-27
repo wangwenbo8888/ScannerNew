@@ -7,7 +7,6 @@
 #include "fc_line_continuity.h"
 #include "cuda_census.h"
 #include "jmw_logging.h"   // 261103 FC-EPAIR 探针（聚合日志）
-#include "pipelines/globaloptim/zg_mesh_ply.h"   // 261212 Z4 在线 TSDF 网格写出
 
 #include <algorithm>
 #include <chrono>
@@ -434,7 +433,7 @@ FiveChainExecutor::FiveChainExecutor(Harness& h, int firstIdx, int totalCycles,
             lineJumpMm_, lineMinRunPts_, linePlaneGateMm_);
     }
     reconCpu_ = std::make_unique<calib::LaserReconstructCpu>(reconP_);
-    // —— 261212 自 zg_chain 沙盒移植：Z1 三维化 / Z3 质量门 / Z4 在线 TSDF 融合 ——
+    // —— 261212 自 zg_chain 沙盒移植：Z1 三维化 / Z3 质量门（Z4 在线 TSDF 融合 261227 退役删除）——
     {
         const auto& jTri = h_.cfg_.opParams("zg_triangulate");
         if (jTri.is_object() && jTri.value("enabled", false)) {
@@ -464,33 +463,6 @@ FiveChainExecutor::FiveChainExecutor(Harness& h, int firstIdx, int totalCycles,
             JMW_LOG_INFO("07-FiveChain",
                 "[FC-ZG] Z3 质量门（zg_dispatch_gate）已启用: minMarkers={} rms<={:.2f}mm (base={}×{})",
                 zgGateMinMarkers_, zgGateRmsMm_ * zgGateRmsMult_, zgGateRmsMm_, zgGateRmsMult_);
-        }
-    }
-    {
-        const auto& jPf = h_.cfg_.opParams("zg_online_fusion");
-        if (jPf.is_object() && jPf.value("enabled", false)) {
-            vfm::Options opt;
-            opt.grid_size = jPf.value("gridMm", 0.5f);
-            opt.engine = jPf.value("engine", std::string("gpu"));
-            opt.avg_fuse = jPf.value("avgFuse", true);
-            opt.per_frame_vote = jPf.value("perFrameVote", true);
-            zgOnlineExportOnStop_ = jPf.value("exportPlyOnStop", true);
-            zgOnlineOutPath_ = jPf.value("outPath", std::string("artifacts/zg_online_tsdf.ply"));
-            try {
-                zgOnlinePf_ = std::make_unique<ZGAPI_PointFusion>();
-                zgOnlinePf_->Initialize(opt);
-                zgOnlineFuseOn_ = true;
-                JMW_LOG_INFO("07-FiveChain",
-                    "[FC-ZG] Z4 在线 TSDF 融合（zg_online_fusion）已启用: engine={} grid={}mm "
-                    "avgFuse={} perFrameVote={} exportOnStop={} out={}",
-                    opt.engine, opt.grid_size, opt.avg_fuse, opt.per_frame_vote,
-                    zgOnlineExportOnStop_, zgOnlineOutPath_);
-            } catch (const std::exception& e) {
-                JMW_LOG_WARN("07-FiveChain",
-                    "[FC-ZG] zg_online_fusion 初始化失败（已降级关闭）: {}", e.what());
-                zgOnlinePf_.reset();
-                zgOnlineFuseOn_ = false;
-            }
         }
     }
     // 261031 口径统一：CMTT uR 偏置模型注册（离线拟合产物——FitUrbiasModel
@@ -751,7 +723,7 @@ FiveChainExecutor::~FiveChainExecutor() {
         return static_cast<double>(t - tStop0) / 1000000.0;
     };
     stopAll();
-    // 261212 Z1/Z3/Z4 停机摘要＋Z4 在线 TSDF 网格落盘（仅启用时执行）
+    // 261212 Z1/Z3 停机摘要（Z4 在线融合 261227 退役删除）
     if (zgTriOn_) {
         JMW_LOG_INFO("07-FiveChain",
             "[FC-ZG] Z1 三维化累计: kept={} depthOut={} xyOut={}",
@@ -765,25 +737,6 @@ FiveChainExecutor::~FiveChainExecutor() {
         JMW_LOG_INFO("07-FiveChain",
             "[FC-LINECONT] 沿线 3D 连续性门累计剔除={} 点（台阶遮挡错配/反光短碎段）",
             zContPruned_.load());
-    }
-    if (zgOnlineFuseOn_ && zgOnlinePf_) {
-        const long long nf = zgOnlineFusedFrames_.load();
-        if (zgOnlineExportOnStop_ && nf > 0) {
-            const int nt = zgOnlinePf_->Reconstruct(nullptr);
-            const int nv = zgOnlinePf_->GetVerticesNum();
-            if (nt > 0 && nv > 0 && zgOnlinePf_->GetVertexs() && zgOnlinePf_->GetTriangleIndices()) {
-                const bool ok = Scanner::pipeline::writeZgMeshBinaryPly(
-                    zgOnlineOutPath_, zgOnlinePf_->GetVertexs(), static_cast<size_t>(nv),
-                    zgOnlinePf_->GetTriangleIndices(), static_cast<size_t>(nt), true);
-                JMW_LOG_INFO("07-FiveChain",
-                    "[FC-ZG] Z4 在线 TSDF 停机构网: 融合帧={} 顶点={} 三角={} 导出{}({})",
-                    nf, nv, nt, ok ? "成功" : "失败", zgOnlineOutPath_);
-            } else {
-                JMW_LOG_INFO("07-FiveChain",
-                    "[FC-ZG] Z4 在线 TSDF 停机构网: 融合帧={} 输出 0 三角", nf);
-            }
-        }
-        zgOnlinePf_.reset();
     }
     const long long tSync0 = steadyNs();
     if (tSync0 - tStop0 > 200000000LL)
@@ -3326,28 +3279,6 @@ void FiveChainExecutor::fuseLoop() {
                                   j->eCount, j->prod.R, j->prod.T);
                 }
                 const long long fzB = steadyNs();
-                // 261212 Z4 在线 TSDF 融合旁路（operators.zg_online_fusion.enabled=true）
-                if (zgOnlineFuseOn_ && zgOnlinePf_) {
-                    const float* eb = eBlocks_[static_cast<size_t>(j->eSlot)];
-                    const int np = j->eCount;
-                    zgOnlinePtsBuf_.resize(static_cast<size_t>(np) * 3);
-                    for (int qi = 0; qi < np; ++qi) {
-                        zgOnlinePtsBuf_[3 * qi + 0] = eb[3 * qi + 0];
-                        zgOnlinePtsBuf_[3 * qi + 1] = eb[3 * qi + 1];
-                        zgOnlinePtsBuf_[3 * qi + 2] = -eb[3 * qi + 2];  // OpenCV → ZG
-                    }
-                    double Rz[9], tz[3];
-                    zg::conjugatePoseToZg(j->prod.R, j->prod.T, Rz, tz);
-                    const double pose16[16] = {
-                        Rz[0], Rz[1], Rz[2], tz[0],
-                        Rz[3], Rz[4], Rz[5], tz[1],
-                        Rz[6], Rz[7], Rz[8], tz[2],
-                        0.0,   0.0,   0.0,   1.0
-                    };
-                    if (zgOnlinePf_->InsertFrames(zgOnlinePtsBuf_.data(), np, pose16) > 0) {
-                        zgOnlineFusedFrames_.fetch_add(1, std::memory_order_relaxed);
-                    }
-                }
                 const long long t0 = steadyNs();
                 h_.timeBegin();
                 // 【P0-b】滞后记账：先落地上一帧的 Finish（同步近似零等待——

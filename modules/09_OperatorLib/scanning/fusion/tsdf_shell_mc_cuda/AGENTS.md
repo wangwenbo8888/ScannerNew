@@ -4,7 +4,7 @@
 
 ## 一行速记
 
-`TsdfShellMcCuda`：全局优化之后的收工融合——带截断带的 TSDF（表机制与数据 TSDF 共用 `../tsdf_hash_common.cuh`）＋经典 Marching Cubes 出网格；网格顶点＝终版点云（07 `ShellMcReplayFuse` 逐帧喂、收工抽一次壳；`global_optim.finalSource=mc`，缺省）。
+`TsdfShellMcCuda`：全局优化之后的收工融合——带截断带的 TSDF（表机制与数据 TSDF 共用 `../tsdf_hash_common.cuh`）＋经典 Marching Cubes 出网格；网格顶点＝终版点云（07 `ShellMcReplayFuse` 逐帧喂、收工抽一次壳；261227 起收工唯一重放线）。
 
 ## 本目录禁令
 

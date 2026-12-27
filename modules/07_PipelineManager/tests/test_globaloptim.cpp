@@ -349,7 +349,7 @@ struct FakeLaserReplay : ILaserReplayFuse {
         log->push_back(std::move(c));
         return seen != failOn;
     }
-    bool extract(std::vector<float>& xyz) override {
+    bool extract(std::vector<float>& xyz) {   // 假实现的内部助手（接口已无此虚函数；extractMesh 调它）
         xyz = outXyz;
         if (useFed) {
             xyz.clear();
@@ -1880,9 +1880,11 @@ TEST(GlobalOptimObjectTest, LaserReplayHonorsSealedLedgerWatermark) {
 
 // ============================================================================
 // 261220 终版点云来源＝TSDF 构网顶点（设计 docs/plans/2026-12-20-点云融合切换TSDF-design.md §5；
-// 需 GPU 构网器，无 GPU 的机器自动跳过——汇报时须写明 SKIPPED 数）
+// 需 GPU，无 GPU 的机器自动跳过——汇报时须写明 SKIPPED 数）
 // ============================================================================
-static bool gpuFinalMeshAvailable() {
+// GPU 可用性探测器：借 LiveMesh 的同步构网器建一个最小实例。只是探测器——收工构网走 TsdfShellMcCuda，
+// 不经它；261227 退役后 07 的产品代码不再包含 live_mesh_api.h，只有本用例文件还在用。
+static bool gpuMeshAvailable() {
     static const bool ok = [] {
         jmw::livemesh::LiveMeshGpuBuilder probe(0.5f, 1, 0);
         return probe.healthy();
@@ -1919,28 +1921,20 @@ static void attachIdentityGba(GlobalOptimObject& obj) {
     });
 }
 
-// 22（三期全切改写）：三级回退都不成形——数据 TSDF 提取为空（注入缝模拟）、Z6 对孤立点构不出网格
-//     （261226 实测：5 个孤立点在数据 TSDF 里也会出 3 个零星表面点——「孤立点不成面」不成立，
-//      所以「数据 TSDF 交白卷」这一级只能注入模拟）
-//     → 来源＝未替换：点与法线皆空、质量 Degraded（02 据此保留会话层快照）
+// 22（261227 退役改写）：两级回退都不成形——假重放交不出网格（注入缝模拟，免 GPU）→ 来源＝未替换：
+//     点与法线皆空、质量 Degraded（02 据此保留会话层快照）、1609 上报一次
 TEST(GlobalOptimObjectTest, FinalCloudKeepsSnapshotWhenNothingForms) {
-    if (!gpuFinalMeshAvailable()) GTEST_SKIP() << "本机无可用 GPU 构网器";
     const ScanScene scene = makeScanScene(2, 4, 1.5, 0.8);
     std::vector<std::vector<float>> laser(1);
     laser[0] = {10.0f, 5.0f, 300.0f, 20.0f, -8.0f, 320.0f, -30.0f, 12.0f, 340.0f,
-                45.5f, 30.25f, 310.0f, -60.0f, -45.0f, 330.0f};   // 5 个孤立点：不成面
+                45.5f, 30.25f, 310.0f, -60.0f, -45.0f, 330.0f};
     FrameObsAccumulator acc(1 << 20);
     pushObs(acc, scene, laser);
     ASSERT_FALSE(acc.degradedLaser());
-
     GlobalOptimObject::Config cfg;
     cfg.laserVoxelSizeMm = 0.5f;
-    cfg.finalSourceLegacy = true;      // 261226 收工「TSDF 接 MC」：本用例验证 legacy 路径（Z6 收工重放仍构网）
-    cfg.zgOrigFusionEnabled = true;
-    cfg.zgOrigFusionUseGpu = true;
-    cfg.zgOrigFusionCfg.grid = 0.5;
-    cfg.zgOrigFusionOutPath =
-        (std::filesystem::temp_directory_path() / "test_globaloptim_fallback_mesh.ply").string();
+    cfg.shellMcRequestGridMm = 0.5;
+    cfg.shellMcExportMesh = true;
     GlobalOptimObject obj(cfg);
     FakeSceneFeed sf;
     FakeCloudRepo repo;
@@ -1953,7 +1947,7 @@ TEST(GlobalOptimObjectTest, FinalCloudKeepsSnapshotWhenNothingForms) {
     attachIdentityGba(obj);
     obj.attachTestLaserFuseFactory([] {
         auto* f = new FakeLaserReplay(std::make_shared<std::vector<FakeLaserReplay::Call>>());
-        f->useFed = false;      // 提取为空
+        f->useFed = false;      // 交不出网格
         return std::unique_ptr<ILaserReplayFuse>(f);
     });
     CancelToken cancel;
@@ -1961,19 +1955,20 @@ TEST(GlobalOptimObjectTest, FinalCloudKeepsSnapshotWhenNothingForms) {
     ASSERT_TRUE(res.success) << res.message;
     const auto& out = obj.output();
     ASSERT_TRUE(out.laserReplayed);
-    EXPECT_TRUE(out.zgOrigVertsOcv.empty()) << "前提：孤立点构不出网格";
+    EXPECT_TRUE(out.finalMeshVertsOcv.empty());
+    EXPECT_FALSE(out.finalMeshGenerated);
     EXPECT_TRUE(ev.hasCode(1609)) << "未替换时复用 1609 上报一次（不新增事件码）";
     EXPECT_EQ(out.finalCloudSource, FinalCloudSource::None);
-    EXPECT_FALSE(out.finalCloudReason.empty());
+    EXPECT_NE(out.finalCloudReason.find("抽壳无产出"), std::string::npos) << out.finalCloudReason;
     EXPECT_TRUE(out.laserXyzFinal.empty()) << "未替换：02 保留会话层快照";
     EXPECT_TRUE(out.laserNrmFinal.empty());
     EXPECT_EQ(out.quality, Scanner::QualityFlag::Degraded);
 }
 
-// 24：收工定档——预算装不下请求格长时，重放表（与 Z6）拿到更粗格长，终版点云仍由数据 TSDF 重放出
-//     平面 x,y∈[-6,6] 间距 0.25：0.5 mm 槽数 >1000（约 1,400），1.0 mm 槽数约 392
+// 24（261227 退役改写）：收工定档——预算装不下请求格长时收工表拿到更粗格长，终版点云仍由 MC 出
+//     平面 x,y∈[-6,6] 间距 0.25：0.5 mm 带内估算 >1000 槽，1.0 mm 约 588（窄带 392×1.5）
 TEST(GlobalOptimObjectTest, FinalTsdfGridAutoFitCoarsensWhenOverBudget) {
-    if (!gpuFinalMeshAvailable()) GTEST_SKIP() << "本机无可用 GPU 构网器";
+    if (!gpuMeshAvailable()) GTEST_SKIP() << "本机无可用 GPU";
     struct RunOut { double gridMm; size_t points; FinalCloudSource src; };
     auto runWith = [&](bool autoFit, long long budget) {
         const ScanScene scene = makeScanScene(2, 4, 0.0, 0.0);
@@ -1981,14 +1976,9 @@ TEST(GlobalOptimObjectTest, FinalTsdfGridAutoFitCoarsensWhenOverBudget) {
         pushObs(acc, scene, makePlaneFrames(0.25));
         GlobalOptimObject::Config cfg;
         cfg.laserVoxelSizeMm = 0.5f;
-        cfg.zgOrigFusionEnabled = true;
-        cfg.zgOrigFusionUseGpu = true;
-        cfg.zgOrigFusionCfg.grid = 0.5;
-        cfg.zgOrigFusionAutoFitGrid = autoFit;
-        cfg.zgOrigFusionGridBudgetSlots = budget;
-        cfg.finalSourceLegacy = true;  // 261226 收工「TSDF 接 MC」：legacy 路径（数据 TSDF 重放出终版点云）
-        cfg.zgOrigFusionOutPath =
-            (std::filesystem::temp_directory_path() / "test_globaloptim_autofit_mesh.ply").string();
+        cfg.shellMcRequestGridMm = 0.5;
+        cfg.shellMcAutoFitGrid = autoFit;
+        cfg.shellMcGridBudgetSlots = budget;
         GlobalOptimObject obj(cfg);
         FakeSceneFeed sf;
         FakeCloudRepo repo;
@@ -2003,148 +1993,33 @@ TEST(GlobalOptimObjectTest, FinalTsdfGridAutoFitCoarsensWhenOverBudget) {
         out.gridMm = obj.output().finalTsdfGridMm;
         out.points = obj.output().laserXyzFinal.size() / 3;
         out.src = obj.output().finalCloudSource;
-        std::error_code ec;
-        std::filesystem::remove(cfg.zgOrigFusionOutPath, ec);
         return out;
     };
     const RunOut ref = runWith(false, 45000000LL);     // 定档关：按请求格长 0.5 建
     EXPECT_DOUBLE_EQ(ref.gridMm, 0.5);
-    EXPECT_EQ(ref.src, FinalCloudSource::TsdfReplay) << "终版由数据 TSDF 重放出";
-
+    EXPECT_EQ(ref.src, FinalCloudSource::McVertices) << "终版由 MC 出";
+    EXPECT_GT(ref.points, 0u);
     const RunOut fit = runWith(true, 45000000LL);      // 定档开但预算充裕：保持 0.5
     EXPECT_DOUBLE_EQ(fit.gridMm, 0.5);
     EXPECT_EQ(fit.points, ref.points);
-    EXPECT_EQ(fit.src, FinalCloudSource::TsdfReplay);
-
+    EXPECT_EQ(fit.src, FinalCloudSource::McVertices);
     const RunOut coarse = runWith(true, 1000);         // 预算 1000：0.5 装不下 → 1.0
     EXPECT_DOUBLE_EQ(coarse.gridMm, 1.0);
-    EXPECT_EQ(coarse.src, FinalCloudSource::TsdfReplay) << "定档后终版仍由数据 TSDF 重放出，格长随定档变粗";
-    EXPECT_LT(coarse.points, ref.points) << "格长更粗 → 表面点更少";
+    EXPECT_EQ(coarse.src, FinalCloudSource::McVertices) << "定档后终版仍由 MC 出，格长随定档变粗";
+    EXPECT_LT(coarse.points, ref.points) << "格长更粗 → 顶点更少";
     EXPECT_GT(coarse.points, 0u);
-}
-
-// 261226 三期全切：终版点云＝收工重放里数据 TSDF 重放表的零交叉表面点（真适配器，CUDA）
-// 18：两帧同一平面（相机系 z=300，间距 0.25）——点落在平面上；法线＝框架算的视线法线；
-//     Z6 关时重放表取请求格长、不出任何网格产物
-TEST(GlobalOptimObjectTest, TsdfReplayExtractsSurfaceWithViewNormals) {
-    if (!gpuFinalMeshAvailable()) GTEST_SKIP() << "本机无可用 GPU";
-    const ScanScene scene = makeScanScene(2, 4, 0.0, 0.0);
-    FrameObsAccumulator acc(1 << 20);
-    pushObs(acc, scene, makePlaneFrames(0.25));
-    ASSERT_FALSE(acc.degradedLaser());
-
-    GlobalOptimObject::Config cfg;
-    cfg.laserVoxelSizeMm = 0.5f;
-    cfg.zgOrigFusionCfg.grid = 0.5;                 // Z6 关：重放表取请求格长
-    cfg.finalSourceLegacy = true;                   // 261226 收工「TSDF 接 MC」：legacy 路径（数据 TSDF 重放出终版点云）
-    GlobalOptimObject obj(cfg);
-    FakeSceneFeed sf;
-    FakeCloudRepo repo;
-    PipelineDeps deps;
-    deps.sceneFeed = &sf;
-    deps.cloudRepo = &repo;
-    ASSERT_TRUE(obj.configure(deps).success);
-    attachIdentityGba(obj);
-
-    CancelToken cancel;
-    const auto res = obj.run(acc, nullptr, cancel);
-    ASSERT_TRUE(res.success) << res.message;
-    const auto& out = obj.output();
-    ASSERT_TRUE(out.laserReplayed);
-    EXPECT_EQ(out.finalCloudSource, FinalCloudSource::TsdfReplay) << out.finalCloudReason;
-    EXPECT_DOUBLE_EQ(out.finalTsdfGridMm, 0.5);
-    ASSERT_GE(out.laserXyzFinal.size() / 3, 100u) << "平面 12×12mm／0.5mm 格：表面点应在数百量级";
-    ASSERT_EQ(out.laserNrmFinal.size(), out.laserXyzFinal.size());
-    for (size_t i = 0; i + 2 < out.laserXyzFinal.size(); i += 3) {
-        const cv::Vec3f p(out.laserXyzFinal[i], out.laserXyzFinal[i + 1], out.laserXyzFinal[i + 2]);
-        const cv::Vec3f n(out.laserNrmFinal[i], out.laserNrmFinal[i + 1], out.laserNrmFinal[i + 2]);
-        EXPECT_NEAR(p[2], 300.0f, 0.3f) << "表面点落在平面上（半格内；点 " << i / 3 << "）";
-        EXPECT_NEAR(cv::norm(n), 1.0f, 1e-4f) << "单位法线（点 " << i / 3 << "）";
-        EXPECT_GT(n.dot(-p), 0.9f * cv::norm(p)) << "朝相机侧（点 " << i / 3 << "）";
-    }
-    EXPECT_TRUE(out.zgOrigVertsOcv.empty()) << "Z6 关：不出网格产物";
-    EXPECT_FALSE(out.zgOrigMeshGenerated);
-}
-
-// 30：三级回退链（经逐帧注入缝）——① 假重放交出点 → 数据 TSDF 重放；② 交不出点、Z6 构网成形 →
-//     Z6 顶点（逐位）；③ 交不出点、Z6 关 → 未替换（点与法线皆空）
-TEST(GlobalOptimObjectTest, FinalCloudChainTsdfReplayThenZ6ThenSnapshot) {
-    if (!gpuFinalMeshAvailable()) GTEST_SKIP() << "本机无可用 GPU 构网器（第②级需要）";
-    const ScanScene scene = makeScanScene(2, 4, 0.0, 0.0);
-    const auto laser = makePlaneFrames(0.25);
-    struct RunOut { FinalCloudSource src; std::vector<float> xyz, nrm, z6; };
-    auto runWith = [&](bool z6On, std::vector<float> fakeOut) {
-        FrameObsAccumulator acc(1 << 20);
-        pushObs(acc, scene, laser);
-        GlobalOptimObject::Config cfg;
-        cfg.laserVoxelSizeMm = 0.5f;
-        cfg.zgOrigFusionEnabled = z6On;
-        cfg.zgOrigFusionUseGpu = z6On;
-        cfg.finalSourceLegacy = true;               // 261226 收工「TSDF 接 MC」：三级链的 Z6 一级只在 legacy 模式可达
-        cfg.zgOrigFusionCfg.grid = 0.5;
-        cfg.zgOrigFusionOutPath =
-            (std::filesystem::temp_directory_path() / "test_globaloptim_chain_mesh.ply").string();
-        GlobalOptimObject obj(cfg);
-        FakeSceneFeed sf;
-        FakeCloudRepo repo;
-        PipelineDeps deps;
-        deps.sceneFeed = &sf;
-        deps.cloudRepo = &repo;
-        EXPECT_TRUE(obj.configure(deps).success);
-        attachIdentityGba(obj);
-        obj.attachTestLaserFuseFactory([fakeOut] {
-            auto* f = new FakeLaserReplay(std::make_shared<std::vector<FakeLaserReplay::Call>>());
-            f->outXyz = fakeOut;
-            f->useFed = false;   // 本用例要自己控制「交不交得出点」
-            return std::unique_ptr<ILaserReplayFuse>(f);
-        });
-        CancelToken cancel;
-        EXPECT_TRUE(obj.run(acc, nullptr, cancel).success);
-        RunOut o;
-        o.src = obj.output().finalCloudSource;
-        o.xyz = obj.output().laserXyzFinal;
-        o.nrm = obj.output().laserNrmFinal;
-        o.z6 = obj.output().zgOrigVertsOcv;
-        std::error_code ec;
-        std::filesystem::remove(cfg.zgOrigFusionOutPath, ec);
-        return o;
-    };
-    // ① 假重放交出 3 个点 → 主选成形即取主选，法线＝视线法线（光心 (0,0,0)／(0.6,0.2,0)）
-    const std::vector<float> three = {0, 0, 300, 10, 0, 300, 0, 10, 300};
-    const RunOut a = runWith(false, three);
-    EXPECT_EQ(a.src, FinalCloudSource::TsdfReplay);
-    EXPECT_EQ(a.xyz, three);
-    ASSERT_EQ(a.nrm.size(), three.size());
-    for (size_t i = 0; i + 2 < a.nrm.size(); i += 3) {
-        const cv::Vec3f n(a.nrm[i], a.nrm[i + 1], a.nrm[i + 2]);
-        const cv::Vec3f p(a.xyz[i], a.xyz[i + 1], a.xyz[i + 2]);
-        EXPECT_NEAR(cv::norm(n), 1.0f, 1e-5f);
-        EXPECT_GT(n.dot(-p), 0.99f * cv::norm(p)) << "朝最近光心（点 " << i / 3 << "）";
-    }
-    // ② 交不出点、Z6 构网成形 → Z6 顶点（逐位），法线与点对齐
-    const RunOut b = runWith(true, {});
-    EXPECT_EQ(b.src, FinalCloudSource::Z6Vertices);
-    ASSERT_FALSE(b.z6.empty()) << "前提：平面构得出网格";
-    EXPECT_EQ(b.xyz, b.z6) << "回退取 Z6 构网顶点（逐位）";
-    EXPECT_EQ(b.nrm.size(), b.xyz.size());
-    // ③ 交不出点、Z6 关 → 未替换
-    const RunOut c = runWith(false, {});
-    EXPECT_EQ(c.src, FinalCloudSource::None);
-    EXPECT_TRUE(c.xyz.empty());
-    EXPECT_TRUE(c.nrm.empty());
 }
 
 // ============================================================================
 // 261226 收工「TSDF 接 MC」（设计 docs/plans/2026-12-26-收工TSDF接MC出点云-design.md §6）：
-// 缺省（mc 模式）＝带截断带 TSDF＋经典 Marching Cubes 出网格，顶点为终版点云；Z6 收工重放让位。
-// 旧行为的用例（22／24／18／30）显式设 finalSourceLegacy=true，守着回退开关那条路径。
+// 带截断带 TSDF＋经典 Marching Cubes 出网格，顶点为终版点云。261227 融合构网退役至两条线：
+// Z6 收工重放、legacy 回退开关与其用例（18／30）已删，收工只剩这一条线。
 // ============================================================================
 
-// 缺省值＝人工裁定：mc 模式、minHitFrames 2、带内体系数 1.5（261226 真机实测定）、落盘 artifacts/tsdf_mc_mesh.ply；
-// 降档兜底阈值 0.9（不是算子缺省 0.6——见 GlobalOptimObject::Config 注）
+// 缺省值＝人工裁定：minHitFrames 2、带内体系数 1.5（261226 真机实测定）、落盘路径 artifacts/tsdf_mc_mesh.ply；
+// 降档兜底阈值 0.9（不是算子缺省 0.6——见 GlobalOptimObject::Config 注）；落盘缺省关；定档缺省开、预算 4500 万槽
 TEST(GlobalOptimObjectTest, ConfigDefaultsForShellMc) {
     GlobalOptimObject::Config cfg;
-    EXPECT_FALSE(cfg.finalSourceLegacy);
     EXPECT_TRUE(cfg.shellMcEnabled);
     EXPECT_FLOAT_EQ(cfg.shellMcTruncFactor, 2.0f);
     EXPECT_FLOAT_EQ(cfg.shellMcLateralFactor, 1.5f);
@@ -2154,13 +2029,19 @@ TEST(GlobalOptimObjectTest, ConfigDefaultsForShellMc) {
     EXPECT_FLOAT_EQ(cfg.shellMcCornerRayGateDot, -0.5f);
     EXPECT_DOUBLE_EQ(cfg.tsdfBandFactor, 1.5) << "261226 真机实测：在用槽／带内估算≈0.61，2.5→1.5";
     EXPECT_EQ(cfg.shellMcOutPath, "artifacts/tsdf_mc_mesh.ply");
+    EXPECT_FALSE(cfg.shellMcExportMesh) << "落盘缺省关（原 zg_orig_fusion.enabled 的缺省）";
+    EXPECT_DOUBLE_EQ(cfg.shellMcRequestGridMm, 0.5);
+    EXPECT_TRUE(cfg.shellMcFollowUiResolution);
+    EXPECT_TRUE(cfg.shellMcAutoFitGrid);
+    EXPECT_EQ(cfg.shellMcGridBudgetSlots, 45000000LL);
+    EXPECT_EQ(cfg.shellMcGridMaxFactor, 8);
 }
 
 // 31：mc 模式（真适配器，CUDA）——两帧同一平面（相机系 z=300，间距 0.25）：终版点云＝MC 网格顶点，
 //     法线＝框架算的视线法线；显示通道拿到的是同一张网格（顶点与终版点云逐点相同——只抽一次壳）；
-//     zg_orig_fusion.enabled=true 的含义＝收工落盘 MC 网格（路径取 tsdf_shell_mc.outPath）
+//     tsdf_shell_mc.exportMesh=true＝收工落盘 MC 网格（路径取 tsdf_shell_mc.outPath）
 TEST(GlobalOptimObjectTest, McModeFinalCloudIsMeshVertices) {
-    if (!gpuFinalMeshAvailable()) GTEST_SKIP() << "本机无可用 GPU";
+    if (!gpuMeshAvailable()) GTEST_SKIP() << "本机无可用 GPU";
     const ScanScene scene = makeScanScene(2, 4, 0.0, 0.0);
     FrameObsAccumulator acc(1 << 20);
     pushObs(acc, scene, makePlaneFrames(0.25));
@@ -2168,8 +2049,8 @@ TEST(GlobalOptimObjectTest, McModeFinalCloudIsMeshVertices) {
 
     GlobalOptimObject::Config cfg;
     cfg.laserVoxelSizeMm = 0.5f;
-    cfg.zgOrigFusionCfg.grid = 0.5;
-    cfg.zgOrigFusionEnabled = true;                 // mc 模式下＝收工落盘 MC 网格
+    cfg.shellMcRequestGridMm = 0.5;
+    cfg.shellMcExportMesh = true;                 // mc 模式下＝收工落盘 MC 网格
     cfg.shellMcOutPath =
         (std::filesystem::temp_directory_path() / "test_globaloptim_mc_mesh.ply").string();
     GlobalOptimObject obj(cfg);
@@ -2201,14 +2082,14 @@ TEST(GlobalOptimObjectTest, McModeFinalCloudIsMeshVertices) {
         EXPECT_LE(std::fabs(p[1]), 6.5f) << "不外推：顶点不超出数据范围";
     }
     // 显示通道＝同一张网格
-    EXPECT_EQ(out.zgOrigMeshVerts, out.laserXyzFinal.size() / 3);
-    EXPECT_EQ(out.zgOrigVertsOcv, out.laserXyzFinal) << "显示的顶点与终版点云逐点相同";
-    ASSERT_FALSE(out.zgOrigTrisOcv.empty());
-    EXPECT_EQ(out.zgOrigMeshTris, out.zgOrigTrisOcv.size() / 3);
-    for (uint32_t v : out.zgOrigTrisOcv) EXPECT_LT(v, out.zgOrigMeshVerts) << "三角索引不越界";
+    EXPECT_EQ(out.finalMeshVerts, out.laserXyzFinal.size() / 3);
+    EXPECT_EQ(out.finalMeshVertsOcv, out.laserXyzFinal) << "显示的顶点与终版点云逐点相同";
+    ASSERT_FALSE(out.finalMeshTrisOcv.empty());
+    EXPECT_EQ(out.finalMeshTris, out.finalMeshTrisOcv.size() / 3);
+    for (uint32_t v : out.finalMeshTrisOcv) EXPECT_LT(v, out.finalMeshVerts) << "三角索引不越界";
     // 落盘：MC 网格写到 tsdf_shell_mc.outPath
-    EXPECT_TRUE(out.zgOrigMeshGenerated);
-    EXPECT_EQ(out.zgOrigMeshPath, cfg.shellMcOutPath);
+    EXPECT_TRUE(out.finalMeshGenerated);
+    EXPECT_EQ(out.finalMeshPath, cfg.shellMcOutPath);
     {
         std::error_code ec;
         const auto sz = std::filesystem::file_size(cfg.shellMcOutPath, ec);
@@ -2219,67 +2100,43 @@ TEST(GlobalOptimObjectTest, McModeFinalCloudIsMeshVertices) {
     EXPECT_EQ(out.quality, Scanner::QualityFlag::Normal);
 }
 
-// 32：mc 模式下 Z6 收工重放让位（逐帧注入缝，免 GPU）——① 假重放交出顶点 → 来源＝McVertices；
-//     ② 交不出 → 未替换：即使 Z6 开着也不构 Z6（legacy 模式下同一批点 Z6 构得出网格，见用例 30 ②）
-TEST(GlobalOptimObjectTest, McModeChainNeverBuildsZ6) {
+// 261227 退役改写（原 McModeChainNeverBuildsZ6 的 ①）：逐帧注入缝（免 GPU）——假重放交出网格顶点
+//     → 来源＝McVertices、点＝顶点、原因空、显示通道拿到同一批顶点；交不出的情形见用例 22
+TEST(GlobalOptimObjectTest, McModeTakesMeshVerticesFromReplay) {
     const ScanScene scene = makeScanScene(2, 4, 0.0, 0.0);
     const auto laser = makePlaneFrames(0.25);
-    struct RunOut {
-        FinalCloudSource src; std::string reason;
-        std::vector<float> xyz, z6; std::vector<uint32_t> z6t; bool meshGenerated;
-    };
-    auto runWith = [&](std::vector<float> fakeOut) {
-        FrameObsAccumulator acc(1 << 20);
-        pushObs(acc, scene, laser);
-        GlobalOptimObject::Config cfg;
-        cfg.laserVoxelSizeMm = 0.5f;
-        cfg.zgOrigFusionEnabled = true;             // Z6 开：mc 模式下也不该构
-        cfg.zgOrigFusionUseGpu = true;
-        cfg.zgOrigFusionCfg.grid = 0.5;
-        GlobalOptimObject obj(cfg);
-        FakeSceneFeed sf;
-        FakeCloudRepo repo;
-        PipelineDeps deps;
-        deps.sceneFeed = &sf;
-        deps.cloudRepo = &repo;
-        EXPECT_TRUE(obj.configure(deps).success);
-        attachIdentityGba(obj);
-        obj.attachTestLaserFuseFactory([fakeOut] {
-            auto* f = new FakeLaserReplay(std::make_shared<std::vector<FakeLaserReplay::Call>>());
-            f->outXyz = fakeOut;
-            f->useFed = false;                      // 本用例自己控制「交不交得出网格顶点」
-            return std::unique_ptr<ILaserReplayFuse>(f);
-        });
-        CancelToken cancel;
-        EXPECT_TRUE(obj.run(acc, nullptr, cancel).success);
-        RunOut o;
-        const auto& out = obj.output();
-        o.src = out.finalCloudSource;
-        o.reason = out.finalCloudReason;
-        o.xyz = out.laserXyzFinal;
-        o.z6 = out.zgOrigVertsOcv;
-        o.z6t = out.zgOrigTrisOcv;
-        o.meshGenerated = out.zgOrigMeshGenerated;
-        return o;
-    };
-    // ① 假重放交出 3 个顶点 → 主选成形即取主选（来源记 McVertices），原因空
+    FrameObsAccumulator acc(1 << 20);
+    pushObs(acc, scene, laser);
+    GlobalOptimObject::Config cfg;
+    cfg.laserVoxelSizeMm = 0.5f;
+    cfg.shellMcRequestGridMm = 0.5;
+    GlobalOptimObject obj(cfg);
+    FakeSceneFeed sf;
+    FakeCloudRepo repo;
+    PipelineDeps deps;
+    deps.sceneFeed = &sf;
+    deps.cloudRepo = &repo;
+    EXPECT_TRUE(obj.configure(deps).success);
+    attachIdentityGba(obj);
     const std::vector<float> three = {0, 0, 300, 10, 0, 300, 0, 10, 300};
-    const RunOut a = runWith(three);
-    EXPECT_EQ(a.src, FinalCloudSource::McVertices);
-    EXPECT_EQ(a.xyz, three);
-    EXPECT_TRUE(a.reason.empty());
-    // ② 交不出 → 未替换；Z6 开着也不构网（让位）
-    const RunOut b = runWith({});
-    EXPECT_EQ(b.src, FinalCloudSource::None);
-    EXPECT_TRUE(b.xyz.empty());
-    EXPECT_NE(b.reason.find("抽壳无产出"), std::string::npos) << b.reason;
-    EXPECT_TRUE(b.z6.empty()) << "mc 模式：Z6 收工重放让位";
-    EXPECT_TRUE(b.z6t.empty());
-    EXPECT_FALSE(b.meshGenerated);
+    obj.attachTestLaserFuseFactory([three] {
+        auto* f = new FakeLaserReplay(std::make_shared<std::vector<FakeLaserReplay::Call>>());
+        f->outXyz = three;
+        f->useFed = false;                      // 本用例自己控制交出的网格顶点
+        return std::unique_ptr<ILaserReplayFuse>(f);
+    });
+    CancelToken cancel;
+    EXPECT_TRUE(obj.run(acc, nullptr, cancel).success);
+    const auto& out = obj.output();
+    EXPECT_EQ(out.finalCloudSource, FinalCloudSource::McVertices);
+    EXPECT_TRUE(out.finalCloudReason.empty());
+    EXPECT_EQ(out.laserXyzFinal, three);
+    EXPECT_EQ(out.finalMeshVerts, 3u);
+    EXPECT_EQ(out.finalMeshVertsOcv, three);
 }
 
-// 33：mc 模式关掉收工 TSDF＋MC（config tsdf_shell_mc.enabled=false）→ 不建表，终版走回退链
-//     （保留会话层快照、质量 Degraded、1609 一次），原因写明「已关闭」；Z6 开着也不接管
+// 33：关掉收工 TSDF＋MC（config tsdf_shell_mc.enabled=false）→ 不建表，终版走回退链
+//     （保留会话层快照、质量 Degraded、1609 一次），原因写明「已关闭」，不出网格产物
 TEST(GlobalOptimObjectTest, McModeDisabledFallsBackToSnapshot) {
     const ScanScene scene = makeScanScene(2, 4, 0.0, 0.0);
     FrameObsAccumulator acc(1 << 20);
@@ -2287,9 +2144,8 @@ TEST(GlobalOptimObjectTest, McModeDisabledFallsBackToSnapshot) {
     ASSERT_FALSE(acc.degradedLaser());
     GlobalOptimObject::Config cfg;
     cfg.laserVoxelSizeMm = 0.5f;
-    cfg.zgOrigFusionCfg.grid = 0.5;
-    cfg.zgOrigFusionEnabled = true;                 // Z6 开：mc 模式下不接管
-    cfg.zgOrigFusionUseGpu = true;
+    cfg.shellMcRequestGridMm = 0.5;
+    cfg.shellMcExportMesh = true;                 // 落盘开着也不该有产物：表没建
     cfg.shellMcEnabled = false;
     GlobalOptimObject obj(cfg);
     FakeSceneFeed sf;
@@ -2310,8 +2166,8 @@ TEST(GlobalOptimObjectTest, McModeDisabledFallsBackToSnapshot) {
     EXPECT_NE(out.finalCloudReason.find("已关闭"), std::string::npos) << out.finalCloudReason;
     EXPECT_TRUE(out.laserXyzFinal.empty()) << "未替换：02 保留会话层快照";
     EXPECT_TRUE(out.laserNrmFinal.empty());
-    EXPECT_TRUE(out.zgOrigVertsOcv.empty()) << "Z6 让位：mc 模式下不构 Z6";
-    EXPECT_FALSE(out.zgOrigMeshGenerated);
+    EXPECT_TRUE(out.finalMeshVertsOcv.empty()) << "收工表没建：不出网格";
+    EXPECT_FALSE(out.finalMeshGenerated);
     EXPECT_EQ(out.quality, Scanner::QualityFlag::Degraded);
     EXPECT_TRUE(ev.hasCode(1609)) << "未替换时复用 1609 上报一次";
 }

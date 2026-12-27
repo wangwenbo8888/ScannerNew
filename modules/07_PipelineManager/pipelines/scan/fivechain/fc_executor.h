@@ -38,7 +38,6 @@
 
 #include "harness.h"
 #include "zg/triangulate/zg_triangulate.h"                         // 261212 Z1 ZG 三维化
-#include "vf/vf_api.h"                                             // 261212 Z4 ZG 在线 TSDF 融合
 // 【V5 回迁接线 261115】激光匹配后段 V4/V5（消费 v3 前段产物；JMW_LMV5 默认开，
 // =0 退回 v4/v3；V5>V4>V3；缺 laser_match_scan_v5 节不启用 D8 fail-safe）
 #include "scanning/laser/laser_match_scan_v4/laser_match_scan_v4.h"
@@ -579,13 +578,6 @@ private:
     double zgGateRmsMm_ = 2.0;
     int zgGateRmsMult_ = 2;
     std::atomic<long long> zgGateBlocked_{0};
-    // ③ Z4 在线 TSDF 融合（operators.zg_online_fusion）：ZGAPI_PointFusion（GPU/CPU），旁路融合＋停机导出网格
-    bool zgOnlineFuseOn_ = false;
-    bool zgOnlineExportOnStop_ = true;
-    std::string zgOnlineOutPath_ = "artifacts/zg_online_tsdf.ply";
-    std::unique_ptr<ZGAPI_PointFusion> zgOnlinePf_;
-    std::vector<float> zgOnlinePtsBuf_;
-    std::atomic<long long> zgOnlineFusedFrames_{0};
     // ④ 实时三角面预览抄送回调（批次 4 挂接；空＝零开销；入参 OpenCV 相机系 xyz 交错浮点＋点数＋OpenCV R/T）
     using LiveMeshFrameSink = std::function<void(int frameIdx, const float* xyzCamOcv, int nPts,
                                                  const double R[9], const double T[3])>;

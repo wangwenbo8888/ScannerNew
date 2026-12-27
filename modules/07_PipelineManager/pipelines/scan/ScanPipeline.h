@@ -3,7 +3,7 @@
 // 旧 lane（SchedulerRuntime＋ScanChains＋FuseConsumer）已退役删除——生产扫描
 // 全链＝五链执行器（新算子：mask_separation/flat_center/steger_fast/
 // undistort_cuda/epipolar_interp_dual/laser_match_scan_v3/laser_reconstruct_cpu/
-// conic_reconstruct/光流+frame_fuse 三级降级/LaserCloudFuseCuda 体素融合）。
+// conic_reconstruct/光流+frame_fuse 三级降级/数据 TSDF 融合）。
 //
 // 前端＝06 SlotRing（相机帧，Overwrite 抓最新面孔）；后端＝obs（GBA）＋
 // ICloudWarehouse（仓库直写）＋ISceneFeed（点云显示）。
@@ -23,7 +23,7 @@
 #include "pipelines/PipelineEventSink.h"
 #include "pipelines/globaloptim/gba_frame_health.h"
 #include "pipelines/globaloptim/laser_edit_exclusion.h"
-#include "zfo/zfo_api.h"   // 261206 LaserEditLedger（已定案的删除账）
+    #include "pipelines/scan/shell_mc_config.h"     // 261227 收工 TSDF＋MC 的设置（取代原 zfo/zfo_api.h——那行注释写的删除账本实际在上一行 laser_edit_exclusion.h）
 #include "pipelines/scan/FrameObsAccumulator.h"
 #include "pipelines/scan/ScanTypes.h"
 #include "sched/FrameResultQueue.h"
@@ -73,35 +73,9 @@ public:
     double laserPoseVoxelInflateMax() const { return laserPoseVoxelInflateMax_; }
     /// 261212 自 zg_chain 沙盒移植：BA 后逐帧体检配置（config global_ba.replayFrameHealthGate*）
     GbaFrameHealthConfig gbaFrameHealthConfig() const { return gbaFrameHealth_; }
-    /// 261212 自 zg_chain 沙盒移植：Z6 原版融合复刻重放构网配置（config zg_orig_fusion.*）
-    bool zgOrigFusionEnabled() const { return zgOrigFusionEnabled_; }
-    bool zgOrigFusionUseGpu() const { return zgOrigFusionUseGpu_; }
-    bool zgOrigFusionFollowUiRes() const { return zgOrigFusionFollowUiRes_; }
-    zfo::OrigFusionConfig zgOrigFusionConfig() const { return zgOrigFusionCfg_; }
-    std::string zgOrigFusionOutPath() const { return zgOrigFusionOutPath_; }
-    int zgOrigFusionMaxFrames() const { return zgOrigFusionMaxFrames_; }
-    int liveMeshMinHitFrames() const { return liveMeshMinHitFrames_; }
-    int liveMeshCarveSteps() const { return liveMeshCarveSteps_; }
-    /// 261220 收工定档（config zg_orig_fusion.autoFitGrid/gridBudgetSlots/gridMaxFactor；
-    /// 02 装配 GlobalOptimObject 时取用；设计 docs/plans/2026-12-20-点云融合切换TSDF-二期-design.md §5）
-    bool zgOrigFusionAutoFitGrid() const { return zgOrigFusionAutoFitGrid_; }
-    long long zgOrigFusionGridBudgetSlots() const { return zgOrigFusionGridBudgetSlots_; }
-    int zgOrigFusionGridMaxFactor() const { return zgOrigFusionGridMaxFactor_; }
-    /// 261226 三期全切：收工重放表与实时表同参——02 装配 GlobalOptimObject 时取用
-    int    tsdfMinHitFrames() const { return tsdfMinHitFrames_; }
-    size_t tsdfMaxSurfacePoints() const { return tsdfMaxSurfacePoints_; }
-    /// 261226 收工「TSDF 接 MC」（config tsdf_shell_mc.*／global_optim.finalSource；02 装配 GlobalOptimObject 时取用；
-    /// 设计 docs/plans/2026-12-26-收工TSDF接MC出点云-design.md §7）
-    bool   finalSourceLegacy() const { return finalSourceLegacy_; }
-    bool   shellMcEnabled() const { return shellMcEnabled_; }
-    float  shellMcTruncFactor() const { return shellMcTruncFactor_; }
-    float  shellMcLateralFactor() const { return shellMcLateralFactor_; }
-    int    shellMcMinHitFrames() const { return shellMcMinHitFrames_; }
-    float  shellMcMinWeight() const { return shellMcMinWeight_; }
-    double shellMcRegridLoad() const { return shellMcRegridLoad_; }
-    float  shellMcCornerRayGateDot() const { return shellMcCornerRayGateDot_; }
-    double tsdfBandFactor() const { return tsdfBandFactor_; }
-    std::string shellMcOutPath() const { return shellMcOutPath_; }
+    /// 261227 融合构网退役至两条线：收工 TSDF＋MC 的设置（config tsdf_shell_mc.*／global_optim.tsdfBandFactor；
+    /// 由纯函数 shell_mc_config.h 读取；02 装配 GlobalOptimObject 时取用）
+    const ShellMcSettings& shellMc() const { return shellMc_; }
     /// 261206 会话内续采（config session_resume.keepChainAlive，start() 读入）：true＝M 停采
     /// 为链保活暂停、M 启采原链续跑（pause()/resume()）；缺省 false＝原行为（停采即停链）
     bool resumeKeepAlive() const { return resumeKeepAlive_; }
@@ -167,30 +141,7 @@ private:
     bool   laserPoseVoxelGate_ = false;            // 261206 config global_ba.laserPoseVoxelGate（缺省关＝原行为）
     double laserPoseVoxelInflateMax_ = 0.05;       // 261206 允许的融合格数膨胀率上限
     GbaFrameHealthConfig gbaFrameHealth_{};        // 261212 config global_ba.replayFrameHealthGate*
-    bool   zgOrigFusionEnabled_ = false;           // 261212 config zg_orig_fusion.enabled（缺省关）
-    bool   zgOrigFusionUseGpu_ = false;            // 261212 config zg_orig_fusion.backend=="gpu"（GPU 全量帧不抽帧）
-    bool   zgOrigFusionFollowUiRes_ = true;        // 261212 格长跟随界面点云分辨率档（0.25/0.5/1.0mm）
-    zfo::OrigFusionConfig zgOrigFusionCfg_{};      // 261212 config zg_orig_fusion 参数
-    std::string zgOrigFusionOutPath_ = "artifacts/zg_orig_fusion_mesh.ply";
-    int    zgOrigFusionMaxFrames_ = 300;           // 261212 均匀抽帧上限（0＝不限）
-    int    liveMeshMinHitFrames_ = 1;              // 261213 live_mesh_preview.minHitFrames（同步终局 GPU 构网）
-    int    liveMeshCarveSteps_ = 0;                // 261213 live_mesh_preview.carveSteps（同步终局 GPU 构网）
-    bool      zgOrigFusionAutoFitGrid_ = true;            // 261220 收工定档开关（缺省开）
-    long long zgOrigFusionGridBudgetSlots_ = 45000000LL;  // 261220 槽数预算（Z6 有效上限 5,704 万的 79%）
-    int       zgOrigFusionGridMaxFactor_ = 8;             // 261220 候选格长最大倍数（1..64）
-    int       tsdfMinHitFrames_ = 1;                  // 261226 三期全切：重放表与实时表同参（config liveMinHitFrames／live_maxSurfacePoints）
-    size_t    tsdfMaxSurfacePoints_ = 16000000;
-    // 261226 收工「TSDF 接 MC」（config tsdf_shell_mc.*／global_optim.finalSource；缺省值＝人工裁定）
-    bool       finalSourceLegacy_ = false;           // global_optim.finalSource = mc（缺省）| legacy（回退开关，保留一个版本期）
-    bool       shellMcEnabled_ = true;
-    float      shellMcTruncFactor_ = 2.0f;
-    float      shellMcLateralFactor_ = 1.5f;
-    int        shellMcMinHitFrames_ = 2;
-    float      shellMcMinWeight_ = 0.25f;
-    double     shellMcRegridLoad_ = 0.90;            // 07 收工表的降档兜底阈值（不是算子缺省 0.6，见 GlobalOptimObject::Config 注）
-    float      shellMcCornerRayGateDot_ = -0.5f;
-    double     tsdfBandFactor_ = 1.5;                // 收工定档：带内体素数≈窄带估算×此系数（261226 真机实测定 1.5；原推算 2.5）
-    std::string shellMcOutPath_ = "artifacts/tsdf_mc_mesh.ply";
+    ShellMcSettings shellMc_{};                     // 261227 融合构网退役至两条线：收工 TSDF＋MC 的设置（纯函数 shell_mc_config.h 读取）
     bool   resumeKeepAlive_ = false;               // 261206 config session_resume.keepChainAlive（缺省关＝停采即停链）
 
     // —— 运行时观测 ——

@@ -39,7 +39,6 @@ struct EnhancedFrame;
 
 namespace calib {
 class LaserMarkingSeparationCUDA;
-class LaserCloudFuseCuda;
 class LaserMatchScanSplitGpuV3;
 class LaserReconstructCPU;
 }

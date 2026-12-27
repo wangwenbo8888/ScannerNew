@@ -8,5 +8,5 @@
 
 ## 本目录禁令
 
-- 产线实时链勿换用本件（性能）——用 `laser_cloud_fuse_cuda`
+- 本件不是产线融合：产线实时融合是数据 TSDF（`laser_cloud_tsdf_cuda`，261226 起；GPU 首点融合 `laser_cloud_fuse_cuda` 已于 261227 删除）；本件只作后处理法线算子的输入容器
 - 通用契约/指纹红线见模块 AGENTS

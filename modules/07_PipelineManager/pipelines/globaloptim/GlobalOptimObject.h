@@ -47,24 +47,20 @@
 #include "pipelines/pointcloud_final_source.h"   // 终版点云来源枚举与三级回退判定（261226 三期全切）
 #include "pipelines/scan/FrameObsAccumulator.h"
 #include "scanning/global_optim/global_ba_cpu.h"   // calib::GlobalBAParams（baParamsOf 返回类型）
-#include "zfo/zfo_api.h"                           // 261212 Z6 原版 PointFusion 复刻引擎
 
 namespace Scanner::pipeline {
 
 #ifdef JMW_BUILD_CUDA
-// 激光重放窄接口（host xyz + 位姿 R/T；逐帧 fuse）。生产实现有两种：
-//   · ShellMcReplayFuse（261226 收工「TSDF 接 MC」，缺省）——带截断带 TSDF＋经典 Marching Cubes：
-//     收工只调 extractMesh（顶点＝终版点云，三角＝显示与落盘）；
-//   · TsdfReplayFuse（261226 三期全切的数据 TSDF 重放表）——legacy 模式使用：extract＝零交叉表面点。
-// 测试注入假实现免 GPU。fuse 返回 false=本帧失败/异常——调用方聚合（>0 帧 → 第 1 级不可用＋Degraded＋
+// 激光重放窄接口（host xyz + 位姿 R/T；逐帧 fuse）。生产实现只有 ShellMcReplayFuse（收工 TSDF＋MC，
+// 261226「TSDF 接 MC」）：收工只调 extractMesh（顶点＝终版点云，三角＝显示与落盘）。
+// 测试注入假实现免 GPU。fuse 返回 false=本帧失败/异常——调用方聚合（>0 帧 → 主选不可用＋Degraded＋
 // 1609 一次）。终版法线由框架算视线法线，不经此口。
+// 261227 融合构网退役至两条线：legacy 的数据 TSDF 重放实现与 extract 方法已删。
 struct ILaserReplayFuse {
     virtual ~ILaserReplayFuse() = default;
     virtual bool fuse(const std::vector<float>& xyz, const double R[9], const double T[3]) = 0;
-    virtual bool extract(std::vector<float>& xyzInterleaved) = 0;   // false＝提取失败或为空
-    /// 261226 收工「TSDF 接 MC」：重放结束取网格（mc 模式的终版点云＋显示与落盘都出自它）。
-    /// 缺省不支持——legacy 模式的 TsdfReplayFuse 走缺省（返回 false）
-    virtual bool extractMesh(std::vector<float>& vertsInterleaved, std::vector<uint32_t>& tris) { return false; }
+    /// 重放结束取网格；false＝抽壳失败或为空
+    virtual bool extractMesh(std::vector<float>& vertsInterleaved, std::vector<uint32_t>& tris) = 0;
 };
 #endif
 
@@ -116,31 +112,21 @@ public:
         double laserPoseVoxelInflateMax = 0.05;
         // ── 261212 自 zg_chain 沙盒移植：BA 后逐帧体检（隔离坏残差/少观测帧不进重放）──
         GbaFrameHealthConfig frameHealth;
-        // ── 261212 自 zg_chain 沙盒移植：Z6 原版融合复刻重放构网（ZGOrigFusion / GPU 全量帧）──
-        bool zgOrigFusionEnabled = false;
-        bool zgOrigFusionUseGpu = false;   // true＝GPU 全量帧 InstantMesh 构网（不抽 1/46，~10s 出同等致密成品）；false＝CPU ZGOrigFusion
-        zfo::OrigFusionConfig zgOrigFusionCfg{};
-        std::string zgOrigFusionOutPath = "artifacts/zg_orig_fusion_mesh.ply";
-        int zgOrigFusionMaxFrames = 300;   // 均匀抽帧上限（仅 CPU 后端使用；GPU 全量不抽帧）
-        int zgOrigFusionMinHitFrames = 1;  // 261213 终局 GPU 构网跨帧最小命中数（同 live_mesh_preview）
-        int zgOrigFusionCarveSteps = 0;    // 261213 终局 GPU 构网自由空间雕刻步数（同 live_mesh_preview）
-        // ── 261220 收工定档（config zg_orig_fusion.autoFitGrid/gridBudgetSlots/gridMaxFactor；
-        //    设计 docs/plans/2026-12-20-点云融合切换TSDF-二期-design.md §5）：建 GPU 终局构网器前
-        //    按将投喂的同一批帧数各候选格长的 TSDF 槽数，取装得下预算的最细格长（请求格长为上限）。
-        //    Z6 表到 85% 容量会静默停建，0.1 mm 档扫大物体时终版点云会静默截断──
-        bool zgOrigFusionAutoFitGrid = true;
-        long long zgOrigFusionGridBudgetSlots = 45000000LL;
-        int zgOrigFusionGridMaxFactor = 8;
-        // ── 261226 三期全切：收工重放表（数据 TSDF）与实时表同参——02 自 config pointcloud_fusion.live* 注入 ──
-        int    tsdfMinHitFrames = 1;             // 独立命中帧数门（同 liveMinHitFrames）
-        size_t tsdfMaxSurfacePoints = 16000000;  // 终版提取缓冲上限（同 live_maxSurfacePoints；再受显存预算约束）
+        // ── 261226 收工「TSDF 接 MC」／261227 融合构网退役至两条线：收工 MC 仍在用的键与字段按实际含义命名
+        //    （原 zg_orig_fusion.* 与 zgOrigFusion*；设计 docs/plans/2026-12-27-融合构网退役至两条线-design.md §3.3）──
+        bool shellMcExportMesh = false;             // 收工落盘 MC 网格（原 zg_orig_fusion.enabled；02 自 config tsdf_shell_mc.exportMesh 注入）
+        double shellMcRequestGridMm = 0.5;          // 请求格长 mm（原 zg_orig_fusion.gridMm；followUiResolution 时＝界面档）
+        bool shellMcFollowUiResolution = true;      // 请求格长是否跟随界面点云分辨率档（原 zg_orig_fusion.followUiResolution）
+        // ── 261220 收工定档（原 config zg_orig_fusion.autoFitGrid/gridBudgetSlots/gridMaxFactor，现 tsdf_shell_mc 同名键；
+        //    设计 docs/plans/2026-12-20-点云融合切换TSDF-二期-design.md §5）：建收工表前
+        //    按将投喂的同一批帧数各候选格长的槽数，取装得下预算的最细格长（请求格长为上限）。──
+        bool shellMcAutoFitGrid = true;
+        long long shellMcGridBudgetSlots = 45000000LL;
+        int shellMcGridMaxFactor = 8;
         // ── 261226 收工「TSDF 接 MC」（设计 docs/plans/2026-12-26-收工TSDF接MC出点云-design.md §6／§7；
         //    02 自 config tsdf_shell_mc.*／global_optim.* 注入）──
         //    全局优化后：带截断带的 TSDF 融合优化后位姿的原料点 → 经典 Marching Cubes 出网格 → 终版点云取
-        //    网格顶点送后处理。Z6 的收工重放让位（LiveMeshGpuBuilder／CPU 复刻件在收工不再创建）。
-        //    finalSourceLegacy=true＝回到本设计之前的行为（Z6 收工重放＋数据 TSDF 重放出终版点云）——
-        //    回退开关，保留一个版本期（config global_optim.finalSource = mc | legacy）
-        bool   finalSourceLegacy = false;
+        //    网格顶点送后处理。261227 融合构网退役至两条线：Z6 收工重放与 legacy 回退开关已删，收工只剩这一条线。
         bool   shellMcEnabled = true;
         float  shellMcTruncFactor = 2.0f;
         float  shellMcLateralFactor = 1.5f;
